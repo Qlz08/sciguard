@@ -60,6 +60,8 @@ sciguard run --catalog benchmarks/catalog.json --dataset-id '<dataset-id>' --pre
 
 Use the exact ID printed for a validated dataset. Preparation checks the raw checksum, writes a separate UTF-8 CSV with its provenance, then runs the deterministic SOP-01 checks. The command with `--prepare-only` needs no model credentials. Running without the flag starts the configured analysis workflow.
 
+For a pendulum with a human-confirmed length, add `--static-param L=0.373:m:0.001` to record the length and its standard Type B uncertainty in the same unit. Use `L=0.373:m` when no length uncertainty was supplied. The sandbox fits damped oscillations to irregular measurements and uses SymPy to propagate uncertainty through the small-angle, weak-damping estimate `g = omega² L`.
+
 ## Installation and offline tests
 
 Use Python 3.11 or later and Docker with Linux containers. Create and activate a virtual environment, then install SciGuard and its development dependencies.

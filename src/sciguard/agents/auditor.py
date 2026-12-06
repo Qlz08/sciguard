@@ -24,7 +24,7 @@ from ..kernel.schemas import (
 )
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.analysis_plan_runtime import build_analysis_plan_audit_script
-from ..metrology.metrology import verify_report_v3_consistency
+from ..metrology.metrology import primary_uncertainty_dimension_failures, verify_report_v3_consistency
 from ..tools.audit_tools import audit_read_output, audit_verify_in_sandbox
 from ..tools.db_tools import db_list_active_instruments
 from ..tools.format_tools import validate_format_mapping_plan
@@ -36,9 +36,13 @@ def audit_check_report_v3_consistency(
     val_formatted: str,
     uc_formatted: str,
     decimal_places: int,
+    *,
+    compute_result: dict[str, Any] | None = None,
 ) -> tuple[bool, list[str]]:
     """Host-side L2 report consistency helper sharing exact [V3-CL-05] logic with Docker sandbox."""
-    return verify_report_v3_consistency(report_text, val_formatted, uc_formatted, decimal_places)
+    _, failures = verify_report_v3_consistency(report_text, val_formatted, uc_formatted, decimal_places)
+    failures.extend(primary_uncertainty_dimension_failures(compute_result or {}))
+    return not failures, failures
 
 _INDEPENDENT_VERIFY_TEMPLATE = r"""
 import csv
@@ -625,6 +629,7 @@ elif EXPERIMENT_TYPE == "generic_physics":
 else:
     hard_failures.append(f"Unsupported experiment_type for verification: {EXPERIMENT_TYPE}")
 
+checks["result_units"] = {key: compute_res.get(key) for key in ("primary_unit", "u_c_unit", "u_a_unit")}
 print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": checks}, ensure_ascii=False))
 """
 
@@ -707,6 +712,8 @@ class AuditorAgent(BaseAgent):
             independent_verify: dict[str, Any] = {"hard_failures": hard_failures, "checks": {}}
         else:
             independent_verify = json.loads(sbx_res.stdout.strip().splitlines()[-1])
+            units = independent_verify.get("checks", {}).get("result_units", {})
+            independent_verify.setdefault("hard_failures", []).extend(primary_uncertainty_dimension_failures(units))
 
         report_text = audit_read_output(
             gateway=self.gateway,

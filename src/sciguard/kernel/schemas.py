@@ -7,10 +7,10 @@ import hmac
 import json
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 InstrumentMetadataPolicy = Literal["strict_ledger", "external_bundle_ledger", "user_supplied", "data_only_no_ledger"]
 TableRole = Literal[
@@ -28,6 +28,7 @@ SupportedFitModel = Literal[
     "exponential_decay_growth",
     "power_law",
     "piecewise_spline",
+    "damped_sinusoid",
     "summary_stats",
 ]
 UncertaintyGroupingMode = Literal["per_channel", "per_repeat_group", "per_channel_and_group"]
@@ -162,6 +163,49 @@ class TabularFormatProfile(BaseModel):
     empty_columns: list[str]
 
 
+class StaticPhysicalParameter(BaseModel):
+    """Scalar supplied and confirmed by the human submitting the task."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    value: float = Field(allow_inf_nan=False)
+    unit: str = Field(min_length=1, max_length=64)
+    u_b: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("unit")
+    @classmethod
+    def validate_unit(cls, value: str) -> str:
+        from ..metrology.metrology import normalize_unit_to_si
+
+        unit = value.strip()
+        if not unit or unit.lower() == "unit":
+            raise ValueError("An explicit physical unit is required")
+        try:
+            normalize_unit_to_si(unit)
+        except ArithmeticError as exc:
+            raise ValueError("Unit scale is out of range") from exc
+        return unit
+
+
+def _validate_static_parameters(params: dict[str, StaticPhysicalParameter]) -> dict[str, StaticPhysicalParameter]:
+    length = params.get("L")
+    if length is not None:
+        from ..metrology.metrology import convert_unit_scale
+
+        if length.value <= 0:
+            raise ValueError("Pendulum length L must be positive")
+        length_m, factor, _ = convert_unit_scale(length.value, length.unit, "m")
+        if not 0 < length_m < float("inf") or (length.u_b is not None and length.u_b * factor == float("inf")):
+            raise ValueError("Pendulum length or uncertainty is out of range in meters")
+    return params
+
+
+StaticParameters = Annotated[
+    dict[Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")], StaticPhysicalParameter],
+    AfterValidator(_validate_static_parameters),
+]
+
+
 class TaskRequest(BaseModel):
     """Incoming task request submitted by L0 Human via CLI/API."""
 
@@ -181,6 +225,7 @@ class TaskRequest(BaseModel):
     dataset_bundle_paths: list[str] = Field(default_factory=list)
     dataset_bundle: ExperimentDatasetBundle | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    static_params: StaticParameters = Field(default_factory=dict)
 
 
 class DAGNode(BaseModel):
@@ -707,10 +752,14 @@ class AnalysisPlan(BaseModel):
     hysteresis_pairs: list[HysteresisPairSpec] = Field(default_factory=list)
     primary_series_table_id: str | None = None
     indirect_formulas: list[IndirectFormulaSpec] = Field(default_factory=list)
+    static_params: StaticParameters = Field(default_factory=dict)
 
     def compute_sha256(self) -> str:
         """Compute deterministic SHA-256 over canonical AnalysisPlan fields."""
-        canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, ensure_ascii=False)
+        fields = self.model_dump(mode="json")
+        if not self.static_params:
+            fields.pop("static_params")
+        canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

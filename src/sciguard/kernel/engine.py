@@ -398,6 +398,7 @@ class SciGuardEngine:
                 x_column=x_col_hint,
                 dataset_bundle=active_bundle,
                 state_machine=sm,
+                static_params=effective_request.static_params,
             )
             plan_sha = analysis_plan.compute_sha256()
             synced_spec: dict[str, Any] | None = None

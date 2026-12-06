@@ -21,6 +21,7 @@ from ..kernel.schemas import (
     Role,
     SciGuardError,
     SopStep,
+    StaticParameters,
     SupportedFitModel,
 )
 from ..kernel.state_machine import TaskStateMachine
@@ -45,6 +46,7 @@ _ALLOWED_FIT_MODELS: set[str] = {
     "exponential_decay_growth",
     "power_law",
     "piecewise_spline",
+    "damped_sinusoid",
     "summary_stats",
 }
 
@@ -115,7 +117,13 @@ _REDLINE_MUTATION_RE = re.compile(
 )
 
 
+def _supports_damped_sinusoid(pm: dict[str, Any]) -> bool:
+    return bool(pm.get("is_oscillatory_candidate") or pm.get("oscillation_reference_channel"))
+
+
 def _needs_nonlinear_override(pm: dict[str, Any]) -> bool:
+    if _supports_damped_sinusoid(pm):
+        return True
     lin_r2 = pm.get("linear_r2")
     if lin_r2 is None or lin_r2 >= 0.95:
         return False
@@ -133,6 +141,8 @@ def _needs_nonlinear_override(pm: dict[str, Any]) -> bool:
 
 
 def _pick_probe_nonlinear_model(pm: dict[str, Any]) -> SupportedFitModel:
+    if _supports_damped_sinusoid(pm):
+        return "damped_sinusoid"
     arrh_r2 = pm.get("arrhenius_log_r2")
     lin_r2 = pm.get("linear_r2") or 0.0
     mono = str(pm.get("monotonicity") or "")
@@ -213,6 +223,8 @@ def validate_analysis_plan(plan: AnalysisPlan, probe: dict[str, Any]) -> Analysi
             if ch_spec.primary_model not in _ALLOWED_FIT_MODELS:
                 errors.append(f"Unsupported primary_model '{ch_spec.primary_model}' for '{ch_spec.channel_name}'")
             pm = probe_channels.get(ch_spec.channel_name)
+            if pm and ch_spec.primary_model == "damped_sinusoid" and not _supports_damped_sinusoid(pm):
+                errors.append(f"Channel '{ch_spec.channel_name}' lacks periodic time-series evidence for damped_sinusoid.")
             if pm and ch_spec.primary_model == "linear" and _needs_nonlinear_override(pm):
                 errors.append(
                     f"Channel '{ch_spec.channel_name}' rejected lazy 'linear' model: "
@@ -390,6 +402,12 @@ class ModelingPlannerAgent(BaseAgent):
             c_model = str(c_model_raw).strip() if c_model_raw else None
             if c_model not in _ALLOWED_FIT_MODELS:
                 c_model = None
+            if _supports_damped_sinusoid(pm):
+                p_model = "damped_sinusoid"
+                if c_model == p_model:
+                    c_model = None
+            elif c_model == "damped_sinusoid":
+                c_model = None
             u_method = str(item.get("u_a_method") or ("repeat_group_sample_sem" if has_rep else "regression_slope_and_residual"))
             if u_method not in {"regression_slope_and_residual", "repeat_group_sample_sem", "sample_sem"}:
                 u_method = "repeat_group_sample_sem" if has_rep else "regression_slope_and_residual"
@@ -397,7 +415,8 @@ class ModelingPlannerAgent(BaseAgent):
             if g_cnt < 1:
                 g_cnt = rep_count if has_rep else 1
 
-            raw_y_unit = str(item.get("y_unit_literal") or pm.get("y_unit_literal") or "").strip()
+            unit_hint = None if p_model == "damped_sinusoid" else item.get("y_unit_literal")
+            raw_y_unit = str(unit_hint or pm.get("y_unit_literal") or "").strip()
             clean_y_unit = "" if raw_y_unit.lower() == "unit" else raw_y_unit
 
             by_name[cname] = ChannelAnalysisSpec(
@@ -412,8 +431,12 @@ class ModelingPlannerAgent(BaseAgent):
                 rationale=str(item.get("rationale") or ""),
             )
 
-        # Ensure channel_plans order preserves probe order and includes any missing channel if LLM dropped one
+        # Keep probe order within each priority. A clean oscillatory channel supplies the primary period.
         channel_plans = [by_name[cname] for cname in probe_channels if cname in by_name]
+        channel_plans.sort(key=lambda c: not (
+            c.primary_model == "damped_sinusoid"
+            and not probe_channels[c.channel_name].get("is_derivative_noise_candidate")
+        ))
         if not channel_plans:
             # Construct minimal draft so validator can report missing channels cleanly
             first_ch, first_pm = next(iter(probe_channels.items()))
@@ -471,10 +494,14 @@ class ModelingPlannerAgent(BaseAgent):
             c_model = existing.comparison_model if existing else None
             rationale = existing.rationale if existing else "Probe-aligned channel model."
 
-            if p_model == "linear" and _needs_nonlinear_override(pm):
+            if p_model == "damped_sinusoid" and not _supports_damped_sinusoid(pm):
+                p_model = "linear"
+            if _supports_damped_sinusoid(pm) or (p_model == "linear" and _needs_nonlinear_override(pm)):
                 p_model = _pick_probe_nonlinear_model(pm)
                 c_model = c_model or "linear"
-                rationale = f"Upgraded from linear (R2={pm.get('linear_r2')}) to {p_model} based on probe morphology."
+                rationale = f"Selected {p_model} from probe morphology (linear R2={pm.get('linear_r2')})."
+            if c_model == p_model or (c_model == "damped_sinusoid" and not _supports_damped_sinusoid(pm)):
+                c_model = None
 
             u_method = "repeat_group_sample_sem" if has_rep else (existing.u_a_method if existing else "regression_slope_and_residual")
             g_cnt = rep_count if has_rep else 1
@@ -493,6 +520,10 @@ class ModelingPlannerAgent(BaseAgent):
                 )
             )
 
+        fixed_specs.sort(key=lambda c: not (
+            c.primary_model == "damped_sinusoid"
+            and not probe_channels[c.channel_name].get("is_derivative_noise_candidate")
+        ))
         if has_rep:
             u_group = "per_repeat_group" if len(fixed_specs) == 1 else "per_channel_and_group"
         else:
@@ -706,6 +737,7 @@ class ModelingPlannerAgent(BaseAgent):
         dataset_bundle: ExperimentDatasetBundle | None = None,
         state_machine: TaskStateMachine | None = None,
         lease: Lease | None = None,
+        static_params: StaticParameters | None = None,
     ) -> tuple[AnalysisPlan, dict[str, Any], AnalysisPlanValidationResult]:
         """Run probe -> (builtin_fast_path OR LLM planner) -> deterministic validation."""
         target_dataset_path: str | Path = dataset_path
@@ -741,6 +773,7 @@ class ModelingPlannerAgent(BaseAgent):
                     "dataset_bundle": dataset_bundle,
                     "hysteresis_pairs": hyst_specs,
                     "primary_series_table_id": primary_series_id,
+                    "static_params": static_params or {},
                 }
             )
             formulas = self._auto_build_indirect_formulas(

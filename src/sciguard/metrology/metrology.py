@@ -27,7 +27,7 @@ def derive_parameter_unit(
     m = str(model_name or "").strip()
     r = str(role or "primary").strip()
 
-    if m == "linear" or (m == "piecewise_spline" and r == "sensitivity"):
+    if m == "linear" or (m == "piecewise_spline" and r in {"primary", "sensitivity"}):
         if yu and xu:
             return f"{yu}/{xu}", []
         if yu and not xu:
@@ -55,6 +55,9 @@ def derive_parameter_unit(
 
     if m == "power_law":
         return "dimensionless", []
+
+    if m == "damped_sinusoid":
+        return (xu, []) if xu else ("", ["Missing x_unit for damped_sinusoid period."])
 
     if m in {
         "polynomial_deg2",
@@ -382,6 +385,7 @@ def _preprocess_unit_expr(unit_str: str) -> str:
     )
     s = re.sub(r"\^+", "^", s)
     s = s.replace("·", "*").replace("⋅", "*").replace("•", "*").replace("×", "*")
+    s = re.sub(r"(?<=[A-Za-z0-9_)])\s+(?=[A-Za-z_(])", "*", s)
     s = re.sub(r"\s+", "", s)
     return _strip_outer_balanced_parens(s)
 
@@ -581,6 +585,20 @@ def compute_ols_slope_u_b(
     else:
         basis = f"u_B(y)/sqrt(S_xx) (u_B(y)={u_b_y:.6g}, S_xx={s_xx:.6g})"
     return u_b_slope, basis
+
+
+def primary_uncertainty_dimension_failures(result: dict[str, Any]) -> list[str]:
+    """Compare the primary measurand and uncertainty dimensions using the SI parser."""
+    primary = _clean_unit(result.get("primary_unit") or "")
+    failures = []
+    for field in ("u_c_unit", "u_a_unit"):
+        uncertainty = _clean_unit(result.get(field) or "")
+        if primary and uncertainty:
+            try:
+                convert_unit_scale(1, uncertainty, primary)
+            except (ValueError, ArithmeticError):
+                failures.append(f"Primary uncertainty dimension mismatch: primary_unit={primary!r}, {field}={uncertainty!r}")
+    return failures
 
 
 def verify_report_v3_consistency(

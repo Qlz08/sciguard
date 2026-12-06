@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..kernel.schemas import SecurityViolationError, TaskRequest
+from ..kernel.schemas import SecurityViolationError, StaticParameters, TaskRequest
 from ..tools.format_tools import render_discovery_csv
 from ..tools.rule_tools import find_injection_indicators
 from ._files import (
@@ -173,7 +173,7 @@ class DiscoveryPipeline:
 
     def to_task_request(
         self, manifest: DiscoveredDatasetManifest, experiment_date: date | str | None = None,
-        *, input_root: Path | None = None,
+        *, input_root: Path | None = None, static_params: StaticParameters | None = None,
     ) -> TaskRequest:
         """Verify raw bytes and optionally publish a separate, canonical task input."""
         if (
@@ -217,6 +217,7 @@ class DiscoveryPipeline:
             experiment_date=experiment_date.isoformat(),
             requested_by="discovery",
             instrument_metadata_policy="data_only_no_ledger",
+            static_params=static_params or {},
             metadata={
                 "dataset_id": manifest.dataset_id,
                 "sha256": manifest.sha256,
@@ -226,6 +227,8 @@ class DiscoveryPipeline:
                 "format_profile": table.profile.model_dump(mode="json"),
             },
         )
+        if task.static_params:
+            task.metadata["static_params"] = task.model_dump(mode="json")["static_params"]
         if input_root is None:
             return task
 

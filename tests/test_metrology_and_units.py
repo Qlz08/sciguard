@@ -67,6 +67,8 @@ def test_unit_algebra_and_no_unit_placeholder() -> None:
     assert u_poly == "mV"
 
     u_pchip_sens, _ = derive_parameter_unit("piecewise_spline", "℃", "Ω", role="sensitivity")
+    assert derive_parameter_unit("piecewise_spline", "℃", "Ω")[0] == u_pchip_sens
+    assert derive_parameter_unit("damped_sinusoid", "ms", "degrees")[0] == "ms"
     assert u_pchip_sens == "Ω/℃"
 
     u_rep_empty, _ = derive_parameter_unit("repeat_group_sample_sem", "g", "unit")

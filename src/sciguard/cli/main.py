@@ -48,6 +48,8 @@ from sciguard.kernel.schemas import (
     SciGuardError,
     SecurityViolationError,
     SopStep,
+    StaticParameters,
+    StaticPhysicalParameter,
     TaskRequest,
     TaskState,
 )
@@ -1579,10 +1581,31 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--experiment-date", metavar="YYYY-MM-DD")
     parser.add_argument("--staging-dir", type=Path, help="Explicit root for payloads outside the catalog directory")
     parser.add_argument("--prepare-only", action="store_true", help="Prepare and check the input before model execution")
+    parser.add_argument(
+        "--static-param", action="append", default=[], metavar="NAME=VALUE:UNIT[:U_B]",
+        help="Human-confirmed scalar and optional standard Type B uncertainty in the same unit (repeatable)",
+    )
+
+
+def _parse_static_params(entries: list[str]) -> StaticParameters:
+    params: StaticParameters = {}
+    for entry in entries:
+        name, sep, payload = entry.partition("=")
+        parts = payload.split(":")
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,31}", name) or len(parts) not in (2, 3):
+            raise ValueError("--static-param must use NAME=VALUE:UNIT[:U_B]")
+        if name in params:
+            raise ValueError(f"Duplicate --static-param {name!r}")
+        param = StaticPhysicalParameter(
+            value=float(parts[0]), unit=parts[1], u_b=float(parts[2]) if len(parts) == 3 else None,
+        )
+        params[name] = param
+    return params
 
 
 def _run_catalog_task(args: argparse.Namespace) -> int:
     try:
+        static_params = _parse_static_params(args.static_param)
         experiment_date = None
         if args.experiment_date is not None:
             experiment_date = date.fromisoformat(args.experiment_date)
@@ -1616,7 +1639,9 @@ def _run_catalog_task(args: argparse.Namespace) -> int:
             raw = Path(manifest.staged_path)
             if any(raw.is_relative_to(root.resolve()) for root in (outputs, OUTPUTS_DIR)):
                 raise SecurityViolationError("Writable output root would expose the raw discovery input")
-        request = pipeline.to_task_request(manifest, experiment_date, input_root=prepared_root)
+        request = pipeline.to_task_request(
+            manifest, experiment_date, input_root=prepared_root, static_params=static_params,
+        )
         read_roots = [Path(request.dataset_path).parent]
         task_output = (outputs / request.task_id).resolve()
         if any(task_output.is_relative_to(root) or root.is_relative_to(task_output) for root in read_roots):

@@ -186,6 +186,41 @@ def test_cli_rejects_missing_dataset_id(tmp_path: Path, capsys: pytest.CaptureFi
     assert "Dataset ID not found" in capsys.readouterr().err
 
 
+def test_cli_prepares_human_static_parameters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pipeline, manifest = _discover(tmp_path)
+    original = DiscoveryPipeline.to_task_request
+    prepared = []
+
+    def capture(self, *args, **kwargs):
+        task = original(self, *args, **kwargs)
+        prepared.append(task)
+        return task
+
+    monkeypatch.setattr(DiscoveryPipeline, "to_task_request", capture)
+    assert main([
+        "run", "--catalog", str(pipeline.catalog_path), "--dataset-id", manifest.dataset_id, "--prepare-only",
+        "--static-param", "L=0.373:m:0.001", "--static-param", "mass=20:g",
+    ]) == 0
+    [task] = prepared
+    assert task.static_params["L"].model_dump() == {"value": 0.373, "unit": "m", "u_b": 0.001}
+    assert task.static_params["mass"].u_b is None
+    provenance = json.loads(Path(task.manifest_path).read_text(encoding="utf-8"))
+    assert provenance["static_params"] == task.metadata["static_params"] == task.model_dump()["static_params"]
+
+
+@pytest.mark.parametrize("params", [
+    ["L=NaN:m"], ["L=0.373:m:-0.001"], ["L=0.373:s"], ["L=0:m"],
+    ["L=0.373:m", "L=0.4:m"], ["L=0.373"], ["L=0.373:unknown"],
+])
+def test_cli_rejects_invalid_static_parameters(tmp_path: Path, params: list[str]) -> None:
+    pipeline, manifest = _discover(tmp_path)
+    assert main([
+        "run", "--catalog", str(pipeline.catalog_path), "--dataset-id", manifest.dataset_id, "--prepare-only",
+        *(part for arg in params for part in ("--static-param", arg)),
+    ]) != 0
+    assert not (tmp_path / "prepared").exists()
+
+
 def test_cli_rejects_output_root_that_exposes_the_raw_input(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     pipeline, manifest = _discover(tmp_path)
     assert main([

@@ -9,15 +9,16 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from itertools import chain, islice
+from itertools import chain, islice, pairwise
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from ..kernel.gateway import ToolGateway
 from ..kernel.schemas import FormatValidationError, Lease, Role, SopStep, TabularFormatProfile
 from ..kernel.state_machine import TaskStateMachine
 from .bundle_tools import VALID_MISSING_PLACEHOLDERS, detect_hysteresis_pairs, validate_numeric_column_values
-from .metrology import normalize_unit_to_si
+from .metrology import convert_unit_scale, normalize_unit_to_si
 
 DEFAULT_MISSING_TOKENS: set[str] = {
     "",
@@ -407,6 +408,52 @@ def _compute_monotonicity(xs: list[float], ys: list[float]) -> str:
     return "non_monotonic"
 
 
+def _oscillation_features(
+    xs: list[float], ys: list[float], linear_r2: float | None, is_time_axis: bool,
+) -> dict[str, Any]:
+    scale = max(abs(v) for v in ys) or 1.0
+    scaled = [v / scale for v in ys]
+    mean = math.fsum(scaled) / len(scaled)
+    centered = [v - mean for v in scaled]
+    rms = math.sqrt(math.fsum(v * v for v in centered) / len(centered))
+    crest = max(abs(v) for v in centered) / rms if rms else 0.0
+    crossings: dict[bool, list[float]] = {True: [], False: []}
+    last_x, last_y = 0.0, 0.0
+    for x, y in sorted(zip(xs, centered), key=lambda pair: pair[0]):
+        if not y:
+            continue
+        if last_y and x > last_x and (last_y > 0) != (y > 0):
+            crossing = last_x + (x - last_x) * abs(last_y) / (abs(last_y) + abs(y))
+            crossings[y > 0].append(crossing)
+        last_x, last_y = x, y
+    periods = [
+        b - a for points in crossings.values() for a, b in pairwise(points) if b > a
+    ]
+    cycles = max(0, *(len(points) - 1 for points in crossings.values()))
+    period = median(periods) if periods else None
+    regular = period is not None and sum(abs(p / period - 1) <= 0.25 for p in periods) >= 0.75 * len(periods)
+    return {
+        "zero_crossing_count": sum(map(len, crossings.values())),
+        "oscillation_cycles_est": cycles,
+        "estimated_period": period,
+        "crest_factor": crest,
+        "is_oscillatory_candidate": bool(
+            is_time_axis and len(set(xs)) >= 12 and cycles >= 3 and regular
+            and linear_r2 is not None and linear_r2 < 0.2
+        ),
+    }
+
+
+def _compatible_units(unit: str, reference: str) -> bool:
+    if not unit or not reference:
+        return False
+    try:
+        convert_unit_scale(1, unit, reference)
+    except (ValueError, ArithmeticError):
+        return False
+    return True
+
+
 def probe_dataset_modeling_features(
     gateway: ToolGateway,
     role: Role,
@@ -612,8 +659,30 @@ def _probe_dataset_modeling_features_impl(
                 "curvature_gain_max": curv_gain_max,
                 "best_poly_degree": best_poly_degree,
                 "curvature_gain": curv_gain_max,
+                **_oscillation_features(
+                    paired_x, paired_y, lin_r2, _compatible_units(x_unit_literal, "s"),
+                ),
             }
         )
+
+    for idx, channel in enumerate(channels):
+        channel["is_derivative_noise_candidate"] = False
+        if not _compatible_units(x_unit_literal, "s"):
+            continue
+        for near in channels[max(0, idx - 1):idx] + channels[idx + 1:idx + 2]:
+            unit = str(near["y_unit_literal"])
+            noisy_crossings = (
+                near["is_oscillatory_candidate"] and not channel["is_oscillatory_candidate"]
+                and channel["zero_crossing_count"] > 2 * near["zero_crossing_count"]
+            )
+            if not (channel["crest_factor"] >= 4 or noisy_crossings):
+                continue
+            if not unit or not _compatible_units(channel["y_unit_literal"], f"({unit})/({x_unit_literal})"):
+                continue
+            channel["is_derivative_noise_candidate"] = True
+            if near["is_oscillatory_candidate"] and channel["valid_n"] >= 12:
+                channel["oscillation_reference_channel"] = near["channel_name"]
+                break
 
     return {
         "dataset_path": str(safe_path),

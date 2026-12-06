@@ -23,7 +23,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 
 import numpy as np
-from scipy import interpolate, stats
+from scipy import interpolate, optimize, signal, stats
 
 MISSING_TOKENS = {
     "", "未记录", "缺失", "无", "N/A", "NA", "n/a", "null", "NULL", "None", "NaN", "nan", "--", "-",
@@ -171,6 +171,7 @@ def _preprocess_unit_expr(unit_str):
     s = re.sub(r"[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+", lambda m: "^" + m.group(0).translate(_SUPERSCRIPT_TRANS), s)
     s = re.sub(r"\^+", "^", s)
     s = s.replace("·", "*").replace("⋅", "*").replace("•", "*").replace("×", "*")
+    s = re.sub(r"(?<=[A-Za-z0-9_)])\s+(?=[A-Za-z_(])", "*", s)
     return _strip_outer_balanced_parens(re.sub(r"\s+", "", s))
 
 def _tokenize_unit_expr(expr):
@@ -338,7 +339,7 @@ def derive_parameter_unit(model_name, x_unit="", y_unit="", role="primary"):
     m = str(model_name or "").strip()
     r = str(role or "primary").strip()
 
-    if m == "linear" or (m == "piecewise_spline" and r == "sensitivity"):
+    if m == "linear" or (m == "piecewise_spline" and r in {"primary", "sensitivity"}):
         if yu and xu:
             return f"{yu}/{xu}", []
         if yu and not xu:
@@ -367,6 +368,9 @@ def derive_parameter_unit(model_name, x_unit="", y_unit="", role="primary"):
     if m == "power_law":
         return "dimensionless", []
 
+    if m == "damped_sinusoid":
+        return (xu, []) if xu else ("", ["Missing x_unit for damped_sinusoid period."])
+
     if m in (
         "polynomial_deg2",
         "polynomial_deg3",
@@ -384,7 +388,15 @@ def derive_parameter_unit(model_name, x_unit="", y_unit="", role="primary"):
         return yu, []
     return "dimensionless", []
 
-def format_value_with_uncertainty(value, uncertainty):
+def format_value_with_uncertainty(value, uncertainty, *, preserve_zero=False):
+    if preserve_zero and uncertainty == 0.0:
+        v = Decimal(f"{value:.12g}")
+        places = max(0, -v.as_tuple().exponent)
+        return {
+            "value_raw": value, "value_rounded": float(v), "value_formatted": f"{v:.{places}f}",
+            "uncertainty_raw": 0.0, "uncertainty_rounded": 0.0, "uncertainty_formatted": f"{0:.{places}f}",
+            "sig_figs": 1, "decimal_places": places,
+        }
     u_is_valid = math.isfinite(uncertainty) and uncertainty > 0.0
     u_raw = float(uncertainty) if u_is_valid else 1e-6
     d_u = Decimal(f"{u_raw:.12g}")
@@ -659,6 +671,110 @@ def prepare_hysteresis_rows(rows, plan):
         })
     return enriched, diagnostics
 
+def _damped_curve(t, theta_0, amplitude, gamma, omega, phi):
+    return theta_0 + amplitude * np.exp(-gamma * t) * np.cos(omega * t + phi)
+
+
+def _fit_damped_sinusoid(x, y, x_unit, y_unit):
+    model = "damped_sinusoid"
+    n = len(x)
+    elapsed = x - np.min(x)
+    times = np.unique(elapsed)
+    if len(times) < 12 or not x_unit or np.ptp(y) <= 0:
+        return {"model": model, "status": "insufficient_data", "valid_n": n, "unit_warnings": []}
+    convert_unit_scale(1, x_unit, "s")
+
+    # Normalize elapsed time by the observation span to condition the fit. Only the
+    # spectral initializer trims spikes; all observations enter curve_fit and Grubbs.
+    span = float(times[-1])
+    t = elapsed / span
+    order = np.argsort(t, kind="stable")
+    seed_idx = order[np.linspace(0, n - 1, min(n, 4096), dtype=int)]
+    seed_t = t[seed_idx]
+    low, high = np.percentile(y, [2, 98])
+    seed_y = np.clip(y[seed_idx], low, high)
+    centered = seed_y - np.mean(seed_y)
+    if np.ptp(centered) <= 0:
+        return {"model": model, "status": "insufficient_data", "valid_n": n, "unit_warnings": []}
+
+    omega_low = 2 * math.pi
+    omega_high = min(math.pi * span / float(np.median(np.diff(times))), 2 * math.pi * 1000)
+    grid = np.linspace(omega_low, omega_high, 4096)
+    # Bound the sample-by-frequency arrays allocated by SciPy under the sandbox memory cap.
+    power = np.concatenate([signal.lombscargle(seed_t, centered, chunk) for chunk in np.array_split(grid, 64)])
+    seeds = [float(grid[np.argmax(power)])]
+    crossings = np.flatnonzero(np.diff(np.signbit(centered)))
+    if len(crossings) >= 3:
+        t_cross = seed_t[crossings] - centered[crossings] * (
+            (seed_t[crossings + 1] - seed_t[crossings]) / (centered[crossings + 1] - centered[crossings])
+        )
+        periods = t_cross[2:] - t_cross[:-2]
+        if np.any(periods > 0):
+            frequency = float(2 * math.pi / np.median(periods[periods > 0]))
+            if omega_low <= frequency <= omega_high and abs(frequency - seeds[0]) > 0.1:
+                seeds.append(frequency)
+
+    early = np.abs(centered[seed_t <= 0.25])
+    late = np.abs(centered[seed_t >= 0.75])
+    early_amp = float(np.percentile(early, 90))
+    late_amp = float(np.percentile(late, 90))
+    gamma_seed = min(5.0, max(0.0, math.log(early_amp / late_amp) / 0.75)) if early_amp > 0 and late_amp > 0 else 0.0
+    names = ("theta_0", "A", "gamma", "omega", "phi")
+    best = None
+    for omega_seed in seeds:
+        envelope = np.exp(-gamma_seed * seed_t)
+        features = np.column_stack((np.ones(len(seed_t)), envelope * np.cos(omega_seed * seed_t),
+                                   envelope * np.sin(omega_seed * seed_t)))
+        offset, in_phase, quadrature = np.linalg.lstsq(features, seed_y, rcond=None)[0]
+        p0 = (offset, max(math.hypot(in_phase, quadrature), np.finfo(float).eps), gamma_seed,
+              omega_seed, math.atan2(-quadrature, in_phase))
+        try:
+            fitted, covariance = optimize.curve_fit(
+                _damped_curve, t, y, p0=p0,
+                bounds=([-np.inf, np.finfo(float).tiny, 0.0, omega_low, -np.inf],
+                        [np.inf, np.inf, np.inf, omega_high, np.inf]),
+                x_scale="jac", max_nfev=1200,
+            )
+        except (RuntimeError, ValueError):
+            continue
+        if not np.all(np.isfinite(fitted)) or not np.all(np.isfinite(covariance)) or np.any(np.diag(covariance) < 0):
+            continue
+        y_hat = _damped_curve(t, *fitted)
+        ss_res = float(np.sum((y - y_hat) ** 2))
+        if math.isfinite(ss_res) and (best is None or ss_res < best[0]):
+            best = ss_res, fitted, covariance
+
+    if best is None:
+        return {"model": model, "status": "fit_failed", "valid_n": n, "unit_warnings": []}
+
+    ss_res, fitted, covariance = best
+    time_scale = np.array([1.0, 1.0, 1 / span, 1 / span, 1.0])
+    fitted = fitted * time_scale
+    fitted[4] = (fitted[4] + math.pi) % (2 * math.pi) - math.pi
+    covariance = covariance * np.outer(time_scale, time_scale)
+    params = dict(zip(names, fitted.tolist()))
+    stderr = dict(zip(names, np.sqrt(np.diag(covariance)).tolist()))
+    omega = params["omega"]
+    period = 2 * math.pi / omega
+    period_stderr = period * stderr["omega"] / omega
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    fmt = format_value_with_uncertainty(period, period_stderr, preserve_zero=True)
+    return {
+        "model": model, "status": "ok", "valid_n": n,
+        "params": params, "param_stderr": stderr,
+        "parameter_order": list(names), "covariance": covariance.tolist(),
+        "parameter_units": {"theta_0": y_unit, "A": y_unit, "gamma": f"1/{x_unit}",
+                            "omega": f"rad/{x_unit}", "phi": "rad"},
+        "time_origin": float(np.min(x)), "period": period, "period_stderr": period_stderr,
+        "period_unit": x_unit, "r2": 1 - ss_res / ss_tot, "rmse": math.sqrt(ss_res / n),
+        "residual_std": math.sqrt(ss_res / (n - len(names))),
+        "primary_param": period, "primary_param_formatted": fmt["value_formatted"],
+        "u_a_value": period_stderr, "u_a_formatted": fmt["uncertainty_formatted"],
+        "u_a_sig_figs": fmt["sig_figs"], "u_a_unit": x_unit, "unit_warnings": [],
+        "u_a_basis": "Period standard error (2*pi/omega**2)*u_A(omega) from fit covariance",
+    }
+
+
 def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
     x_arr = np.asarray(xs, dtype=float)
     y_arr = np.asarray(ys, dtype=float)
@@ -666,6 +782,9 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
     min_n = 1 if model_name == "summary_stats" else (4 if model_name == "polynomial_deg3" else 3)
     if n < min_n:
         return {"model": model_name, "status": "insufficient_data", "valid_n": n, "unit_warnings": []}
+
+    if model_name == "damped_sinusoid":
+        return _fit_damped_sinusoid(x_arr, y_arr, x_unit, y_unit)
 
     if model_name == "linear":
         if np.ptp(x_arr) <= 1e-30:
@@ -858,11 +977,11 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
         max_sens = float(np.max(dy_dx))
         min_idx = int(np.argmin(y_s))
         max_idx = int(np.argmax(y_s))
-        diffs = np.diff(y_s)
-        disp_ua = float(np.std(diffs, ddof=1) / math.sqrt(len(y_s))) if len(diffs) >= 2 else float(abs(diffs[0]) if len(diffs) == 1 else 0.0)
-        u_unit, u_warns = derive_parameter_unit("piecewise_spline", x_unit, y_unit)
+        secant_magnitudes = np.abs(np.diff(y_s) / np.diff(x_s))
+        mean_sensitivity = float(np.mean(secant_magnitudes))
+        sensitivity_sem = float(np.std(secant_magnitudes, ddof=1) / math.sqrt(len(secant_magnitudes)))
         sens_unit, sens_warns = derive_parameter_unit("piecewise_spline", x_unit, y_unit, role="sensitivity")
-        fmt = format_value_with_uncertainty(max_sens, disp_ua)
+        fmt = format_value_with_uncertainty(mean_sensitivity, sensitivity_sem)
         return {
             "model": "piecewise_spline",
             "status": "ok",
@@ -877,14 +996,14 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
             "max_y_x": float(x_s[max_idx]),
             "x_knots": [float(v) for v in x_s],
             "y_knots": [float(v) for v in y_s],
-            "primary_param": max_sens,
+            "primary_param": mean_sensitivity,
             "primary_param_formatted": fmt["value_formatted"],
-            "u_a_value": disp_ua,
+            "u_a_value": sensitivity_sem,
             "u_a_formatted": fmt["uncertainty_formatted"],
             "u_a_sig_figs": fmt["sig_figs"],
-            "u_a_unit": u_unit,
-            "unit_warnings": u_warns + sens_warns,
-            "u_a_basis": "PCHIP piecewise spline adjacent-step dispersion std(diff(y_s))/sqrt(k); no global linear slope assumed",
+            "u_a_unit": sens_unit,
+            "unit_warnings": sens_warns,
+            "u_a_basis": "Sample SEM of absolute adjacent secant slopes; PCHIP derivative extrema are diagnostics",
             "params": {
                 "knot_count": len(x_s),
                 "min_abs_sensitivity": min_sens,
@@ -938,6 +1057,9 @@ def evaluate_curve(fit_info, grid_x):
     if m == "power_law":
         valid = np.where(gx > 0.0, gx, np.nan)
         return np.exp(fit_info["a"]) * (valid ** fit_info["b"])
+    if m == "damped_sinusoid":
+        p = fit_info["params"]
+        return _damped_curve(gx - fit_info["time_origin"], p["theta_0"], p["A"], p["gamma"], p["omega"], p["phi"])
     if m == "piecewise_spline":
         pchip = interpolate.PchipInterpolator(np.array(fit_info["x_knots"]), np.array(fit_info["y_knots"]))
         return pchip(gx)
@@ -969,6 +1091,8 @@ def compute_u_a_entries_and_channels(rows, plan):
                 p_labels.append(rec_lbl)
 
         primary_fit = fit_channel_model(px, py, spec["primary_model"], x_unit=x_unit, y_unit=y_unit)
+        if spec["primary_model"] == "damped_sinusoid" and primary_fit["status"] != "ok":
+            raise ValueError(f"DAMPED_SINUSOID_FIT_FAILED: {ch!r} ({primary_fit['status']})")
         comp_fit = None
         if spec.get("comparison_model"):
             comp_fit = fit_channel_model(px, py, spec["comparison_model"], x_unit=x_unit, y_unit=y_unit)
@@ -987,7 +1111,7 @@ def compute_u_a_entries_and_channels(rows, plan):
                 "outliers": [],
                 "note": "分段保单调插值 (PCHIP) 在观测节点处残差恒为 0，不适用残差 Grubbs 检验",
             }
-        elif grouping != "per_channel":
+        elif grouping != "per_channel" and spec["primary_model"] != "damped_sinusoid":
             grp_vals = {}
             grp_lbls = {}
             for xv, yv, rl in zip(px, py, p_labels):
@@ -1141,6 +1265,15 @@ def compute_u_a_entries_and_channels(rows, plan):
         })
 
     return channel_results, u_a_entries
+
+
+def primary_summary_inputs(fit):
+    primary = float(fit.get("primary_param") if fit.get("primary_param") is not None else (fit.get("r2") or 0.0))
+    preserve_zero = fit["model"] in {"damped_sinusoid", "piecewise_spline"}
+    u_a = fit.get("u_a_value")
+    if u_a is None or not math.isfinite(u_a) or (u_a == 0 and not preserve_zero):
+        u_a = 1e-6
+    return primary, u_a, preserve_zero
 
 def _pick_col(headers, aliases):
     for h in headers:
@@ -1516,6 +1649,49 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full):
         "unit_conversions": sorted(set(unit_conversions)),
     }
 
+def evaluate_explicit_pendulum_length(plan, channel_results):
+    length = (plan.get("static_params") or {}).get("L")
+    if length is None:
+        return []
+    channel = next((c for c in channel_results if c["primary_model"] == "damped_sinusoid"), None)
+    if channel is None:
+        return []
+    import sympy as sp
+
+    fit = channel["primary_fit"]
+    length_m, length_scale, _ = convert_unit_scale(length["value"], length["unit"], "m")
+    if length_m <= 0:
+        raise ValueError("Pendulum length L must be positive")
+    length_u_b_m = float(length.get("u_b") or 0) * length_scale
+    seconds_per_x, _, _ = convert_unit_scale(1, fit["period_unit"], "s")
+    omega_si = fit["params"]["omega"] / seconds_per_x
+    omega_u_a = fit["param_stderr"]["omega"] / seconds_per_x
+    omega, L = sp.symbols("omega L", positive=True)
+    expression = omega ** 2 * L
+    values = {omega: omega_si, L: length_m}
+    g = float(expression.subs(values))
+    derivatives = {str(sym): sp.diff(expression, sym) for sym in values}
+    partials = {name: float(derivative.subs(values)) for name, derivative in derivatives.items()}
+    u_a_g = abs(partials["omega"]) * omega_u_a
+    u_b_g = abs(partials["L"]) * length_u_b_m
+    u_c = math.hypot(u_a_g, u_b_g)
+    formatted = format_value_with_uncertainty(g, u_c, preserve_zero=True)
+    return [{
+        "symbol": "g", "formula": str(expression), "unit": "m/s^2", "channel_name": channel["channel_name"],
+        "value_raw": g, "u_a": u_a_g, "u_b": u_b_g, "u_c_raw": u_c,
+        "value_formatted": formatted["value_formatted"], "u_c_formatted": formatted["uncertainty_formatted"],
+        "u_c_sig_figs": formatted["sig_figs"], "clause": "V3-CL-05",
+        "uncertainty_assumption": "Independent fitted frequency and human-supplied length",
+        "partial_derivatives": {name: str(derivative) for name, derivative in derivatives.items()},
+        "partial_values": partials,
+        "inputs": {
+            "L": {"source": "human_explicit", "value": length_m, "unit": "m",
+                  "u_b": length_u_b_m if length.get("u_b") is not None else None, "supplied": length},
+            "omega": {"source": "damped_sinusoid_fit", "value": omega_si, "unit": "rad/s", "u_a": omega_u_a},
+        },
+    }]
+
+
 def evaluate_indirect_formulas_sympy(
     plan_cfg,
     channel_results_full,
@@ -1789,6 +1965,8 @@ def _format_param_box(p_fit, x_unit, y_unit):
     if m == "piecewise_spline":
         su = p_fit.get("sensitivity_unit") or derive_parameter_unit("piecewise_spline", x_unit, y_unit, role="sensitivity")[0]
         return f"节点={p_fit.get('knot_count')}, max|dy/dx|={p_fit.get('max_abs_sensitivity'):.3g} {su}"
+    if m == "damped_sinusoid":
+        return f"T={p_fit['primary_param_formatted']} {u}, RMSE={p_fit['rmse']:.3g}"
     if m == "summary_stats":
         return f"mean={p_fit.get('primary_param_formatted')} {u}"
     return ""
@@ -1825,12 +2003,22 @@ with warnings.catch_warnings(record=True) as wlist:
     x_col = PLAN["x_column"]
     x_unit_plan = _clean_unit(PLAN.get("x_unit_literal", ""))
     x_lbl = _axis_label(x_col, x_unit_plan)
+    has_damped = any(ch["primary_model"] == "damped_sinusoid" for ch in channel_results_full)
 
-    if strat == "multi_subplot_per_channel" and n_ch >= 2:
+    if n_ch >= 2 and (strat == "multi_subplot_per_channel" or has_damped):
         ncols = 4 if n_ch >= 7 else (3 if n_ch >= 5 else 2)
         nrows = math.ceil(n_ch / ncols)
-        fig, axes = plt.subplots(nrows, ncols, figsize=(4.9 * ncols, 4.1 * nrows), constrained_layout=True)
-        axes_flat = np.atleast_1d(axes).ravel()
+        if has_damped:
+            fig, axes = plt.subplots(
+                2 * nrows, ncols, squeeze=False, height_ratios=[3, 1] * nrows,
+                figsize=(4.9 * ncols, 5.7 * nrows), constrained_layout=True,
+            )
+            axes_flat = axes[::2].ravel()
+            residual_axes = axes[1::2].ravel()
+        else:
+            fig, axes = plt.subplots(nrows, ncols, figsize=(4.9 * ncols, 4.1 * nrows), constrained_layout=True)
+            axes_flat = np.atleast_1d(axes).ravel()
+            residual_axes = []
         for idx, ch_res in enumerate(channel_results_full):
             ax = axes_flat[idx]
             px = np.asarray(ch_res["px"], dtype=float)
@@ -1869,6 +2057,14 @@ with warnings.catch_warnings(record=True) as wlist:
                     fontsize=7.2,
                     bbox={"boxstyle": "round,pad=0.25", "facecolor": "#ffffff", "alpha": 0.85, "edgecolor": "#cccccc"},
                 )
+            if has_damped:
+                resid_ax = residual_axes[idx]
+                y_hat = evaluate_curve(p_fit, px)
+                if y_hat is not None:
+                    resid_ax.axhline(0, color="#555555", linestyle="--", linewidth=1)
+                    resid_ax.scatter(px, py - y_hat, s=12, color="#2ca02c")
+                resid_ax.set_xlabel(x_lbl, fontsize=9)
+                resid_ax.set_ylabel(_axis_label("残差", y_unit_ch), fontsize=9)
             plot_annotations.append({
                 "channel_name": ch_res["channel_name"],
                 "title": title_txt,
@@ -1876,9 +2072,12 @@ with warnings.catch_warnings(record=True) as wlist:
                 "ylabel": y_lbl,
                 "r2_badge": r2_badge,
                 "param_box": param_box,
+                "residual_subplot": has_damped,
             })
         for extra_idx in range(n_ch, len(axes_flat)):
             axes_flat[extra_idx].set_visible(False)
+            if has_damped:
+                residual_axes[extra_idx].set_visible(False)
         fig.suptitle(f"{PLAN['experiment_type']} 多通道物理拟合与对比 (n_ch={n_ch}, n_uA={len(u_a_entries)})", fontsize=12)
         fig.savefig(plot_path, dpi=150)
         plt.close(fig)
@@ -1973,6 +2172,7 @@ with warnings.catch_warnings(record=True) as wlist:
             "ylabel": y_lbl,
             "r2_badge": r2_badge,
             "param_box": param_box,
+            "residual_subplot": True,
         })
 
     for w in wlist:
@@ -2068,13 +2268,8 @@ if bundle_nodes is not None:
 
 first_ch = channel_results[0]
 first_pf = first_ch["primary_fit"]
-primary_raw = float(first_pf.get("primary_param") if first_pf.get("primary_param") is not None else (first_pf.get("r2") or 0.0))
-numeric_uas = [
-    float(u["u_a_value"])
-    for u in u_a_entries
-    if u.get("u_a_value") is not None and math.isfinite(float(u["u_a_value"])) and float(u["u_a_value"]) > 0.0
-]
-u_a_summary = float(numeric_uas[0]) if numeric_uas else 1e-6
+primary_raw, u_a_summary, preserve_zero = primary_summary_inputs(first_pf)
+primary_unit = first_pf.get("u_a_unit") or "dimensionless"
 
 ext_u_ch0 = first_ch.get("external_ledger_uncertainty")
 if ext_u_ch0 and float(ext_u_ch0.get("u_b_value") or 0.0) > 0.0:
@@ -2085,8 +2280,8 @@ else:
     u_b_basis = "none"
 
 u_c_raw = math.sqrt(u_a_summary ** 2 + u_b_summary ** 2)
-primary_fmt = format_value_with_uncertainty(primary_raw, u_c_raw)
-ua_fmt = format_value_with_uncertainty(primary_raw, u_a_summary)
+primary_fmt = format_value_with_uncertainty(primary_raw, u_c_raw, preserve_zero=preserve_zero)
+ua_fmt = format_value_with_uncertainty(primary_raw, u_a_summary, preserve_zero=preserve_zero)
 ub_fmt = format_value_with_uncertainty(primary_raw, u_b_summary) if u_b_summary > 0.0 else None
 
 any_bundle_ub_gt_zero = (
@@ -2121,7 +2316,9 @@ result_payload = {
     "primary_value_raw": primary_raw,
     "primary_value_rounded": primary_fmt["value_rounded"],
     "primary_value_formatted": primary_fmt["value_formatted"],
-    "primary_unit": first_pf.get("u_a_unit") or "dimensionless",
+    "primary_unit": primary_unit,
+    "u_a_unit": primary_unit,
+    "u_c_unit": primary_unit,
     "u_a": u_a_summary,
     "u_a_raw": u_a_summary,
     "u_a_formatted": ua_fmt["uncertainty_formatted"],
@@ -2138,6 +2335,9 @@ result_payload = {
     "glyph_warnings": glyph_warnings,
     "clause_trace": ["V3-CL-01", "V3-CL-03", "V3-CL-04", "V3-CL-05"],
 }
+if PLAN.get("static_params"):
+    result_payload["static_params"] = PLAN["static_params"]
+    result_payload["indirect_results"] = evaluate_explicit_pendulum_length(PLAN, channel_results_full)
 if bundle_cfg is not None:
     result_payload["bundle_id"] = bundle_cfg.get("bundle_id")
     result_payload["bundle_sha256"] = bundle_cfg.get("bundle_sha256")
@@ -2391,18 +2591,30 @@ else:
 
 # Independent verification of Decimal deterministic rounding + external ledger u_B on top-level summary
 exp_first_pf = expected_channels_full[0]["primary_fit"]
-exp_primary_raw = float(exp_first_pf.get("primary_param") if exp_first_pf.get("primary_param") is not None else (exp_first_pf.get("r2") or 0.0))
-exp_numeric_uas = [
-    float(u["u_a_value"])
-    for u in expected_u_a
-    if u.get("u_a_value") is not None and math.isfinite(float(u["u_a_value"])) and float(u["u_a_value"]) > 0.0
-]
-exp_u_a_summary = float(exp_numeric_uas[0]) if exp_numeric_uas else 1e-6
+exp_primary_raw, exp_u_a_summary, preserve_zero = primary_summary_inputs(exp_first_pf)
 exp_ext_ch0 = expected_channels_full[0].get("external_ledger_uncertainty")
 exp_u_b_summary = float(exp_ext_ch0.get("u_b_value") or 0.0) if exp_ext_ch0 else 0.0
 exp_u_c_raw = math.sqrt(exp_u_a_summary ** 2 + exp_u_b_summary ** 2)
-exp_primary_fmt = format_value_with_uncertainty(exp_primary_raw, exp_u_c_raw)
-exp_ua_fmt = format_value_with_uncertainty(exp_primary_raw, exp_u_a_summary)
+exp_primary_fmt = format_value_with_uncertainty(exp_primary_raw, exp_u_c_raw, preserve_zero=preserve_zero)
+exp_ua_fmt = format_value_with_uncertainty(exp_primary_raw, exp_u_a_summary, preserve_zero=preserve_zero)
+
+exp_primary_unit = exp_first_pf.get("u_a_unit") or "dimensionless"
+for key in ("primary_unit", "u_c_unit", "u_a_unit"):
+    actual_unit = compute_res.get(key)
+    try:
+        same_scale = bool(_clean_unit(actual_unit)) and math.isclose(
+            convert_unit_scale(1, actual_unit, exp_primary_unit)[1], 1.0, rel_tol=1e-12,
+        )
+    except (ValueError, ArithmeticError):
+        same_scale = False
+    if not same_scale:
+        hard_failures.append(f"{key} mismatch: got {actual_unit!r}, expected {exp_primary_unit!r}")
+
+if PLAN.get("static_params"):
+    if compute_res.get("static_params") != PLAN["static_params"]:
+        hard_failures.append("Explicit static parameters differ from the verified plan")
+    if compute_res.get("indirect_results") != evaluate_explicit_pendulum_length(PLAN, expected_channels_full):
+        hard_failures.append("Explicit pendulum indirect_results differ from independent SymPy recomputation")
 
 act_u_b = float(compute_res.get("u_b") or 0.0)
 if abs(act_u_b - exp_u_b_summary) > max(1e-8, 0.02 * abs(exp_u_b_summary)):
@@ -2554,6 +2766,7 @@ if PLAN.get("indirect_formulas"):
                         hard_failures.append(f"report_draft.md omits constant disclosure '{cs['symbol']}'")
 
 checks = {
+    "result_units": {key: compute_res.get(key) for key in ("primary_unit", "u_c_unit", "u_a_unit")},
     "plan_sha256": PLAN_SHA256,
     "verified_channel_count": len(expected_channels_full),
     "verified_u_a_count": len(expected_u_a),
