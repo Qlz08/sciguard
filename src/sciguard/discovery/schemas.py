@@ -19,6 +19,15 @@ from pydantic import (
 
 DEFAULT_EXTENSIONS = ("csv", "tsv", "txt")
 DEFAULT_LICENSES = ("CC-BY-4.0", "CC0-1.0", "MIT", "BSD-3-Clause")
+_LICENSE_IDS = {license_id.casefold(): license_id for license_id in DEFAULT_LICENSES}
+_LICENSE_IDS.update({"cc-zero": "CC0-1.0", "cc0": "CC0-1.0"})
+
+
+def normalize_license_id(value: str) -> str:
+    """Canonicalize known identifiers and exact aliases without guessing a license version."""
+    stripped = value.strip()
+    return _LICENSE_IDS.get(stripped.casefold(), stripped)
+
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]

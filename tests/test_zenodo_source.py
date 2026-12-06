@@ -5,10 +5,14 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import socket
+import ssl
 from email.message import Message
+from http.client import RemoteDisconnected
 from importlib import import_module
 from pathlib import Path
+from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPSHandler, Request
 from urllib.response import addinfourl
@@ -127,7 +131,8 @@ def test_zenodo_pipeline_validates_and_creates_task_request(tmp_path: Path) -> N
     assert params["sort"] == ["bestmatch"] and params["size"] == ["10"]
     assert "access.status:open" in params["q"][0] and "files.types:csv" in params["q"][0]
     assert "metadata.resource_type.id:dataset" in params["q"][0]
-    assert '"pendulum"' in params["q"][0] and '\"mechanics\"' in params["q"][0]
+    assert '"pendulum"' in params["q"][0] and '"mechanics"' not in params["q"][0]
+    assert candidate.metadata["query"]["domain"] == "mechanics"
     assert '\"free \\\"decay\\\"\"' in params["q"][0]
     assert request.get_header("User-agent") == "SciGuard-Discovery/0.1"
     assert request.get_header("Authorization") is None
@@ -209,6 +214,19 @@ def test_search_paginates_with_fixed_filters_and_adapter_allowlist() -> None:
     pages = [parse_qs(urlsplit(req.full_url).query) for req in transport.requests]
     assert [page["page"] for page in pages] == [["1"], ["2"]]
     assert pages[0]["q"] == pages[1]["q"] and pages[0]["size"] == pages[1]["size"]
+
+
+@pytest.mark.parametrize("license_id", ["cc-zero", "CC0", "Cc0-1.0"])
+def test_license_aliases_pass_all_allowlists_and_stage_as_cc0(tmp_path: Path, license_id: str) -> None:
+    record = _record(_file(), license_id=license_id)
+    record["metadata"]["rights"] = [{"id": "cc0-1.0"}]
+    transport = _FixtureTransport({RECORDS: [_records(record)], DOWNLOAD: [_Reply(CSV)]})
+    source = ZenodoSource(allowed_licenses=["cc0"], transport=transport)
+    query = DiscoveryQuery(keywords=[], domain="thermodynamics", allowed_licenses=["CC-ZERO"])
+    [manifest] = _pipeline(tmp_path).run(source, query)
+    assert manifest.status == DiscoveryStatus.VALIDATED and manifest.license == "CC0-1.0"
+    first_query = parse_qs(urlsplit(transport.requests[0].full_url).query)["q"][0]
+    assert first_query.endswith('AND "thermodynamics"')
 
 
 @pytest.mark.parametrize("url", [
@@ -333,7 +351,18 @@ def test_checksum_failure_rolls_back_all_files_and_preserves_reason(tmp_path: Pa
     assert "remote checksum" in manifest.suitability.rejection_reasons[0]
     assert manifest.staged_path is None
     assert good.closed and corrupt.closed
+    assert len(transport.requests) == 3
     assert list(pipeline.staging_dir.iterdir()) == []
+
+
+def test_remote_manifest_name_survives_staging_for_admission(tmp_path: Path) -> None:
+    transport = _FixtureTransport({
+        RECORDS: [_records(_record(_file(name="MANIFEST.csv")))], DOWNLOAD: [_Reply(CSV)],
+    })
+    [manifest] = _pipeline(tmp_path).run(ZenodoSource(transport=transport), DiscoveryQuery(keywords=[]))
+    assert manifest.status == DiscoveryStatus.REJECTED
+    assert "Non-scientific file manifest or checksum table." in manifest.suitability.rejection_reasons
+    assert Path(manifest.staged_path).name == "data.csv"
 
 
 def test_remote_injection_is_quarantined_independently_of_clean_siblings(tmp_path: Path) -> None:
@@ -375,13 +404,92 @@ def test_429_retries_after_delay_and_closes_the_response_first() -> None:
     assert len(transport.requests) == 2
 
 
+@pytest.mark.parametrize("failure", [
+    ssl.SSLEOFError("fixture"), TimeoutError("fixture"), ConnectionResetError("fixture"),
+    RemoteDisconnected("fixture"), URLError(ssl.SSLEOFError("fixture")),
+])
+def test_transient_connection_failure_is_retried(failure: Exception) -> None:
+    transport = _FixtureTransport({RECORDS: [failure, _records(_record(_file()))]})
+    waits: list[float] = []
+    [candidate] = ZenodoSource(transport=transport, sleep=waits.append).search(DiscoveryQuery(keywords=[]))
+    assert candidate.external_id == "123"
+    assert waits == [0.25]
+    assert len(transport.requests) == 2
+
+
+def test_interrupted_body_restarts_only_that_file_with_fresh_hashes(tmp_path: Path) -> None:
+    class InterruptedBody(_Reply):
+        def read1(self, size: int = -1) -> bytes:
+            if self.received:
+                raise ConnectionResetError("fixture")
+            return super().read1(size)
+
+    interrupted = InterruptedBody(CSV)
+    second = "/api/records/123/files/second.csv/content"
+    transport = _FixtureTransport({
+        RECORDS: [_records(_record(_file(), _file(name="second.csv", path=second)))],
+        DOWNLOAD: [_Reply(CSV)],
+        second: [interrupted, _Reply(CSV)],
+    })
+    pipeline = _pipeline(tmp_path)
+    waits: list[float] = []
+
+    def sleep(delay: float) -> None:
+        assert interrupted.closed and interrupted.received > 0
+        assert len(list(pipeline.staging_dir.rglob("data.csv"))) == 1
+        waits.append(delay)
+
+    manifests = pipeline.run(ZenodoSource(transport=transport, sleep=sleep), DiscoveryQuery(keywords=[]))
+    assert [manifest.status for manifest in manifests] == [DiscoveryStatus.VALIDATED] * 2
+    assert all(manifest.sha256 == hashlib.sha256(CSV).hexdigest() for manifest in manifests)
+    assert [urlsplit(request.full_url).path for request in transport.requests] == [RECORDS, DOWNLOAD, second, second]
+    assert waits == [0.25]
+
+
+@pytest.mark.parametrize("locked_attempts", [1, 5])
+def test_windows_batch_replace_lock_is_retried_and_cleaned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locked_attempts: int,
+) -> None:
+    transport = _FixtureTransport({RECORDS: [_records(_record(_file()))], DOWNLOAD: [_Reply(CSV)]})
+    source = ZenodoSource(transport=transport)
+    [candidate] = source.search(DiscoveryQuery(keywords=[]))
+    original = os.replace
+    attempts = 0
+    waits: list[float] = []
+
+    def replace(src: Path, dst: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= locked_attempts:
+            error = PermissionError("Windows sharing violation")
+            error.winerror = 32
+            raise error
+        original(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr("sciguard.discovery._files.time.sleep", waits.append)
+    if locked_attempts == 1:
+        [payload] = source.fetch(candidate, tmp_path)
+        assert payload.read_bytes() == CSV
+        assert attempts == 2 and waits == [0.025]
+        assert list(tmp_path.iterdir()) == [payload.parent.parent]
+    else:
+        with pytest.raises(PermissionError, match="sharing violation"):
+            source.fetch(candidate, tmp_path)
+        assert attempts == 5 and len(waits) == 4
+        assert list(tmp_path.iterdir()) == []
+    assert len(transport.requests) == 2
+
+
 @pytest.mark.parametrize(
     ("responses", "error", "waits"),
     [
         ([_Reply(status=500) for _ in range(3)], "HTTP 500", [1.0, 2.0]),
         ([_Reply(status=429, headers={"Retry-After": "3600"})], "retry delay", []),
         ([_Reply(status=403)], "HTTP 403", []),
-        ([TimeoutError("fixture")], "timed out", []),
+        ([TimeoutError("fixture") for _ in range(3)], "timed out", [0.25, 0.5]),
+        ([ssl.SSLEOFError("fixture") for _ in range(3)], "connection failed", [0.25, 0.5]),
+        ([URLError(ssl.SSLCertVerificationError("fixture"))], "connection failed", []),
         ([_Reply(b"not json")], "invalid JSON", []),
     ],
 )
@@ -427,8 +535,8 @@ def test_discover_cli_local_run_and_dry_run(tmp_path: Path, capsys: pytest.Captu
 def test_discover_cli_zenodo_dry_run_and_error_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    transport = _FixtureTransport({RECORDS: [_records(_record(_file())), TimeoutError("fixture")]})
-    source = ZenodoSource(transport=transport)
+    transport = _FixtureTransport({RECORDS: [_records(_record(_file())), *[TimeoutError("fixture") for _ in range(3)]]})
+    source = ZenodoSource(transport=transport, sleep=lambda _: None)
     monkeypatch.setattr(import_module("sciguard.cli.main"), "ZenodoSource", lambda: source)
     args = [
         "discover", "--source", "zenodo", "--catalog", str(tmp_path / "catalog.json"),
@@ -440,4 +548,4 @@ def test_discover_cli_zenodo_dry_run_and_error_exit(
     assert "timed out" in capsys.readouterr().err
     assert list(tmp_path.iterdir()) == []
     assert main([*args, "--max-results", "0"]) == 2
-    assert len(transport.requests) == 2
+    assert len(transport.requests) == 4

@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 
 from ..kernel.schemas import SecurityViolationError, TaskRequest
 from ..tools.rule_tools import find_injection_indicators
-from ._files import DatasetAdmissionError, license_allowed, open_dataset, prepare_staging_root
+from ._files import DatasetAdmissionError, license_allowed, open_dataset, prepare_staging_root, replace_atomically
 from .inspector import _inspect_staged
 from .schemas import (
     DatasetCandidate,
@@ -92,7 +92,8 @@ class DiscoveryPipeline:
         experiment_type = "generic_physics"
         rejection = None
         try:
-            inspection = _inspect_staged(file_path, self.staging_dir, query)
+            original_name = filename or (candidate.files[0] if len(candidate.files) == 1 else None)
+            inspection = _inspect_staged(file_path, self.staging_dir, query, original_name=original_name)
             path, checksum = str(inspection.path), inspection.sha256
             report, experiment_type = inspection.report, inspection.experiment_type
             alerts.update(report.injection_alerts)
@@ -157,7 +158,7 @@ class DiscoveryPipeline:
                 temp.write("\n")
                 temp.flush()
                 os.fsync(temp.fileno())
-            os.replace(temp_path, self.catalog_path)
+            replace_atomically(temp_path, self.catalog_path)
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)

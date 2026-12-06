@@ -20,6 +20,25 @@ from sciguard.metrology.metrology import (
     normalize_unit_to_si,
     verify_report_v3_consistency,
 )
+from sciguard.metrology.modeling_probe import _decode_bytes, _extract_unit_literal
+
+
+def test_modeling_probe_decodes_western_science_symbols_and_chinese() -> None:
+    western = b"r^2 (\xb5m^2);r (\xb5m);Temp (\xb0C);x \xb1 1;y \xd7 2\n"
+    assert _decode_bytes(western) == ("r^2 (µm^2);r (µm);Temp (°C);x ± 1;y × 2\n", "cp1252")
+    chinese = "时间(s),长度(cm)\n"
+    assert _decode_bytes(chinese.encode("gb18030")) == (chinese, "gb18030")
+    assert _decode_bytes(chinese.encode("utf-8-sig")) == (chinese, "utf-8-sig")
+
+
+def test_modeling_probe_preserves_compound_unit_literals() -> None:
+    assert _extract_unit_literal("Bet surface area (m2/g)") == "m2/g"
+    assert _extract_unit_literal("Activation energy [kJ/mol]") == "kJ/mol"
+    assert _extract_unit_literal("3 s +15min MC Heat flow (mW / g of C3S)") == "mW / g of C3S"
+    assert _extract_unit_literal("Thermal conductivity (W/(m K))") == "W/(m K)"
+    assert _extract_unit_literal("r^2 (µm^2)") == "µm^2"
+    assert _extract_unit_literal("length/cm") == "cm"
+    assert _extract_unit_literal("total_time_s") == "s"
 
 
 def test_unit_algebra_and_no_unit_placeholder() -> None:

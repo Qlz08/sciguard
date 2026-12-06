@@ -5,21 +5,24 @@ from __future__ import annotations
 import ntpath
 import os
 import stat
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
 from ..kernel.schemas import SecurityViolationError
+from .schemas import normalize_license_id
 
 
 class DatasetAdmissionError(ValueError):
     """Dataset violates a static admission requirement."""
 
 
-def license_allowed(license_id: str, allowed: list[str]) -> bool:
-    return license_id.casefold() in {item.casefold() for item in allowed}
+def license_allowed(license_id: str, allowed: Iterable[str]) -> bool:
+    normalized = normalize_license_id(license_id).casefold()
+    return any(normalize_license_id(item).casefold() == normalized for item in allowed)
 
 
 def check_extension(path: Path, allowed_extensions: list[str]) -> None:
@@ -53,6 +56,27 @@ def prepare_staging_root(staging_dir: Path) -> Path:
     return root
 
 
+def replace_atomically(
+    source: Path, destination: Path, *, check: Callable[[], None] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> None:
+    """Retry Windows sharing/lock violations without weakening atomic replacement."""
+    for attempt in range(5):
+        if check is not None:
+            check()
+        try:
+            os.replace(source, destination)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            windows_lock = winerror in {5, 32, 33} or (
+                winerror is None and os.name == "nt" and isinstance(exc, PermissionError)
+            )
+            if not windows_lock or attempt == 4:
+                raise
+        (sleep if sleep is not None else time.sleep)(0.025 * (attempt + 1))
+
+
 @contextmanager
 def staged_batch(root: Path, prefix: str) -> Iterator[tuple[Path, Path]]:
     """Publish a complete isolated group after all its files pass verification."""
@@ -60,9 +84,12 @@ def staged_batch(root: Path, prefix: str) -> Iterator[tuple[Path, Path]]:
         pending = Path(directory)
         published = root / pending.name.removeprefix(".")
         yield pending, published
-        if root.resolve(strict=True) != root or os.path.lexists(published):
-            raise SecurityViolationError("Staging destination changed")
-        os.replace(pending, published)
+
+        def check_destination() -> None:
+            if root.resolve(strict=True) != root or pending.resolve(strict=True) != pending or os.path.lexists(published):
+                raise SecurityViolationError("Staging destination changed")
+
+        replace_atomically(pending, published, check=check_destination)
 
 
 def _file_state(root: Path, path: Path) -> tuple[Path, os.stat_result]:

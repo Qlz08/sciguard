@@ -7,7 +7,8 @@ import io
 import math
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -73,33 +74,78 @@ _METADATA_COLUMNS: set[str] = {
 }
 
 _TEMP_COL_RE = re.compile(r"(?:^|[^a-z])(temp|temperature|t_c|t/℃|t/c|t/k)(?:$|[^a-z])|温度|℃", re.IGNORECASE)
+_WESTERN_SCIENCE_BYTES = re.compile(
+    rb"(?<![\x80-\xff])(?:"
+    rb"\xb5(?=(?:mol|Pa|Hz|[mgsAVFLNHJWK])(?![A-Za-z]))|"
+    rb"\xb0(?=(?:[CFK](?![A-Za-z])|[)\],;\s]|$))|"
+    rb"[\xb1\xd7](?=[ \t]*(?:[+\-]?(?:[0-9]|\.[0-9])|[A-Za-z](?![A-Za-z])))"
+    rb")"
+)
 
 
 def _decode_bytes(raw_bytes: bytes) -> tuple[str, str]:
-    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+    try:
+        return raw_bytes.decode("utf-8-sig"), "utf-8-sig"
+    except UnicodeDecodeError:
+        # GB18030 can consume the ASCII unit letter as part of an unrelated ideograph.
+        if _WESTERN_SCIENCE_BYTES.sub(b"", raw_bytes).isascii():
+            return raw_bytes.decode("cp1252"), "cp1252"
+    try:
+        return raw_bytes.decode("gb18030"), "gb18030"
+    except UnicodeDecodeError:
+        return raw_bytes.decode("utf-8", errors="replace"), "utf-8-replace"
+
+
+def _tabular_rows(lines: Iterable[str], delimiter: str) -> Iterator[list[str]]:
+    if delimiter == " ":
+        yield from (line.split() for line in lines)
+    else:
+        yield from csv.reader(lines, delimiter=delimiter, strict=True)
+
+
+def _detect_delimiter(sample_text: str, *, preferred: str = ",", whitespace: bool = False) -> str:
+    """Rank candidate separators by agreement with the header across logical records."""
+    candidates = ("\t", ";", ",", "|", " ") if whitespace else ("\t", ";", ",", "|")
+    best: tuple[int, int, bool, int] | None = None
+    delimiter = preferred
+    stream = io.StringIO(sample_text, newline="")
+    for candidate in candidates:
+        stream.seek(0)
+        rows = (row for row in _tabular_rows(stream, candidate) if any(cell.strip() for cell in row))
+        widths: list[int] = []
         try:
-            return raw_bytes.decode(enc), enc
-        except UnicodeDecodeError:
+            for row in islice(rows, 8):
+                widths.append(len(row))
+        except csv.Error:
+            pass  # The full parser still validates the chosen dialect.
+        if not widths or widths[0] < 2:
             continue
-    return raw_bytes.decode("utf-8", errors="replace"), "utf-8-replace"
-
-
-def _detect_delimiter(sample_text: str) -> str:
-    first_lines = [ln for ln in sample_text.splitlines() if ln.strip()][:5]
-    for delim in ("\t", ";", "|", ","):
-        counts = [ln.count(delim) for ln in first_lines]
-        if counts and min(counts) >= 1:
-            return delim
-    return ","
+        matching = widths.count(widths[0])
+        score = (matching, matching - len(widths), candidate == preferred, widths[0])
+        if best is None or score > best:
+            best = score
+            delimiter = candidate
+    return delimiter
 
 
 def _extract_unit_literal(header: str) -> str:
     h = header.strip()
+    closing = h[-1:]
+    opening = {")": "(", "]": "["}.get(closing)
+    if opening:
+        depth = 1
+        for index in range(len(h) - 2, -1, -1):
+            if h[index] == closing:
+                depth += 1
+            elif h[index] == opening:
+                depth -= 1
+                if depth == 0:
+                    unit = h[index + 1:-1].strip()
+                    if unit:
+                        return unit
+                    break
     if "/" in h:
         return h.split("/")[-1].strip()
-    m = re.search(r"[\(\[]([^\)\]]+)[\)\]]$", h)
-    if m:
-        return m.group(1).strip()
     m_under = re.search(r"_(cm|mm|m|C|K|mV|uV|V|mA|uA|A|kΩ|Ω|ohm|THz|Hz|nm|(?-i:N)|kg|g|s)$", h, re.IGNORECASE)
     if m_under:
         return m_under.group(1)

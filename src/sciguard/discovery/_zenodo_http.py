@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import ssl
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import closing
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
-from typing import Protocol
-from urllib.error import HTTPError
+from http.client import HTTPException, IncompleteRead
+from typing import Protocol, TypeVar
+from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -29,6 +30,10 @@ class ZenodoRequestError(DatasetAdmissionError):
     """A Zenodo request could not be completed within the configured limits."""
 
 
+class _TransientZenodoError(ZenodoRequestError):
+    """Network failure that can be retried from the start of the response."""
+
+
 class _Response(Protocol):
     status: int
     headers: Mapping[str, str]
@@ -39,6 +44,7 @@ class _Response(Protocol):
 
 
 Transport = Callable[[Request, float], _Response]
+_Result = TypeVar("_Result")
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -98,10 +104,27 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-@contextmanager
-def zenodo_response(
+def _network_error(exc: OSError | HTTPException, message: str) -> ZenodoRequestError:
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, TimeoutError):
+        return _TransientZenodoError("Zenodo request timed out")
+    if isinstance(reason, (ssl.SSLEOFError, ConnectionResetError, IncompleteRead)):
+        return _TransientZenodoError(message)
+    return ZenodoRequestError(message)
+
+
+def _connect(transport: Transport, request: Request, timeout: float) -> _Response:
+    try:
+        return transport(request, timeout)
+    except (OSError, HTTPException) as exc:
+        raise _network_error(exc, "Zenodo connection failed") from exc
+
+
+def request_zenodo(
     url: str, accept: str, transport: Transport, timeout: float, sleep: Callable[[float], None],
-) -> Iterator[tuple[_Response, float]]:
+    consume: Callable[[_Response, float], _Result],
+) -> _Result:
+    """Consume a response with one retry budget across status, connection, and body failures."""
     deadline = time.monotonic() + timeout
     retries = redirects = 0
     while True:
@@ -110,35 +133,34 @@ def zenodo_response(
             "User-Agent": _USER_AGENT, "Accept": accept, "Accept-Encoding": "identity",
         })
         try:
-            response = transport(request, _remaining(deadline))
-        except TimeoutError as exc:
-            raise ZenodoRequestError("Zenodo request timed out") from exc
-        except (OSError, HTTPException) as exc:
-            if isinstance(getattr(exc, "reason", None), TimeoutError):
-                raise ZenodoRequestError("Zenodo request timed out") from exc
-            raise ZenodoRequestError("Zenodo connection failed") from exc
-
-        with closing(response):
-            status = response.status
-            if status == 200:
-                _remaining(deadline)
-                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                    raise ZenodoRequestError("Zenodo response used unsupported content encoding")
-                yield response, deadline
-                return
-            if status in _REDIRECT_STATUSES:
-                location = response.headers.get("Location")
-                if redirects >= _MAX_REDIRECTS or not location:
-                    raise SecurityViolationError("Zenodo redirect limit exceeded or missing Location")
-                _check_url_text(location)
-                url = urljoin(url, location)
-                redirects += 1
-                continue
-            if retries >= _MAX_RETRIES or not (status == 429 or 500 <= status <= 599):
-                raise ZenodoRequestError(f"Zenodo returned HTTP {status}")
-            delay = _retry_delay(response.headers.get("Retry-After"), retries)
+            # Reserve part of the overall deadline so a socket timeout can leave room for retry.
+            socket_timeout = min(_remaining(deadline), timeout / 2)
+            with closing(_connect(transport, request, socket_timeout)) as response:
+                status = response.status
+                if status == 200:
+                    _remaining(deadline)
+                    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                        raise ZenodoRequestError("Zenodo response used unsupported content encoding")
+                    return consume(response, deadline)
+                if status in _REDIRECT_STATUSES:
+                    location = response.headers.get("Location")
+                    if redirects >= _MAX_REDIRECTS or not location:
+                        raise SecurityViolationError("Zenodo redirect limit exceeded or missing Location")
+                    _check_url_text(location)
+                    url = urljoin(url, location)
+                    redirects += 1
+                    continue
+                failure = f"Zenodo returned HTTP {status}"
+                if retries >= _MAX_RETRIES or not (status == 429 or 500 <= status <= 599):
+                    raise ZenodoRequestError(failure)
+                delay = _retry_delay(response.headers.get("Retry-After"), retries)
+        except _TransientZenodoError as exc:
+            if retries >= _MAX_RETRIES:
+                raise
+            failure = str(exc)
+            delay = 0.25 * 2**retries
         if delay > _MAX_RETRY_DELAY or delay >= _remaining(deadline):
-            raise ZenodoRequestError(f"Zenodo returned HTTP {status} with a retry delay outside the wait budget")
+            raise ZenodoRequestError(f"{failure} with a retry delay outside the wait budget")
         retries += 1
         sleep(delay)
 
@@ -151,10 +173,8 @@ def bounded_chunks(response: _Response, deadline: float, max_bytes: int) -> Iter
         _remaining(deadline)
         try:
             chunk = reader(min(_CHUNK_BYTES, remaining_bytes + 1))
-        except TimeoutError as exc:
-            raise ZenodoRequestError("Zenodo response timed out") from exc
         except (OSError, HTTPException) as exc:
-            raise ZenodoRequestError("Zenodo response was interrupted") from exc
+            raise _network_error(exc, "Zenodo response was interrupted") from exc
         _remaining(deadline)
         if not chunk:
             return

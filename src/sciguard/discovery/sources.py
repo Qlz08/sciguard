@@ -33,10 +33,10 @@ from ._zenodo_http import (
     ZenodoRequestError,
     bounded_chunks,
     check_zenodo_url,
+    request_zenodo,
     urllib_transport,
-    zenodo_response,
 )
-from .schemas import DEFAULT_LICENSES, DatasetCandidate, DiscoveryQuery
+from .schemas import DEFAULT_LICENSES, DatasetCandidate, DiscoveryQuery, normalize_license_id
 
 _ZENODO_FILE_LIMIT = 100
 _ZENODO_PAGE_LIMIT = 8
@@ -193,17 +193,17 @@ class ZenodoSource(BaseDatasetSource):
         self._sleep = sleep
 
     def _allowed_license(self, value: str, query: DiscoveryQuery) -> str | None:
-        key = value.casefold()
-        if self.allowed_licenses is not None and not any(lic.strip().casefold() == key for lic in self.allowed_licenses):
+        if self.allowed_licenses is not None and not license_allowed(value, self.allowed_licenses):
             return None
-        allowed = {lic.casefold(): lic for lic in query.allowed_licenses}
-        if key not in allowed:
-            return None
-        return next((lic for lic in DEFAULT_LICENSES if lic.casefold() == key), allowed[key])
+        return next(
+            (normalize_license_id(lic) for lic in query.allowed_licenses if license_allowed(value, (lic,))), None,
+        )
 
     def _get_json(self, url: str) -> dict[str, Any]:
-        with zenodo_response(url, "application/json", self._transport, self.timeout_sec, self._sleep) as (res, deadline):
-            raw = b"".join(bounded_chunks(res, deadline, _ZENODO_JSON_LIMIT))
+        raw = request_zenodo(
+            url, "application/json", self._transport, self.timeout_sec, self._sleep,
+            lambda response, deadline: b"".join(bounded_chunks(response, deadline, _ZENODO_JSON_LIMIT)),
+        )
         try:
             document = json.loads(raw)
         except (ValueError, RecursionError) as exc:
@@ -213,14 +213,13 @@ class ZenodoSource(BaseDatasetSource):
         return document
 
     def search(self, query: DiscoveryQuery) -> list[DatasetCandidate]:
+        keywords = query.keywords or ([query.domain] if query.domain != "general" else [])
         filters = [
             "metadata.resource_type.id:dataset",
             "access.status:open",
             "(" + " OR ".join(f"files.types:{ext}" for ext in query.allowed_extensions) + ")",
-            *(_quoted_term(term) for term in query.keywords),
+            *(_quoted_term(term) for term in keywords),
         ]
-        if query.domain != "general":
-            filters.append(_quoted_term(query.domain))
         page_size = min(25, query.max_results)
         candidates: list[DatasetCandidate] = []
         seen: set[str] = set()
@@ -265,7 +264,7 @@ class ZenodoSource(BaseDatasetSource):
         identifiers = [_text(_mapping(metadata.get("license")).get("id"))]
         if isinstance(rights, list):
             identifiers.extend(_text(_mapping(right).get("id")) for right in rights)
-        licenses = {identifier.casefold() for identifier in identifiers if identifier}
+        licenses = {normalize_license_id(identifier).casefold() for identifier in identifiers if identifier}
         if len(licenses) != 1 or not (license_id := self._allowed_license(licenses.pop(), query)):
             return None
 
@@ -356,29 +355,40 @@ class ZenodoSource(BaseDatasetSource):
         return paths
 
     def _download(self, file: _ZenodoFile, target: Path, max_bytes: int) -> str:
+        return request_zenodo(
+            file.url, "*/*", self._transport, self.timeout_sec, self._sleep,
+            lambda response, deadline: self._write_download(
+                file, target, bounded_chunks(response, deadline, max_bytes),
+            ),
+        )
+
+    @staticmethod
+    def _write_download(file: _ZenodoFile, target: Path, chunks: Iterable[bytes]) -> str:
         sha256 = hashlib.sha256()
         md5 = hashlib.md5(usedforsecurity=False) if file.checksum and file.checksum.startswith("md5:") else None
         total = 0
-        with (
-            zenodo_response(
-                file.url, "*/*", self._transport, self.timeout_sec, self._sleep,
-            ) as (response, deadline),
-            target.open("xb") as stream,
-        ):
-            for chunk in bounded_chunks(response, deadline, max_bytes):
-                stream.write(chunk)
-                sha256.update(chunk)
-                if md5 is not None:
-                    md5.update(chunk)
-                total += len(chunk)
-            if total != file.size:
-                raise DatasetAdmissionError("Zenodo payload size does not match the declared file size")
-            if file.checksum:
-                verified = f"md5:{md5.hexdigest()}" if md5 is not None else f"sha256:{sha256.hexdigest()}"
-                if verified != file.checksum:
-                    raise DatasetAdmissionError("Zenodo payload does not match the remote checksum")
-            stream.flush()
-            os.fsync(stream.fileno())
+        output = target.open("xb")
+        complete = False
+        try:
+            with output:
+                for chunk in chunks:
+                    output.write(chunk)
+                    sha256.update(chunk)
+                    if md5 is not None:
+                        md5.update(chunk)
+                    total += len(chunk)
+                if total != file.size:
+                    raise DatasetAdmissionError("Zenodo payload size does not match the declared file size")
+                if file.checksum:
+                    verified = f"md5:{md5.hexdigest()}" if md5 is not None else f"sha256:{sha256.hexdigest()}"
+                    if verified != file.checksum:
+                        raise DatasetAdmissionError("Zenodo payload does not match the remote checksum")
+                output.flush()
+                os.fsync(output.fileno())
+            complete = True
+        finally:
+            if not complete:
+                target.unlink(missing_ok=True)
         return sha256.hexdigest()
 
 
