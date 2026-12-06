@@ -454,6 +454,37 @@ def _compatible_units(unit: str, reference: str) -> bool:
     return True
 
 
+def _peak_features(
+    xs: list[float], ys: list[float], linear_r2: float | None, is_oscillatory: bool,
+) -> dict[str, Any]:
+    absent = {"is_unimodal_peak_candidate": False, "estimated_peak_x": None, "estimated_peak_y": None}
+    if is_oscillatory or linear_r2 is None or linear_r2 >= 0.5 or sum(y >= 0 for y in ys) < 0.9 * len(ys):
+        return absent
+
+    by_x: dict[float, list[float]] = {}
+    for x, y in zip(xs, ys):
+        by_x.setdefault(x, []).append(y)
+    if len(by_x) < 9:
+        return absent
+    ordered = sorted(by_x)
+    bins = min(25, len(ordered))
+    bin_x, bin_y = [], []
+    for i in range(bins):
+        window = ordered[i * len(ordered) // bins:(i + 1) * len(ordered) // bins]
+        bin_x.append(median(window))
+        bin_y.append(median(median(by_x[x]) for x in window))
+    top = max(range(bins), key=bin_y.__getitem__)
+    peak = bin_y[top]
+    rise, fall = peak - bin_y[0], peak - bin_y[-1]
+    total_change = sum(abs(b - a) for a, b in pairwise(bin_y))
+    # A single dominant crest has little extra variation beyond its ascent and descent.
+    if not 2 <= top < bins - 2 or peak <= 0 or min(rise, fall) < 0.25 * peak:
+        return absent
+    if total_change > 1.3 * (rise + fall):
+        return absent
+    return {"is_unimodal_peak_candidate": True, "estimated_peak_x": bin_x[top], "estimated_peak_y": peak}
+
+
 def probe_dataset_modeling_features(
     gateway: ToolGateway,
     role: Role,
@@ -599,7 +630,7 @@ def _probe_dataset_modeling_features_impl(
         mono = _compute_monotonicity(paired_x, paired_y)
         lin_r2 = _polyfit_r2(paired_x, paired_y, 1) if valid_n >= 3 else None
         poly2_r2 = _polyfit_r2(paired_x, paired_y, 2) if valid_n >= 4 else None
-        poly3_r2 = _polyfit_r2(paired_x, paired_y, 3) if valid_n >= 4 else None
+        poly3_r2 = _polyfit_r2(paired_x, paired_y, 3) if valid_n >= 5 else None
 
         pos_pairs = [(xv, yv) for xv, yv in zip(paired_x, paired_y) if yv > 0.0]
         exp_log_r2 = (
@@ -640,11 +671,15 @@ def _probe_dataset_modeling_features_impl(
             else (2 if poly2_r2 is not None else None)
         )
 
+        oscillation = _oscillation_features(
+            paired_x, paired_y, lin_r2, _compatible_units(x_unit_literal, "s"),
+        )
         channels.append(
             {
                 "channel_name": ch,
                 "y_unit_literal": profile.column_units.get(ch) or hyst_unit_by_mean.get(ch, ""),
                 "valid_n": valid_n,
+                "unique_x_count": len(set(paired_x)),
                 "missing_count": missing_count,
                 "min_val": round(min_v, 6),
                 "max_val": round(max_v, 6),
@@ -659,9 +694,8 @@ def _probe_dataset_modeling_features_impl(
                 "curvature_gain_max": curv_gain_max,
                 "best_poly_degree": best_poly_degree,
                 "curvature_gain": curv_gain_max,
-                **_oscillation_features(
-                    paired_x, paired_y, lin_r2, _compatible_units(x_unit_literal, "s"),
-                ),
+                **oscillation,
+                **_peak_features(paired_x, paired_y, lin_r2, oscillation["is_oscillatory_candidate"]),
             }
         )
 

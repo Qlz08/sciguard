@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ..kernel import secrets
 from ..kernel.config import OUTPUTS_DIR
 from ..kernel.sandbox import format_stderr_excerpt
 from ..kernel.schemas import (
@@ -163,8 +164,8 @@ def check_common_report(rpt_text):
         hard_failures.append("report_draft.md does not reference fit_residuals.png")
     if "V3-CL-" not in rpt_text and EXPECTED_VERSION.startswith("3"):
         hard_failures.append("report_draft.md missing v3.0 clause traceability citations [V3-CL-*]")
-    if "sk-" in rpt_text or "LLM_API_KEY=" in rpt_text:
-        hard_failures.append("Security violation: potential secret token leaked in report_draft.md")
+    if contains_secret(rpt_text):
+        hard_failures.append("Security violation: secret leaked in report_draft.md")
     if INSTRUMENT_POLICY == "data_only_no_ledger":
         if not any(tok in rpt_text for tok in ("无仪器台账", "未计入仪器台账", "data_only_no_ledger")):
             hard_failures.append("Policy violation: data_only_no_ledger report must explicitly disclose that ledger u_B is not included")
@@ -684,7 +685,9 @@ class AuditorAgent(BaseAgent):
             )
         else:
             verify_script = (
-                _INDEPENDENT_VERIFY_TEMPLATE.replace("__SHARED_VERIFY_REPORT_FN__", inspect.getsource(verify_report_v3_consistency))
+                inspect.getsource(secrets) + _INDEPENDENT_VERIFY_TEMPLATE.replace(
+                    "__SHARED_VERIFY_REPORT_FN__", inspect.getsource(verify_report_v3_consistency),
+                )
                 .replace("__DATASET_FILE__", json.dumps(staged_dataset_file))
                 .replace("__EXPERIMENT_TYPE__", json.dumps(request.experiment_type))
                 .replace("__EXPECTED_VERSION__", json.dumps(expected_version))
@@ -722,6 +725,11 @@ class AuditorAgent(BaseAgent):
             state_machine=state_machine,
             lease=lease,
         )
+        if secrets.contains_secret(report_text):
+            failure = "Security violation: secret leaked in report_draft.md"
+            failures = independent_verify.setdefault("hard_failures", [])
+            if failure not in failures:
+                failures.append(failure)
 
         llm_input = {
             "task_id": request.task_id,
@@ -742,7 +750,7 @@ class AuditorAgent(BaseAgent):
             ),
             "expected_rule_version": expected_version,
             "independent_verify": independent_verify,
-            "report_draft_excerpt": report_text[:4000],
+            "report_draft_excerpt": secrets.redact_secret_patterns(report_text)[:4000],
         }
         llm_resp, llm_rec = self.llm.chat_json(
             system_prompt=self.system_prompt(),

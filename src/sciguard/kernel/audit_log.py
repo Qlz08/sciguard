@@ -3,32 +3,18 @@
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 from typing import Any
 
 from .config import LOGS_DIR, resolve_safe_task_child, validate_task_id
 from .schemas import AuditEvent, BudgetUsage, Role, SopStep, TaskState
+from .secrets import redact_secret_patterns
 
 _REDACTED = "[REDACTED]"
 
 
 class SecretRedactor:
     """Automatic regex-based secret redactor applied recursively to all audit payloads."""
-
-    _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-        # OpenAI / Anthropic / common sk- tokens
-        (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"), _REDACTED),
-        # Bearer tokens
-        (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"), rf"\1{_REDACTED}"),
-        # Key=Value assignments in env/text
-        (
-            re.compile(
-                r"(?i)\b(LLM_API_KEY|API_KEY|SECRET_KEY|SCIGUARD_APPROVAL_SECRET|LABGUARD_APPROVAL_SECRET|AUTH_TOKEN|ACCESS_TOKEN|PASSWORD)\s*([:=])\s*['\"]?([^\s'\",;}{]+)['\"]?"
-            ),
-            rf"\1\2{_REDACTED}",
-        ),
-    )
 
     def __init__(self, extra_secrets: list[str] | None = None) -> None:
         self._literal_secrets: set[str] = set()
@@ -55,9 +41,7 @@ class SecretRedactor:
         for literal in sorted(self._literal_secrets, key=len, reverse=True):
             if literal in cleaned:
                 cleaned = cleaned.replace(literal, _REDACTED)
-        for pattern, replacement in self._PATTERNS:
-            cleaned = pattern.sub(replacement, cleaned)
-        return cleaned
+        return redact_secret_patterns(cleaned)
 
     def redact(self, value: Any) -> Any:
         """Recursively redact strings inside dicts, lists, tuples, or scalars."""

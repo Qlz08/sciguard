@@ -64,7 +64,12 @@ def test_unit_algebra_and_no_unit_placeholder() -> None:
     assert u_pow == "dimensionless"
 
     u_poly, _ = derive_parameter_unit("polynomial_deg2", "℃", "mV")
-    assert u_poly == "mV"
+    assert u_poly == "mV/℃^2"
+    assert derive_parameter_unit("polynomial_deg3", "h", "mW / g of C3S")[0] == "(mW / g of C3S)/h^3"
+    assert derive_parameter_unit("linear", "h", "mW / g of C3S")[0] == "(mW / g of C3S)/h"
+    assert derive_parameter_unit("linear", "m/s", "N")[0] == "N/(m/s)"
+    assert derive_parameter_unit("polynomial_deg2", "s²", "m")[0] == "m/(s²)^2"
+    assert derive_parameter_unit("exponential_decay_growth", "m / s", "N")[0] == "1/(m / s)"
 
     u_pchip_sens, _ = derive_parameter_unit("piecewise_spline", "℃", "Ω", role="sensitivity")
     assert derive_parameter_unit("piecewise_spline", "℃", "Ω")[0] == u_pchip_sens

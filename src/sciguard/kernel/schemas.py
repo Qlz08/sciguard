@@ -29,6 +29,7 @@ SupportedFitModel = Literal[
     "power_law",
     "piecewise_spline",
     "damped_sinusoid",
+    "asymmetric_peak",
     "summary_stats",
 ]
 UncertaintyGroupingMode = Literal["per_channel", "per_repeat_group", "per_channel_and_group"]

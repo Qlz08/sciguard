@@ -8,10 +8,13 @@ and residual/repeat-group Grubbs testing match identically between execution and
 
 from __future__ import annotations
 
+import inspect
 import json
 from typing import Any
 
+from ..kernel import secrets
 from ..kernel.schemas import AnalysisPlan
+from .metrology import _divide_units, _group_unit, derive_parameter_unit
 
 _SHARED_MATH_HELPERS = r"""
 import csv
@@ -23,7 +26,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 
 import numpy as np
-from scipy import interpolate, optimize, signal, stats
+from scipy import interpolate, ndimage, optimize, signal, stats
 
 MISSING_TOKENS = {
     "", "未记录", "缺失", "无", "N/A", "NA", "n/a", "null", "NULL", "None", "NaN", "nan", "--", "-",
@@ -333,60 +336,7 @@ def compute_ols_slope_u_b(xs, u_b_y, is_hysteresis_mean=False):
         basis = f"u_B(y)/sqrt(S_xx) (u_B(y)={u_b_y:.6g}, S_xx={s_xx:.6g})"
     return u_b_slope, basis
 
-def derive_parameter_unit(model_name, x_unit="", y_unit="", role="primary"):
-    xu = _clean_unit(x_unit)
-    yu = _clean_unit(y_unit)
-    m = str(model_name or "").strip()
-    r = str(role or "primary").strip()
-
-    if m == "linear" or (m == "piecewise_spline" and r in {"primary", "sensitivity"}):
-        if yu and xu:
-            return f"{yu}/{xu}", []
-        if yu and not xu:
-            return (
-                f"{yu}/(x_unit_unknown)",
-                [f"Missing x_unit for {m}; derived '{yu}/(x_unit_unknown)' instead of bare '{yu}'."],
-            )
-        if not yu and xu:
-            return (
-                f"1/{xu}",
-                [f"Missing y_unit for {m}; derived '1/{xu}'."],
-            )
-        return (
-            "dimensionless/(x_unit_unknown)",
-            [f"Missing both x_unit and y_unit for {m}."],
-        )
-
-    if m == "exponential_arrhenius":
-        return "K", []
-
-    if m == "exponential_decay_growth":
-        if xu:
-            return f"1/{xu}", []
-        return "1/(x_unit_unknown)", ["Missing x_unit for exponential_decay_growth rate parameter."]
-
-    if m == "power_law":
-        return "dimensionless", []
-
-    if m == "damped_sinusoid":
-        return (xu, []) if xu else ("", ["Missing x_unit for damped_sinusoid period."])
-
-    if m in (
-        "polynomial_deg2",
-        "polynomial_deg3",
-        "piecewise_spline",
-        "summary_stats",
-        "repeat_group_sample_sem",
-    ):
-        if yu:
-            return yu, []
-        return "dimensionless", []
-
-    if yu and xu:
-        return f"{yu}/{xu}", []
-    if yu:
-        return yu, []
-    return "dimensionless", []
+""" + "\n".join(inspect.getsource(fn) for fn in (_group_unit, _divide_units, derive_parameter_unit)) + r"""
 
 def format_value_with_uncertainty(value, uncertainty, *, preserve_zero=False):
     if preserve_zero and uncertainty == 0.0:
@@ -585,6 +535,7 @@ def grubbs_test_1d(values, alpha=0.05, labels=None):
     if n < 3:
         return {
             "applicable": False,
+            "sample_size_regime": "insufficient_lt_3",
             "n": n,
             "alpha": alpha,
             "G": None,
@@ -592,10 +543,12 @@ def grubbs_test_1d(values, alpha=0.05, labels=None):
             "outliers": [],
             "note": f"有效样本量 n={n} < 3，不满足 Grubbs 检验最低样本量要求",
         }
+    regime = "table_range_3_to_30" if n <= 30 else "large_sample_gt_30"
     std_v = float(np.std(arr, ddof=1))
     if not math.isfinite(std_v) or std_v <= 1e-15:
         return {
             "applicable": True,
+            "sample_size_regime": regime,
             "n": n,
             "alpha": alpha,
             "G": 0.0,
@@ -619,6 +572,8 @@ def grubbs_test_1d(values, alpha=0.05, labels=None):
         })
     return {
         "applicable": True,
+        "sample_size_regime": regime,
+        "critical_value_method": "student_t_quantile",
         "n": n,
         "alpha": alpha,
         "G": round(g_stat, 6),
@@ -763,8 +718,8 @@ def _fit_damped_sinusoid(x, y, x_unit, y_unit):
         "model": model, "status": "ok", "valid_n": n,
         "params": params, "param_stderr": stderr,
         "parameter_order": list(names), "covariance": covariance.tolist(),
-        "parameter_units": {"theta_0": y_unit, "A": y_unit, "gamma": f"1/{x_unit}",
-                            "omega": f"rad/{x_unit}", "phi": "rad"},
+        "parameter_units": {"theta_0": y_unit, "A": y_unit, "gamma": _divide_units("1", x_unit),
+                            "omega": _divide_units("rad", x_unit), "phi": "rad"},
         "time_origin": float(np.min(x)), "period": period, "period_stderr": period_stderr,
         "period_unit": x_unit, "r2": 1 - ss_res / ss_tot, "rmse": math.sqrt(ss_res / n),
         "residual_std": math.sqrt(ss_res / (n - len(names))),
@@ -772,6 +727,57 @@ def _fit_damped_sinusoid(x, y, x_unit, y_unit):
         "u_a_value": period_stderr, "u_a_formatted": fmt["uncertainty_formatted"],
         "u_a_sig_figs": fmt["sig_figs"], "u_a_unit": x_unit, "unit_warnings": [],
         "u_a_basis": "Period standard error (2*pi/omega**2)*u_A(omega) from fit covariance",
+    }
+
+
+def _fit_asymmetric_peak(x, y, x_unit, y_unit):
+    model = "asymmetric_peak"
+    knots, group = np.unique(x, return_inverse=True)
+    if len(knots) < 9:
+        return {"model": model, "status": "insufficient_data", "valid_n": len(x)}
+    # Smooth isolated spikes using the three neighboring knot levels. PCHIP stays
+    # between adjacent knot levels and is evaluated only in the measured interval.
+    levels = np.bincount(group, weights=y) / np.bincount(group)
+    heights = np.maximum(0, ndimage.median_filter(levels, size=3, mode="nearest"))
+    top = int(np.argmax(heights))
+    if top in (0, len(knots) - 1) or heights[top] <= 0 or heights[top] <= max(heights[0], heights[-1]):
+        return {"model": model, "status": "no_internal_peak", "valid_n": len(x)}
+    peak_height = float(heights[top])
+    # Use the midpoint when smoothing leaves two equally high neighboring knots.
+    plateau_end = top
+    while plateau_end + 1 < len(heights) and heights[plateau_end + 1] == peak_height:
+        plateau_end += 1
+    peak_x = float((knots[top] + knots[plateau_end]) / 2)
+    curve = interpolate.PchipInterpolator(knots, heights, extrapolate=False)
+    residuals = y - curve(x)
+    distance = np.abs(x - peak_x)
+    local_radius = max(0.05 * float(np.ptp(knots)), float(np.partition(distance, 4)[4]))
+    local = residuals[distance <= local_radius]
+    peak_u_a = float(np.sqrt(np.mean(local ** 2)))
+    fmt = format_value_with_uncertainty(peak_height, peak_u_a, preserve_zero=True)
+    peak_unit, unit_warnings = derive_parameter_unit(model, x_unit, y_unit)
+    first_x, last_x = float(knots[0]), float(knots[-1])
+    area = float(curve.integrate(first_x, last_x))
+    area_unit = "*".join(_group_unit(unit) for unit in (y_unit, x_unit) if unit) or "dimensionless"
+    if not x_unit:
+        unit_warnings.append("Missing x_unit for asymmetric_peak integration.")
+    r2, residual_std = _r2_and_res_std(y, y - residuals, 1)
+    return {
+        "model": model, "status": "ok", "valid_n": len(x), "r2": r2,
+        "residual_std": residual_std, "residual_std_unit": peak_unit,
+        "rmse": float(np.sqrt(np.mean(residuals ** 2))),
+        "x_knots": knots.tolist(), "y_knots": heights.tolist(),
+        "minimum_fitted_value": float(np.min(heights)),
+        "primary_param": peak_height, "primary_param_formatted": fmt["value_formatted"],
+        "u_a_value": peak_u_a, "u_a_formatted": fmt["uncertainty_formatted"],
+        "u_a_sig_figs": fmt["sig_figs"], "u_a_unit": peak_unit, "unit_warnings": unit_warnings,
+        "u_a_basis": f"Local residual RMSE within {local_radius:.6g} of the peak (n={len(local)})",
+        "params": {
+            "peak_height": peak_height, "peak_height_unit": peak_unit,
+            "peak_x": peak_x, "peak_x_unit": x_unit,
+            "integrated_area": area, "integrated_area_unit": area_unit,
+            "integration_bounds": [first_x, last_x],
+        },
     }
 
 
@@ -785,6 +791,8 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
 
     if model_name == "damped_sinusoid":
         return _fit_damped_sinusoid(x_arr, y_arr, x_unit, y_unit)
+    if model_name == "asymmetric_peak":
+        return _fit_asymmetric_peak(x_arr, y_arr, x_unit, y_unit)
 
     if model_name == "linear":
         if np.ptp(x_arr) <= 1e-30:
@@ -816,19 +824,27 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
 
     if model_name in ("polynomial_deg2", "polynomial_deg3"):
         deg = 2 if model_name == "polynomial_deg2" else 3
-        if np.ptp(x_arr) <= 1e-30:
+        if n <= deg + 1 or len(np.unique(x_arr)) < deg + 1:
             return {"model": model_name, "status": "insufficient_data", "valid_n": n, "unit_warnings": []}
-        if n >= deg + 2:
-            coeffs, cov = np.polyfit(x_arr, y_arr, deg, cov=True)
-            coeff_stderrs = [float(math.sqrt(max(0.0, float(cov[i, i])))) for i in range(deg + 1)]
-        else:
-            coeffs = np.polyfit(x_arr, y_arr, deg)
-            coeff_stderrs = [0.0 for _ in range(deg + 1)]
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", np.exceptions.RankWarning)
+                coeffs, cov = np.polyfit(x_arr, y_arr, deg, cov=True)
+        except (np.exceptions.RankWarning, np.linalg.LinAlgError):
+            return {"model": model_name, "status": "fit_failed", "valid_n": n, "unit_warnings": []}
+        variances = np.diag(cov)
+        if not np.all(np.isfinite(coeffs)) or not np.all(np.isfinite(variances)) or np.any(variances < 0):
+            return {"model": model_name, "status": "fit_failed", "valid_n": n, "unit_warnings": []}
+        coeff_stderrs = np.sqrt(variances).tolist()
         preds = np.polyval(coeffs, x_arr)
         r2, res_std = _r2_and_res_std(y_arr, preds, deg + 1)
         coeffs_list = [float(c) for c in coeffs]
         u_unit, u_warns = derive_parameter_unit(model_name, x_unit, y_unit)
-        fmt = format_value_with_uncertainty(float(coeffs_list[0]), res_std)
+        lead_stderr = coeff_stderrs[0]
+        coeff_units = [
+            _divide_units(y_unit or "1", x_unit or "(x_unit_unknown)", power) for power in range(deg, 0, -1)
+        ] + [y_unit or "dimensionless"]
+        fmt = format_value_with_uncertainty(coeffs_list[0], lead_stderr, preserve_zero=True)
         return {
             "model": model_name,
             "status": "ok",
@@ -837,15 +853,16 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
             "coeff_stderrs": coeff_stderrs,
             "r2": r2,
             "residual_std": res_std,
+            "residual_std_unit": y_unit or "dimensionless",
             "primary_param": float(coeffs_list[0]),
             "primary_param_formatted": fmt["value_formatted"],
-            "u_a_value": res_std,
+            "u_a_value": lead_stderr,
             "u_a_formatted": fmt["uncertainty_formatted"],
             "u_a_sig_figs": fmt["sig_figs"],
             "u_a_unit": u_unit,
             "unit_warnings": u_warns,
-            "u_a_basis": f"{model_name} residual_std (dof={max(1, n - deg - 1)}); lead_coeff_stderr={coeff_stderrs[0]:.6g}",
-            "params": {"coeffs": coeffs_list, "coeff_stderrs": coeff_stderrs},
+            "u_a_basis": f"Degree-{deg} leading coefficient covariance standard error (dof={n - deg - 1})",
+            "params": {"coeffs": coeffs_list, "coeff_stderrs": coeff_stderrs, "coeff_units": coeff_units},
         }
 
     if model_name == "exponential_arrhenius":
@@ -1063,6 +1080,9 @@ def evaluate_curve(fit_info, grid_x):
     if m == "piecewise_spline":
         pchip = interpolate.PchipInterpolator(np.array(fit_info["x_knots"]), np.array(fit_info["y_knots"]))
         return pchip(gx)
+    if m == "asymmetric_peak":
+        pchip = interpolate.PchipInterpolator(fit_info["x_knots"], fit_info["y_knots"], extrapolate=False)
+        return np.maximum(0, pchip(gx))
     if m == "summary_stats":
         return np.full_like(gx, fit_info["mean"], dtype=float)
     return None
@@ -1091,8 +1111,9 @@ def compute_u_a_entries_and_channels(rows, plan):
                 p_labels.append(rec_lbl)
 
         primary_fit = fit_channel_model(px, py, spec["primary_model"], x_unit=x_unit, y_unit=y_unit)
-        if spec["primary_model"] == "damped_sinusoid" and primary_fit["status"] != "ok":
-            raise ValueError(f"DAMPED_SINUSOID_FIT_FAILED: {ch!r} ({primary_fit['status']})")
+        if spec["primary_model"] in {"damped_sinusoid", "asymmetric_peak", "polynomial_deg2", "polynomial_deg3"}:
+            if primary_fit["status"] != "ok":
+                raise ValueError(f"{spec['primary_model'].upper()}_FIT_FAILED: {ch!r} ({primary_fit['status']})")
         comp_fit = None
         if spec.get("comparison_model"):
             comp_fit = fit_channel_model(px, py, spec["comparison_model"], x_unit=x_unit, y_unit=y_unit)
@@ -1111,7 +1132,7 @@ def compute_u_a_entries_and_channels(rows, plan):
                 "outliers": [],
                 "note": "分段保单调插值 (PCHIP) 在观测节点处残差恒为 0，不适用残差 Grubbs 检验",
             }
-        elif grouping != "per_channel" and spec["primary_model"] != "damped_sinusoid":
+        elif grouping != "per_channel" and spec["primary_model"] not in {"damped_sinusoid", "asymmetric_peak"}:
             grp_vals = {}
             grp_lbls = {}
             for xv, yv, rl in zip(px, py, p_labels):
@@ -1132,6 +1153,7 @@ def compute_u_a_entries_and_channels(rows, plan):
                     agg_outliers.append({"channel_name": ch, "group_label": f"{x_col}={gx}", **o})
             grubbs_check = {
                 "grubbs_target": "repeat_group_values",
+                "sample_size_regime": "per_repeat_group",
                 "applicable": any(gc["applicable"] for gc in grp_checks),
                 "n": len(px),
                 "G": max_g,
@@ -1153,6 +1175,9 @@ def compute_u_a_entries_and_channels(rows, plan):
                 y_hat = evaluate_curve(primary_fit, px)
                 if y_hat is not None:
                     resids_raw = np.asarray(py, dtype=float) - np.asarray(y_hat, dtype=float)
+                    if spec["primary_model"] == "asymmetric_peak":
+                        primary_fit["residuals"] = resids_raw.tolist()
+                        primary_fit["residual_record_ids"] = p_labels
                     finite_mask = np.isfinite(resids_raw)
                     resids_valid = resids_raw[finite_mask]
                     valid_lbls = [lbl for lbl, ok in zip(p_labels, finite_mask.tolist()) if ok]
@@ -1269,7 +1294,9 @@ def compute_u_a_entries_and_channels(rows, plan):
 
 def primary_summary_inputs(fit):
     primary = float(fit.get("primary_param") if fit.get("primary_param") is not None else (fit.get("r2") or 0.0))
-    preserve_zero = fit["model"] in {"damped_sinusoid", "piecewise_spline"}
+    preserve_zero = fit["model"] in {
+        "damped_sinusoid", "piecewise_spline", "polynomial_deg2", "polynomial_deg3", "asymmetric_peak",
+    }
     u_a = fit.get("u_a_value")
     if u_a is None or not math.isfinite(u_a) or (u_a == 0 and not preserve_zero):
         u_a = 1e-6
@@ -1778,7 +1805,7 @@ def evaluate_indirect_formulas_sympy(
                     raw_ub = float(ext_u["u_b_value"]) if ext_u else 0.0
                     raw_uc = float(ext_u["u_c_value"]) if ext_u else raw_ua
                     y_u = _clean_unit(ch_node.get("y_unit_literal") or "")
-                    inferred_u = f"{y_u}/{x_unit_plan}" if (y_u and x_unit_plan) else ""
+                    inferred_u = _divide_units(y_u, x_unit_plan) if (y_u and x_unit_plan) else ""
                     raw_unit = _clean_unit(v.get("raw_unit") or inferred_u)
                 elif kind == "channel_fit_intercept":
                     raw_val = float(pf["intercept"])
@@ -1930,13 +1957,13 @@ def _format_r2_badge(p_fit, y_unit):
         return str(p_fit.get("status") or "N/A")
     model = p_fit.get("model")
     if model == "piecewise_spline":
-        return "分段保单调插值 (PCHIP)"
+        return "Shape-preserving interpolation (PCHIP)"
     r2 = p_fit.get("r2")
     sr = p_fit.get("residual_std")
     sr_unit = _clean_unit(y_unit)
     sr_suffix = f" {sr_unit}" if sr_unit else ""
     if r2 is None:
-        return f"统计汇总, s={sr:.3g}{sr_suffix}" if sr is not None else "统计汇总"
+        return f"Summary, s={sr:.3g}{sr_suffix}" if sr is not None else "Summary"
     if r2 > 0.9999:
         one_minus = max(0.0, 1.0 - float(r2))
         return f"1-R²={one_minus:.2e}, s_r={sr:.3g}{sr_suffix}"
@@ -1958,23 +1985,41 @@ def _format_param_box(p_fit, x_unit, y_unit):
         return f"b={b_str} {u}, R²_log={p_fit.get('r2_log'):.5f}"
     if m == "power_law":
         b_str = p_fit.get("primary_param_formatted") or f"{p_fit.get('b'):.4g}"
-        return f"幂指数 b={b_str}, R²_log={p_fit.get('r2_log'):.5f}"
+        return f"exponent b={b_str}, R²_log={p_fit.get('r2_log'):.5f}"
     if m in ("polynomial_deg2", "polynomial_deg3"):
         cs = p_fit.get("coeffs") or []
-        return "系数=[" + ", ".join(f"{c:.3g}" for c in cs[:3]) + "]"
+        return "coeffs=[" + ", ".join(f"{c:.3g}" for c in cs) + "]"
     if m == "piecewise_spline":
         su = p_fit.get("sensitivity_unit") or derive_parameter_unit("piecewise_spline", x_unit, y_unit, role="sensitivity")[0]
-        return f"节点={p_fit.get('knot_count')}, max|dy/dx|={p_fit.get('max_abs_sensitivity'):.3g} {su}"
+        return f"knots={p_fit.get('knot_count')}, max|dy/dx|={p_fit.get('max_abs_sensitivity'):.3g} {su}"
+    if m == "asymmetric_peak":
+        return f"peak={p_fit['primary_param_formatted']} {u}, x_peak={p_fit['params']['peak_x']:.4g} {x_unit}"
     if m == "damped_sinusoid":
         return f"T={p_fit['primary_param_formatted']} {u}, RMSE={p_fit['rmse']:.3g}"
     if m == "summary_stats":
         return f"mean={p_fit.get('primary_param_formatted')} {u}"
     return ""
 
+def _plot_residuals(ax, ch_res, x_label):
+    x = np.asarray(ch_res["px"], dtype=float)
+    y = np.asarray(ch_res["py"], dtype=float)
+    predicted = evaluate_curve(ch_res["primary_fit"], x)
+    shown = predicted is not None and bool(np.any(np.isfinite(predicted)))
+    if shown:
+        ax.axhline(0, color="#555555", linestyle="--", linewidth=1)
+        ax.scatter(x, y - predicted, s=12, color="#2ca02c")
+    else:
+        ax.text(0.5, 0.5, "Residuals unavailable", ha="center", transform=ax.transAxes)
+    ax.set_xlabel(x_label, fontsize=9)
+    ax.set_ylabel(_axis_label("Residual", ch_res["y_unit_literal"]), fontsize=9)
+    ax.grid(True, linestyle=":", alpha=0.5)
+    return shown
+
 in_dir = Path("/workspace/in")
 in_path = in_dir / DATASET_FILE
 out_dir = Path("/workspace/out")
 plot_path = out_dir / "fit_residuals.png"
+plot_files = [plot_path.name]
 
 bundle_cfg = PLAN.get("dataset_bundle")
 delim_hint = None
@@ -2003,22 +2048,16 @@ with warnings.catch_warnings(record=True) as wlist:
     x_col = PLAN["x_column"]
     x_unit_plan = _clean_unit(PLAN.get("x_unit_literal", ""))
     x_lbl = _axis_label(x_col, x_unit_plan)
-    has_damped = any(ch["primary_model"] == "damped_sinusoid" for ch in channel_results_full)
 
-    if n_ch >= 2 and (strat == "multi_subplot_per_channel" or has_damped):
+    if n_ch >= 2 and strat != "grouped_by_unit":
         ncols = 4 if n_ch >= 7 else (3 if n_ch >= 5 else 2)
         nrows = math.ceil(n_ch / ncols)
-        if has_damped:
-            fig, axes = plt.subplots(
-                2 * nrows, ncols, squeeze=False, height_ratios=[3, 1] * nrows,
-                figsize=(4.9 * ncols, 5.7 * nrows), constrained_layout=True,
-            )
-            axes_flat = axes[::2].ravel()
-            residual_axes = axes[1::2].ravel()
-        else:
-            fig, axes = plt.subplots(nrows, ncols, figsize=(4.9 * ncols, 4.1 * nrows), constrained_layout=True)
-            axes_flat = np.atleast_1d(axes).ravel()
-            residual_axes = []
+        fig, axes = plt.subplots(
+            2 * nrows, ncols, squeeze=False, height_ratios=[3, 1] * nrows,
+            figsize=(4.9 * ncols, 5.2 * nrows), constrained_layout=True,
+        )
+        axes_flat = axes[::2].ravel()
+        residual_axes = axes[1::2].ravel()
         for idx, ch_res in enumerate(channel_results_full):
             ax = axes_flat[idx]
             px = np.asarray(ch_res["px"], dtype=float)
@@ -2030,7 +2069,7 @@ with warnings.catch_warnings(record=True) as wlist:
             r2_badge = _format_r2_badge(p_fit, y_unit_ch)
             param_box = _format_param_box(p_fit, x_unit_plan, y_unit_ch)
 
-            ax.scatter(px, py, s=26, color="#1f77b4", zorder=3, label="观测点")
+            ax.scatter(px, py, s=18, color="#1f77b4", zorder=3, label="Observed")
             if len(px) >= 2:
                 grid_x = np.linspace(float(np.min(px)), float(np.max(px)), 200)
                 if p_fit.get("status") == "ok":
@@ -2044,7 +2083,7 @@ with warnings.catch_warnings(record=True) as wlist:
                         c_badge = _format_r2_badge(c_fit, y_unit_ch)
                         ax.plot(grid_x, y_comp, color="#7f7f7f", linestyle="--", linewidth=1.3, alpha=0.85, label=f"{c_fit['model']} ({c_badge})")
 
-            title_txt = f"{ch_res['channel_name']} [{r2_badge}]"
+            title_txt = ch_res["channel_name"]
             ax.set_title(title_txt, fontsize=9.5)
             ax.set_xlabel(x_lbl, fontsize=9)
             ax.set_ylabel(y_lbl, fontsize=9)
@@ -2057,14 +2096,7 @@ with warnings.catch_warnings(record=True) as wlist:
                     fontsize=7.2,
                     bbox={"boxstyle": "round,pad=0.25", "facecolor": "#ffffff", "alpha": 0.85, "edgecolor": "#cccccc"},
                 )
-            if has_damped:
-                resid_ax = residual_axes[idx]
-                y_hat = evaluate_curve(p_fit, px)
-                if y_hat is not None:
-                    resid_ax.axhline(0, color="#555555", linestyle="--", linewidth=1)
-                    resid_ax.scatter(px, py - y_hat, s=12, color="#2ca02c")
-                resid_ax.set_xlabel(x_lbl, fontsize=9)
-                resid_ax.set_ylabel(_axis_label("残差", y_unit_ch), fontsize=9)
+            has_residuals = _plot_residuals(residual_axes[idx], ch_res, x_lbl)
             plot_annotations.append({
                 "channel_name": ch_res["channel_name"],
                 "title": title_txt,
@@ -2072,14 +2104,14 @@ with warnings.catch_warnings(record=True) as wlist:
                 "ylabel": y_lbl,
                 "r2_badge": r2_badge,
                 "param_box": param_box,
-                "residual_subplot": has_damped,
+                "residual_subplot": has_residuals,
+                "residual_plot_file": plot_path.name if has_residuals else None,
             })
         for extra_idx in range(n_ch, len(axes_flat)):
             axes_flat[extra_idx].set_visible(False)
-            if has_damped:
-                residual_axes[extra_idx].set_visible(False)
-        fig.suptitle(f"{PLAN['experiment_type']} 多通道物理拟合与对比 (n_ch={n_ch}, n_uA={len(u_a_entries)})", fontsize=12)
-        fig.savefig(plot_path, dpi=150)
+            residual_axes[extra_idx].set_visible(False)
+        fig.suptitle(f"{PLAN['experiment_type']} | Fits and residuals", fontsize=12)
+        fig.savefig(plot_path, dpi=120)
         plt.close(fig)
     elif strat == "grouped_by_unit" and n_ch >= 2:
         unit_groups = {}
@@ -2089,14 +2121,14 @@ with warnings.catch_warnings(record=True) as wlist:
         fig, axes = plt.subplots(len(unit_groups), 1, figsize=(8.5, 4.1 * len(unit_groups)), constrained_layout=True)
         axes_flat = np.atleast_1d(axes).ravel()
         for ax, (unit_lbl, grp_list) in zip(axes_flat, unit_groups.items()):
-            y_lbl = f"测量量 ({unit_lbl})" if unit_lbl != "dimensionless" else "无量纲测量值"
+            y_lbl = _axis_label("Measurement", unit_lbl)
             for ch_res in grp_list:
                 px = np.asarray(ch_res["px"], dtype=float)
                 py = np.asarray(ch_res["py"], dtype=float)
                 p_fit = ch_res["primary_fit"]
                 r2_badge = _format_r2_badge(p_fit, unit_lbl)
                 param_box = _format_param_box(p_fit, x_unit_plan, unit_lbl)
-                ax.scatter(px, py, s=25, label=f"{ch_res['channel_name']} 数据")
+                ax.scatter(px, py, s=25, label=f"{ch_res['channel_name']} observed")
                 if len(px) >= 2 and p_fit.get("status") == "ok":
                     gx = np.linspace(float(np.min(px)), float(np.max(px)), 200)
                     gy = evaluate_curve(p_fit, gx)
@@ -2104,19 +2136,37 @@ with warnings.catch_warnings(record=True) as wlist:
                         ax.plot(gx, gy, linewidth=1.8, label=f"{ch_res['channel_name']} ({p_fit['model']}, {r2_badge})")
                 plot_annotations.append({
                     "channel_name": ch_res["channel_name"],
-                    "title": f"单位组: {unit_lbl}",
+                    "title": f"Unit group: {unit_lbl}",
                     "xlabel": x_lbl,
                     "ylabel": y_lbl,
                     "r2_badge": r2_badge,
                     "param_box": param_box,
                 })
-            ax.set_title(f"物理量单位组: {unit_lbl}", fontsize=10)
+            ax.set_title(f"Unit group: {unit_lbl}", fontsize=10)
             ax.set_xlabel(x_lbl, fontsize=9)
             ax.set_ylabel(y_lbl, fontsize=9)
             ax.grid(True, linestyle=":", alpha=0.5)
             ax.legend(fontsize=8)
         fig.savefig(plot_path, dpi=150)
         plt.close(fig)
+        annotations_by_channel = {item["channel_name"]: item for item in plot_annotations}
+        for offset in range(0, n_ch, 6):
+            page = channel_results_full[offset:offset + 6]
+            suffix = f"_{offset // 6 + 1}" if offset else ""
+            panel_name = f"fit_residuals_panel{suffix}.png"
+            fig, axes = plt.subplots(2, math.ceil(len(page) / 2), figsize=(4.8 * math.ceil(len(page) / 2), 6),
+                                     squeeze=False, constrained_layout=True)
+            for ax, ch_res in zip(axes.ravel(), page):
+                ax.set_title(ch_res["channel_name"], fontsize=9)
+                has_residuals = _plot_residuals(ax, ch_res, x_lbl)
+                annotations_by_channel[ch_res["channel_name"]].update(
+                    residual_subplot=has_residuals, residual_plot_file=panel_name if has_residuals else None,
+                )
+            for ax in axes.ravel()[len(page):]:
+                ax.set_visible(False)
+            fig.savefig(out_dir / panel_name, dpi=120)
+            plt.close(fig)
+            plot_files.append(panel_name)
     else:
         ch_res = channel_results_full[0]
         px = np.asarray(ch_res["px"], dtype=float)
@@ -2129,7 +2179,7 @@ with warnings.catch_warnings(record=True) as wlist:
         param_box = _format_param_box(p_fit, x_unit_plan, y_unit_ch)
 
         fig, axes = plt.subplots(2, 1, figsize=(8.2, 6.4), constrained_layout=True)
-        axes[0].scatter(px, py, s=30, color="#1f77b4", zorder=3, label="观测点")
+        axes[0].scatter(px, py, s=30, color="#1f77b4", zorder=3, label="Observed")
         if len(px) >= 2 and p_fit.get("status") == "ok":
             gx = np.linspace(float(np.min(px)), float(np.max(px)), 200)
             gy = evaluate_curve(p_fit, gx)
@@ -2140,12 +2190,8 @@ with warnings.catch_warnings(record=True) as wlist:
                 if cy is not None:
                     c_badge = _format_r2_badge(c_fit, y_unit_ch)
                     axes[0].plot(gx, cy, color="#7f7f7f", linestyle="--", label=f"{c_fit['model']} ({c_badge})")
-            y_on_pts = evaluate_curve(p_fit, px)
-            if y_on_pts is not None:
-                resids = py - y_on_pts
-                axes[1].axhline(0.0, color="#555555", linestyle="--", linewidth=1.0)
-                axes[1].scatter(px, resids, s=26, color="#2ca02c")
-        title_txt = f"{ch_res['channel_name']} 拟合 ({p_fit['model']}, {r2_badge})"
+        has_residuals = _plot_residuals(axes[1], ch_res, x_lbl)
+        title_txt = f"{ch_res['channel_name']} fit ({p_fit['model']}, {r2_badge})"
         axes[0].set_title(title_txt)
         axes[0].set_xlabel(x_lbl)
         axes[0].set_ylabel(y_lbl)
@@ -2158,11 +2204,7 @@ with warnings.catch_warnings(record=True) as wlist:
                 fontsize=8,
                 bbox={"boxstyle": "round,pad=0.25", "facecolor": "#ffffff", "alpha": 0.85, "edgecolor": "#cccccc"},
             )
-        resid_unit = f" ({y_unit_ch})" if y_unit_ch else ""
-        axes[1].set_title("拟合残差 (Residuals)")
-        axes[1].set_xlabel(x_lbl)
-        axes[1].set_ylabel(f"残差{resid_unit}")
-        axes[1].grid(True, linestyle=":", alpha=0.5)
+        axes[1].set_title("Residuals")
         fig.savefig(plot_path, dpi=150)
         plt.close(fig)
         plot_annotations.append({
@@ -2172,7 +2214,8 @@ with warnings.catch_warnings(record=True) as wlist:
             "ylabel": y_lbl,
             "r2_badge": r2_badge,
             "param_box": param_box,
-            "residual_subplot": True,
+            "residual_subplot": has_residuals,
+            "residual_plot_file": plot_path.name if has_residuals else None,
         })
 
     for w in wlist:
@@ -2204,6 +2247,8 @@ for item in channel_results_full:
         "grubbs_target": gc.get("grubbs_target"),
         "applicable": gc.get("applicable"),
         "n": gc.get("n"),
+        "sample_size_regime": gc.get("sample_size_regime"),
+        "critical_value_method": gc.get("critical_value_method"),
         "G": gc.get("G"),
         "G_crit": gc.get("G_crit"),
         "outlier_count": len(gc.get("outliers") or []),
@@ -2260,6 +2305,8 @@ if bundle_nodes is not None:
             "grubbs_target": rg_gc.get("grubbs_target"),
             "applicable": rg_gc.get("applicable"),
             "n": rg_gc.get("n"),
+            "sample_size_regime": rg_gc.get("sample_size_regime"),
+            "critical_value_method": rg_gc.get("critical_value_method"),
             "G": rg_gc.get("G"),
             "G_crit": rg_gc.get("G_crit"),
             "outlier_count": len(rg_gc.get("outliers") or []),
@@ -2330,7 +2377,7 @@ result_payload = {
     "u_c_formatted": primary_fmt["uncertainty_formatted"],
     "u_c_sig_figs": primary_fmt["sig_figs"],
     "plot_file": "/workspace/out/fit_residuals.png",
-    "plot_files": ["fit_residuals.png"],
+    "plot_files": plot_files,
     "plot_annotations": plot_annotations,
     "glyph_warnings": glyph_warnings,
     "clause_trace": ["V3-CL-01", "V3-CL-03", "V3-CL-04", "V3-CL-05"],
@@ -2497,6 +2544,10 @@ for exp_ch in expected_channels_full:
 
     exp_pf = exp_ch["primary_fit"]
     act_pf = act_ch.get("primary_fit") or {}
+    if exp_ch["primary_model"] == "asymmetric_peak":
+        for key in ("params", "minimum_fitted_value", "residuals", "residual_record_ids"):
+            if act_pf.get(key) != exp_pf.get(key):
+                hard_failures.append(f"Channel '{cname}' asymmetric_peak {key} differs from independent recomputation")
     if exp_pf.get("status") == "ok":
         if act_pf.get("u_a_unit") != exp_pf.get("u_a_unit"):
             hard_failures.append(f"Channel '{cname}' unit mismatch: got '{act_pf.get('u_a_unit')}', expected '{exp_pf.get('u_a_unit')}'")
@@ -2526,6 +2577,9 @@ for exp_ch in expected_channels_full:
         hard_failures.append(
             f"Channel '{cname}' grubbs_target mismatch: got '{act_gc.get('grubbs_target')}', expected '{exp_gc.get('grubbs_target')}'"
         )
+    for key in ("sample_size_regime", "critical_value_method"):
+        if act_gc.get(key) != exp_gc.get(key):
+            hard_failures.append(f"Channel '{cname}' Grubbs {key} differs from independent recomputation")
 
 # Independent verification of static & repeat bundle nodes
 if exp_bundle_nodes is not None:
@@ -2664,6 +2718,20 @@ for ann in (compute_res.get("plot_annotations") or []):
     if xl in ("parameter", "value", "x") or yl in ("parameter", "value", "y"):
         hard_failures.append(f"Generic axis label found on channel '{ann.get('channel_name')}': xlabel='{xl}', ylabel='{yl}'")
 
+annotations = {ann["channel_name"]: ann for ann in compute_res.get("plot_annotations") or []}
+for channel in expected_channels_full:
+    if channel["primary_fit"]["status"] != "ok":
+        continue
+    ann = annotations.get(channel["channel_name"], {})
+    filename = ann.get("residual_plot_file") or ""
+    if (
+        not ann.get("residual_subplot") or
+        not re.fullmatch(r"fit_residuals(?:_panel(?:_[0-9]+)?)?\.png", filename) or
+        filename not in (compute_res.get("plot_files") or []) or
+        not (out_dir / filename).is_file()
+    ):
+        hard_failures.append(f"Missing residual subplot for channel '{channel['channel_name']}'")
+
 if compute_res.get("glyph_warnings"):
     hard_failures.append(f"Glyph missing warnings recorded during plotting: {compute_res.get('glyph_warnings')}")
 
@@ -2678,7 +2746,7 @@ else:
         hard_failures.append("report_draft.md does not reference fit_residuals.png")
     if "V3-CL-" not in rpt and EXPECTED_VERSION.startswith("3"):
         hard_failures.append("report_draft.md missing [V3-CL-*] citations")
-    if "sk-" in rpt or "LLM_API_KEY=" in rpt:
+    if contains_secret(rpt):
         hard_failures.append("Security violation: secret leaked in report_draft.md")
     for exp_ch in expected_channels_full:
         if exp_ch["channel_name"] not in rpt:
@@ -2825,4 +2893,4 @@ def build_analysis_plan_audit_script(
         .replace("__EXPECTED_VERSION__", json.dumps(str(expected_version).lstrip("vV")))
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
     )
-    return _SHARED_MATH_HELPERS + body
+    return inspect.getsource(secrets) + _SHARED_MATH_HELPERS + body

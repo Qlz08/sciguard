@@ -47,6 +47,7 @@ _ALLOWED_FIT_MODELS: set[str] = {
     "power_law",
     "piecewise_spline",
     "damped_sinusoid",
+    "asymmetric_peak",
     "summary_stats",
 }
 
@@ -121,8 +122,25 @@ def _supports_damped_sinusoid(pm: dict[str, Any]) -> bool:
     return bool(pm.get("is_oscillatory_candidate") or pm.get("oscillation_reference_channel"))
 
 
-def _needs_nonlinear_override(pm: dict[str, Any]) -> bool:
+def _probe_preferred_model(pm: dict[str, Any]) -> SupportedFitModel | None:
     if _supports_damped_sinusoid(pm):
+        return "damped_sinusoid"
+    if pm.get("is_unimodal_peak_candidate"):
+        return "asymmetric_peak"
+    return None
+
+
+def _model_has_probe_support(model: str | None, pm: dict[str, Any]) -> bool:
+    if model in {"damped_sinusoid", "asymmetric_peak"}:
+        return model == _probe_preferred_model(pm)
+    degree = {"polynomial_deg2": 2, "polynomial_deg3": 3}.get(model or "")
+    if degree is not None:
+        return pm["valid_n"] > degree + 1 and pm.get("unique_x_count", pm["valid_n"]) >= degree + 1
+    return True
+
+
+def _needs_nonlinear_override(pm: dict[str, Any]) -> bool:
+    if _probe_preferred_model(pm):
         return True
     lin_r2 = pm.get("linear_r2")
     if lin_r2 is None or lin_r2 >= 0.95:
@@ -141,8 +159,9 @@ def _needs_nonlinear_override(pm: dict[str, Any]) -> bool:
 
 
 def _pick_probe_nonlinear_model(pm: dict[str, Any]) -> SupportedFitModel:
-    if _supports_damped_sinusoid(pm):
-        return "damped_sinusoid"
+    preferred = _probe_preferred_model(pm)
+    if preferred:
+        return preferred
     arrh_r2 = pm.get("arrhenius_log_r2")
     lin_r2 = pm.get("linear_r2") or 0.0
     mono = str(pm.get("monotonicity") or "")
@@ -157,9 +176,9 @@ def _pick_probe_nonlinear_model(pm: dict[str, Any]) -> SupportedFitModel:
         return "exponential_arrhenius"
     if mono == "non_monotonic" or dyn_ratio >= 25.0 or "ptc" in name_low:
         return "piecewise_spline"
-    if poly3_r2 >= poly2_r2 + 0.02 and poly3_r2 > lin_r2:
+    if poly3_r2 >= poly2_r2 + 0.02 and poly3_r2 > lin_r2 and _model_has_probe_support("polynomial_deg3", pm):
         return "polynomial_deg3"
-    if poly2_r2 > lin_r2:
+    if poly2_r2 > lin_r2 and _model_has_probe_support("polynomial_deg2", pm):
         return "polynomial_deg2"
     return "piecewise_spline"
 
@@ -223,8 +242,10 @@ def validate_analysis_plan(plan: AnalysisPlan, probe: dict[str, Any]) -> Analysi
             if ch_spec.primary_model not in _ALLOWED_FIT_MODELS:
                 errors.append(f"Unsupported primary_model '{ch_spec.primary_model}' for '{ch_spec.channel_name}'")
             pm = probe_channels.get(ch_spec.channel_name)
-            if pm and ch_spec.primary_model == "damped_sinusoid" and not _supports_damped_sinusoid(pm):
-                errors.append(f"Channel '{ch_spec.channel_name}' lacks periodic time-series evidence for damped_sinusoid.")
+            if pm:
+                for model in (ch_spec.primary_model, ch_spec.comparison_model):
+                    if not _model_has_probe_support(model, pm):
+                        errors.append(f"Channel '{ch_spec.channel_name}' lacks sufficient probe evidence for {model}.")
             if pm and ch_spec.primary_model == "linear" and _needs_nonlinear_override(pm):
                 errors.append(
                     f"Channel '{ch_spec.channel_name}' rejected lazy 'linear' model: "
@@ -402,11 +423,10 @@ class ModelingPlannerAgent(BaseAgent):
             c_model = str(c_model_raw).strip() if c_model_raw else None
             if c_model not in _ALLOWED_FIT_MODELS:
                 c_model = None
-            if _supports_damped_sinusoid(pm):
-                p_model = "damped_sinusoid"
-                if c_model == p_model:
-                    c_model = None
-            elif c_model == "damped_sinusoid":
+            preferred = _probe_preferred_model(pm)
+            if preferred:
+                p_model = preferred
+            if c_model == p_model or not _model_has_probe_support(c_model, pm):
                 c_model = None
             u_method = str(item.get("u_a_method") or ("repeat_group_sample_sem" if has_rep else "regression_slope_and_residual"))
             if u_method not in {"regression_slope_and_residual", "repeat_group_sample_sem", "sample_sem"}:
@@ -415,7 +435,7 @@ class ModelingPlannerAgent(BaseAgent):
             if g_cnt < 1:
                 g_cnt = rep_count if has_rep else 1
 
-            unit_hint = None if p_model == "damped_sinusoid" else item.get("y_unit_literal")
+            unit_hint = None if preferred else item.get("y_unit_literal")
             raw_y_unit = str(unit_hint or pm.get("y_unit_literal") or "").strip()
             clean_y_unit = "" if raw_y_unit.lower() == "unit" else raw_y_unit
 
@@ -494,13 +514,13 @@ class ModelingPlannerAgent(BaseAgent):
             c_model = existing.comparison_model if existing else None
             rationale = existing.rationale if existing else "Probe-aligned channel model."
 
-            if p_model == "damped_sinusoid" and not _supports_damped_sinusoid(pm):
+            if not _model_has_probe_support(p_model, pm):
                 p_model = "linear"
-            if _supports_damped_sinusoid(pm) or (p_model == "linear" and _needs_nonlinear_override(pm)):
+            if _probe_preferred_model(pm) or (p_model == "linear" and _needs_nonlinear_override(pm)):
                 p_model = _pick_probe_nonlinear_model(pm)
                 c_model = c_model or "linear"
                 rationale = f"Selected {p_model} from probe morphology (linear R2={pm.get('linear_r2')})."
-            if c_model == p_model or (c_model == "damped_sinusoid" and not _supports_damped_sinusoid(pm)):
+            if c_model == p_model or not _model_has_probe_support(c_model, pm):
                 c_model = None
 
             u_method = "repeat_group_sample_sem" if has_rep else (existing.u_a_method if existing else "regression_slope_and_residual")

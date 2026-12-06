@@ -15,6 +15,15 @@ def _clean_unit(raw: str) -> str:
     return cleaned
 
 
+def _group_unit(unit: str) -> str:
+    return f"({unit})" if re.search(r"[\s/*^·⋅•×⁰¹²³⁴⁵⁶⁷⁸⁹]", unit) else unit
+
+
+def _divide_units(numerator: str, denominator: str, power: int = 1) -> str:
+    exponent = f"^{power}" if power != 1 else ""
+    return f"{_group_unit(numerator)}/{_group_unit(denominator)}{exponent}"
+
+
 def derive_parameter_unit(
     model_name: str,
     x_unit: str = "",
@@ -27,30 +36,24 @@ def derive_parameter_unit(
     m = str(model_name or "").strip()
     r = str(role or "primary").strip()
 
-    if m == "linear" or (m == "piecewise_spline" and r in {"primary", "sensitivity"}):
-        if yu and xu:
-            return f"{yu}/{xu}", []
-        if yu and not xu:
-            return (
-                f"{yu}/(x_unit_unknown)",
-                [f"Missing x_unit for {m}; derived '{yu}/(x_unit_unknown)' instead of bare '{yu}'."],
-            )
-        if not yu and xu:
-            return (
-                f"1/{xu}",
-                [f"Missing y_unit for {m}; derived '1/{xu}'."],
-            )
-        return (
-            "dimensionless/(x_unit_unknown)",
-            [f"Missing both x_unit and y_unit for {m}."],
-        )
+    power = {"linear": 1, "polynomial_deg2": 2, "polynomial_deg3": 3}.get(m)
+    if m == "piecewise_spline" and r in {"primary", "sensitivity"}:
+        power = 1
+    if power is not None:
+        unit = _divide_units(yu or "1", xu or "(x_unit_unknown)", power)
+        warnings = []
+        if not xu:
+            warnings.append(f"Missing x_unit for {m}; derived '{unit}'.")
+        if not yu:
+            warnings.append(f"Missing y_unit for {m}; using a dimensionless numerator.")
+        return unit, warnings
 
     if m == "exponential_arrhenius":
         return "K", []
 
     if m == "exponential_decay_growth":
         if xu:
-            return f"1/{xu}", []
+            return _divide_units("1", xu), []
         return "1/(x_unit_unknown)", ["Missing x_unit for exponential_decay_growth rate parameter."]
 
     if m == "power_law":
@@ -60,8 +63,7 @@ def derive_parameter_unit(
         return (xu, []) if xu else ("", ["Missing x_unit for damped_sinusoid period."])
 
     if m in {
-        "polynomial_deg2",
-        "polynomial_deg3",
+        "asymmetric_peak",
         "piecewise_spline",
         "summary_stats",
         "repeat_group_sample_sem",
@@ -71,7 +73,7 @@ def derive_parameter_unit(
         return "dimensionless", []
 
     if yu and xu:
-        return f"{yu}/{xu}", []
+        return _divide_units(yu, xu), []
     if yu:
         return yu, []
     return "dimensionless", []
