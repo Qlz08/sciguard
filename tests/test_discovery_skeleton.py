@@ -27,7 +27,8 @@ from sciguard.discovery import (
     inspect_tabular_file,
 )
 from sciguard.kernel.config import BENCHMARKS_DIR, SAMPLE_DATASETS_DIR
-from sciguard.kernel.schemas import SecurityViolationError, TaskRequest
+from sciguard.kernel.schemas import Role, SecurityViolationError, TaskRequest
+from sciguard.metrology.modeling_probe import probe_dataset_modeling_features
 
 MEASUREMENTS = "x/m,y/s\n1,2\n2,4\n3,6\n"
 
@@ -263,6 +264,91 @@ def test_wild_tables_validate_with_original_units(
     assert manifest.suitability.row_count == 3
     assert manifest.sha256 == hashlib.sha256(data).hexdigest()
     assert Path(manifest.staged_path).read_bytes() == data
+
+
+@pytest.mark.parametrize(("filename", "payload", "expected_angle", "angle_unit"), [
+    (
+        "pendulum.csv",
+        (
+            'Tempo;Angle;omega;x;y\ns;degrees;degrees/s;;\n'
+            '"0,0480";"10,4389";"-104,1707";;\n'
+            '"0,0960";"1,1590e1";"-103,5120";;\n'
+            '"0,1440";"+12,3867";"-102,8631";;\n'
+        ),
+        10.4389,
+        "degrees",
+    ),
+    (
+        "pendulum.tsv",
+        (
+            "Tempo\tAngle\tomega\tx\ty\ns\tgraus\tgraus/s\n"
+            '"0,0010"\t"11,4253"\t"60,0981"\n'
+            '"0,0320"\t"12,6142"\t"-39,6999"\n'
+            '"0,0650"\t"13,5378"\t"2,4084"\n'
+        ),
+        11.4253,
+        "graus",
+    ),
+    (
+        "pendulum.txt",
+        (
+            "Tempo Angle omega x y\ns degrees degrees/s  \n"
+            "0.0330 9.6725 43.9030  \n0.0660 10.651 43.121  \n0.0990 11.982 42.215  \n"
+        ),
+        9.6725,
+        "degrees",
+    ),
+])
+def test_pendulum_export_passes_discovery_and_modeling(
+    tmp_path: Path, filename: str, payload: str, expected_angle: float, angle_unit: str,
+) -> None:
+    path = tmp_path / filename
+    path.write_text(payload, encoding="utf-8")
+    pipeline = DiscoveryPipeline(tmp_path / "staging", tmp_path / "catalog.json")
+    [manifest] = pipeline.run(LocalDirectorySource(tmp_path, license="MIT"), DiscoveryQuery(keywords=[]))
+    assert manifest.status == DiscoveryStatus.VALIDATED
+    assert manifest.suitability.detected_units == [angle_unit, f"{angle_unit}/s", "s"]
+    assert manifest.suitability.row_count == 3 and manifest.suitability.col_count == 5
+    assert manifest.suitability.numeric_column_ratio == 3 / 5
+    assert Path(manifest.staged_path).read_bytes() == path.read_bytes()
+
+    probe = probe_dataset_modeling_features(
+        ToolGateway(allowed_read_roots=[pipeline.staging_dir]), Role.L1_ORCHESTRATOR, manifest.staged_path,
+    )
+    assert probe["x_column"] == "Tempo" and probe["x_unit_literal"] == "s"
+    assert probe["total_rows"] == 3
+    angle, omega = probe["channels"]
+    assert angle["y_unit_literal"] == angle_unit and angle["min_val"] == pytest.approx(expected_angle)
+    assert omega["y_unit_literal"] == f"{angle_unit}/s"
+
+
+@pytest.mark.parametrize(("separator", "text"), [
+    (",", "1,25"),
+    (";", "1,234"),
+    (";", "1,234.56"),
+    (";", "1,234,567"),
+    (";", "phase, 2"),
+])
+def test_comma_text_and_grouped_numbers_are_not_coerced(tmp_path: Path, separator: str, text: str) -> None:
+    path = tmp_path / "table.csv"
+    path.write_text(
+        f"x/m{separator}y/s\n1{separator}2\n2{separator}\"{text}\"\n3{separator}6\n", encoding="utf-8",
+    )
+    report = inspect_tabular_file(path, tmp_path, DiscoveryQuery(keywords=[]))
+    assert not report.is_suitable
+    assert "A measurement column mixes numeric and invalid values" in report.rejection_reasons
+
+
+@pytest.mark.parametrize(("rows", "reason"), [
+    ("1 2 3\n2 4 6 8 10 12\n3 6 9\n", "Data rows must match the header width"),
+    ("1\n2\n3\n", "Numeric measurement column ratio"),
+])
+def test_trailing_cell_padding_keeps_width_and_quality_gates(tmp_path: Path, rows: str, reason: str) -> None:
+    (tmp_path / "table.txt").write_text("Tempo Angle omega x y\n" + rows, encoding="utf-8")
+    pipeline = DiscoveryPipeline(tmp_path / "staging", tmp_path / "catalog.json")
+    [manifest] = pipeline.run(LocalDirectorySource(tmp_path, license="MIT"), DiscoveryQuery(keywords=[]))
+    assert manifest.status == DiscoveryStatus.REJECTED
+    assert any(item.startswith(reason) for item in manifest.suitability.rejection_reasons)
 
 
 @pytest.mark.parametrize(("filename", "payload"), [

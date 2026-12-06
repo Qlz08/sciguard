@@ -8,14 +8,15 @@ import math
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
 from ..kernel.gateway import ToolGateway
-from ..kernel.schemas import Lease, Role, SopStep
+from ..kernel.schemas import FormatValidationError, Lease, Role, SopStep
 from ..kernel.state_machine import TaskStateMachine
-from .bundle_tools import detect_hysteresis_pairs, validate_numeric_column_values
+from .bundle_tools import VALID_MISSING_PLACEHOLDERS, detect_hysteresis_pairs, validate_numeric_column_values
+from .metrology import normalize_unit_to_si
 
 DEFAULT_MISSING_TOKENS: set[str] = {
     "",
@@ -74,6 +75,10 @@ _METADATA_COLUMNS: set[str] = {
 }
 
 _TEMP_COL_RE = re.compile(r"(?:^|[^a-z])(temp|temperature|t_c|t/℃|t/c|t/k)(?:$|[^a-z])|温度|℃", re.IGNORECASE)
+_DECIMAL_COMMA = re.compile(r"[+-]?\d+,\d+(?:[eE][+-]?\d+)?", re.ASCII)
+_AMBIGUOUS_GROUPING = re.compile(r"[+-]?[1-9]\d{0,2},\d{3}", re.ASCII)
+_UNIT_TOKEN = re.compile(r"[A-Za-zµμΩΩ°℃]+(?:\^-?[0-9]{1,2})?(?:[/*·][A-Za-zµμΩΩ°℃]+(?:\^-?[0-9]{1,2})?)*")
+_UNIT_ROW_ALIASES = {"graus": "degrees", "graus/s": "degrees/s"}
 _WESTERN_SCIENCE_BYTES = re.compile(
     rb"(?<![\x80-\xff])(?:"
     rb"\xb5(?=(?:mol|Pa|Hz|[mgsAVFLNHJWK])(?![A-Za-z]))|"
@@ -101,6 +106,19 @@ def _tabular_rows(lines: Iterable[str], delimiter: str) -> Iterator[list[str]]:
         yield from (line.split() for line in lines)
     else:
         yield from csv.reader(lines, delimiter=delimiter, strict=True)
+
+
+def _prepare_tabular_row(row: list[str], width: int, delimiter: str) -> list[str]:
+    """Pad trailing cells and normalize decimal commas in the in-memory table."""
+    padded = row + [""] * (width - len(row))
+    if delimiter == ",":
+        return padded
+    for index, cell in enumerate(padded):
+        token = cell.strip()
+        # A token such as 1,234 is also a valid thousands grouping.
+        if _DECIMAL_COMMA.fullmatch(token) and not _AMBIGUOUS_GROUPING.fullmatch(token):
+            padded[index] = token.replace(",", ".")
+    return padded
 
 
 def _detect_delimiter(sample_text: str, *, preferred: str = ",", whitespace: bool = False) -> str:
@@ -161,6 +179,35 @@ def _parse_float(raw: Any, missing_set: set[str]) -> float | None:
     except ValueError:
         return None
     return val if math.isfinite(val) else None
+
+
+def _detect_unit_row(headers: list[str], preview: list[list[str]]) -> dict[str, str]:
+    """Recognize a positional unit-only row followed by three numeric records."""
+    if len(preview) < 4 or len(preview[0]) > len(headers):
+        return {}
+    units: dict[str, str] = {}
+    positions: list[int] = []
+    for index, value in enumerate(preview[0]):
+        unit = value.strip()
+        if unit in VALID_MISSING_PLACEHOLDERS and _parse_float(unit, set()) is None:
+            continue
+        header = headers[index]
+        if not header or len(unit) > 32 or not _UNIT_TOKEN.fullmatch(unit):
+            return {}
+        try:
+            _, normalized, _ = normalize_unit_to_si(_UNIT_ROW_ALIASES.get(unit.casefold(), unit))
+        except ValueError:
+            return {}
+        if not normalized:
+            return {}
+        units[header] = unit
+        positions.append(index)
+    for row in preview[1:]:
+        if len(row) != len(headers) or not any(
+            _parse_float(row[pos], VALID_MISSING_PLACEHOLDERS) is not None for pos in positions
+        ):
+            return {}
+    return units
 
 
 def count_measurements_by_x(values: Iterable[float | None]) -> dict[float, int]:
@@ -311,9 +358,22 @@ def _probe_dataset_modeling_features_impl(
         s_line, e_line = int(line_range[0]), int(line_range[1])
         all_lines = raw_text.splitlines()
         raw_text = "\n".join(all_lines[s_line - 1 : e_line])
-    delim = _detect_delimiter(raw_text)
-    rows = [dict(r) for r in csv.DictReader(io.StringIO(raw_text), delimiter=delim)]
-    headers = list(rows[0].keys()) if rows else [h.strip() for h in (raw_text.splitlines()[0].split(delim) if raw_text.splitlines() else [])]
+    suffix = safe_path.suffix.lower()
+    delim = _detect_delimiter(raw_text, preferred="\t" if suffix == ".tsv" else ",", whitespace=suffix == ".txt")
+    reader = (
+        row for row in _tabular_rows(io.StringIO(raw_text, newline=""), delim) if any(cell.strip() for cell in row)
+    )
+    headers = next(reader, [])
+    width = len(headers)
+    preview = [_prepare_tabular_row(row, width, delim) for row in islice(reader, 4)]
+    unit_literals = _detect_unit_row(headers, preview)
+    if unit_literals:
+        preview.pop(0)
+    rows = []
+    for row in chain(preview, (_prepare_tabular_row(row, width, delim) for row in reader)):
+        if len(row) > width:
+            raise FormatValidationError("Data rows must match the header width")
+        rows.append(dict(zip(headers, row, strict=True)))
     miss_set = set(missing_tokens) if missing_tokens is not None else set(DEFAULT_MISSING_TOKENS)
 
     # Detect hysteresis load/unload pairs before finalizing channels
@@ -361,7 +421,7 @@ def _probe_dataset_modeling_features_impl(
             (non_hyst_numeric or numeric_cols)[0],
         )
 
-    x_unit_literal = _extract_unit_literal(chosen_x)
+    x_unit_literal = _extract_unit_literal(chosen_x) or unit_literals.get(chosen_x, "")
     if not x_unit_literal and "temp_unit" in headers:
         tu_vals = [str(r.get("temp_unit", "")).strip() for r in rows if str(r.get("temp_unit", "")).strip()]
         if tu_vals:
@@ -445,7 +505,7 @@ def _probe_dataset_modeling_features_impl(
         channels.append(
             {
                 "channel_name": ch,
-                "y_unit_literal": _extract_unit_literal(ch) or hyst_unit_by_mean.get(ch, ""),
+                "y_unit_literal": _extract_unit_literal(ch) or unit_literals.get(ch) or hyst_unit_by_mean.get(ch, ""),
                 "valid_n": valid_n,
                 "missing_count": missing_count,
                 "min_val": round(min_v, 6),

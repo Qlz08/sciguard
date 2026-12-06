@@ -417,6 +417,17 @@ def test_transient_connection_failure_is_retried(failure: Exception) -> None:
     assert len(transport.requests) == 2
 
 
+def test_third_ssl_retry_can_recover() -> None:
+    transport = _FixtureTransport({
+        RECORDS: [*[ssl.SSLEOFError("fixture") for _ in range(3)], _records(_record(_file()))],
+    })
+    waits: list[float] = []
+    [candidate] = ZenodoSource(transport=transport, sleep=waits.append).search(DiscoveryQuery(keywords=[]))
+    assert candidate.external_id == "123"
+    assert waits == [0.25, 0.5, 1.0]
+    assert len(transport.requests) == 4
+
+
 def test_interrupted_body_restarts_only_that_file_with_fresh_hashes(tmp_path: Path) -> None:
     class InterruptedBody(_Reply):
         def read1(self, size: int = -1) -> bytes:
@@ -487,8 +498,8 @@ def test_windows_batch_replace_lock_is_retried_and_cleaned(
         ([_Reply(status=500) for _ in range(3)], "HTTP 500", [1.0, 2.0]),
         ([_Reply(status=429, headers={"Retry-After": "3600"})], "retry delay", []),
         ([_Reply(status=403)], "HTTP 403", []),
-        ([TimeoutError("fixture") for _ in range(3)], "timed out", [0.25, 0.5]),
-        ([ssl.SSLEOFError("fixture") for _ in range(3)], "connection failed", [0.25, 0.5]),
+        ([TimeoutError("fixture") for _ in range(4)], "timed out", [0.25, 0.5, 1.0]),
+        ([ssl.SSLEOFError("fixture") for _ in range(4)], "connection failed", [0.25, 0.5, 1.0]),
         ([URLError(ssl.SSLCertVerificationError("fixture"))], "connection failed", []),
         ([_Reply(b"not json")], "invalid JSON", []),
     ],
@@ -535,7 +546,7 @@ def test_discover_cli_local_run_and_dry_run(tmp_path: Path, capsys: pytest.Captu
 def test_discover_cli_zenodo_dry_run_and_error_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    transport = _FixtureTransport({RECORDS: [_records(_record(_file())), *[TimeoutError("fixture") for _ in range(3)]]})
+    transport = _FixtureTransport({RECORDS: [_records(_record(_file())), *[TimeoutError("fixture") for _ in range(4)]]})
     source = ZenodoSource(transport=transport, sleep=lambda _: None)
     monkeypatch.setattr(import_module("sciguard.cli.main"), "ZenodoSource", lambda: source)
     args = [
@@ -548,4 +559,4 @@ def test_discover_cli_zenodo_dry_run_and_error_exit(
     assert "timed out" in capsys.readouterr().err
     assert list(tmp_path.iterdir()) == []
     assert main([*args, "--max-results", "0"]) == 2
-    assert len(transport.requests) == 4
+    assert len(transport.requests) == 5

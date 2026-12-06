@@ -21,7 +21,8 @@ ZENODO_API = "https://zenodo.org/api/records"
 _USER_AGENT = "SciGuard-Discovery/0.1"
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _MAX_REDIRECTS = 3
-_MAX_RETRIES = 2
+_MAX_RETRIES = 3
+_MAX_HTTP_RETRIES = 2
 _MAX_RETRY_DELAY = 5.0
 _CHUNK_BYTES = 64 * 1024
 
@@ -151,7 +152,7 @@ def request_zenodo(
                     redirects += 1
                     continue
                 failure = f"Zenodo returned HTTP {status}"
-                if retries >= _MAX_RETRIES or not (status == 429 or 500 <= status <= 599):
+                if retries >= _MAX_HTTP_RETRIES or not (status == 429 or 500 <= status <= 599):
                     raise ZenodoRequestError(failure)
                 delay = _retry_delay(response.headers.get("Retry-After"), retries)
         except _TransientZenodoError as exc:

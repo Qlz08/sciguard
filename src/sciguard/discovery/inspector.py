@@ -13,14 +13,15 @@ from pathlib import Path
 from ..experiments.detector import _heuristic_scores
 from ..kernel.schemas import FormatValidationError
 from ..metrology.bundle_tools import VALID_MISSING_PLACEHOLDERS, detect_hysteresis_pairs, validate_numeric_column_values
-from ..metrology.metrology import normalize_unit_to_si
 from ..metrology.modeling_probe import (
     _METADATA_COLUMNS,
     _TEMP_COL_RE,
     _decode_bytes,
     _detect_delimiter,
+    _detect_unit_row,
     _extract_unit_literal,
     _parse_float,
+    _prepare_tabular_row,
     _tabular_rows,
     count_measurements_by_x,
 )
@@ -37,7 +38,6 @@ _MANIFEST_COLUMNS = {
     "path", "relativepath", "filepath", "file", "filename", "bytes", "size", "filesize", "sizebytes",
     "sha256", "sha1", "md5", "checksum", "hash",
 }
-_UNIT_TOKEN = re.compile(r"[A-Za-zµμΩΩ°℃]+(?:\^-?[0-9]{1,2})?(?:[/*·][A-Za-zµμΩΩ°℃]+(?:\^-?[0-9]{1,2})?)*")
 _DOMAIN_PROFILES = {
     "mechanics": {"pendulum_g", "mechanics_linear_fit", "youngs_modulus_optical_lever"},
     "optics": {"youngs_modulus_optical_lever"},
@@ -52,35 +52,6 @@ class _Inspection:
     sha256: str
     report: TabularSuitabilityReport
     experiment_type: str
-
-
-def _detect_unit_row(headers: list[str], preview: list[list[str]]) -> dict[str, str]:
-    """Recognize a positional unit-only row followed by three numeric records."""
-    if len(preview) < MIN_VALID_ROWS + 1 or len(preview[0]) > len(headers):
-        return {}
-    units: dict[str, str] = {}
-    positions: list[int] = []
-    for index, value in enumerate(preview[0]):
-        unit = value.strip()
-        if unit in VALID_MISSING_PLACEHOLDERS and _parse_float(unit, set()) is None:
-            continue
-        header = headers[index]
-        if not header or len(unit) > 32 or not _UNIT_TOKEN.fullmatch(unit):
-            return {}
-        try:
-            _, normalized, _ = normalize_unit_to_si(unit)
-        except ValueError:
-            return {}
-        if not normalized:
-            return {}
-        units[header] = unit
-        positions.append(index)
-    for row in preview[1:]:
-        if len(row) != len(headers) or not any(
-            _parse_float(row[pos], VALID_MISSING_PLACEHOLDERS) is not None for pos in positions
-        ):
-            return {}
-    return units
 
 
 def _inspect_staged(
@@ -111,6 +82,7 @@ def _inspect_staged(
     unnamed_data = False
     try:
         raw_headers = [cell.strip() for cell in next(reader, [])]
+        width = len(raw_headers)
         named_columns = [i for i, header in enumerate(raw_headers) if header]
         unnamed_columns = [i for i, header in enumerate(raw_headers) if not header]
         headers = [raw_headers[i] for i in named_columns]
@@ -118,14 +90,17 @@ def _inspect_staged(
         header_ok = bool(headers) and len({h.casefold() for h in headers}) == len(headers)
         preview = list(islice(reader, MIN_VALID_ROWS + 1))
         if header_ok:
-            unit_literals = _detect_unit_row(raw_headers, preview)
+            unit_literals = _detect_unit_row(
+                raw_headers, [_prepare_tabular_row(row, width, delimiter) for row in preview],
+            )
         for index, row in enumerate(chain(preview, reader)):
             alerts.update(f"cell:{hit['pattern']}" for cell in row for hit in find_injection_indicators(cell))
             if index == 0 and unit_literals:
                 continue
-            if len(row) != len(raw_headers):
+            if len(row) > width:
                 malformed = True
             elif header_ok:
+                row = _prepare_tabular_row(row, width, delimiter)
                 for position in unnamed_columns:
                     value = row[position].strip()
                     if value and (position != 0 or not re.fullmatch(r"[0-9]+", value)):
