@@ -1,72 +1,162 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/Qlz08/sciguard/benchmarks/catalog.schema.json",
-  "title": "SciGuard Benchmark Dataset Catalog",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["schema_version", "generated_at", "records"],
-  "properties": {
-    "schema_version": { "type": "string", "const": "1.0" },
-    "generated_at": { "type": "string", "format": "date-time" },
-    "records": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/DiscoveredDatasetRecord" }
+  "$defs": {
+    "DiscoveryStatus": {
+      "enum": [
+        "DISCOVERED",
+        "VALIDATED",
+        "QUARANTINED",
+        "REJECTED"
+      ],
+      "title": "DiscoveryStatus",
+      "type": "string"
+    },
+    "TabularSuitabilityReport": {
+      "additionalProperties": false,
+      "description": "Physical morphology and admission findings from static inspection.",
+      "properties": {
+        "row_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Row Count",
+          "type": "integer"
+        },
+        "col_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Col Count",
+          "type": "integer"
+        },
+        "numeric_column_ratio": {
+          "default": 0.0,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Numeric Column Ratio",
+          "type": "number"
+        },
+        "detected_units": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Detected Units",
+          "type": "array"
+        },
+        "has_repeat_groups": {
+          "default": false,
+          "title": "Has Repeat Groups",
+          "type": "boolean"
+        },
+        "has_hysteresis_pairs": {
+          "default": false,
+          "title": "Has Hysteresis Pairs",
+          "type": "boolean"
+        },
+        "injection_alerts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Injection Alerts",
+          "type": "array"
+        },
+        "is_suitable": {
+          "title": "Is Suitable",
+          "type": "boolean"
+        },
+        "rejection_reasons": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Rejection Reasons",
+          "type": "array"
+        }
+      },
+      "required": [
+        "is_suitable"
+      ],
+      "title": "TabularSuitabilityReport",
+      "type": "object"
     }
   },
-  "$defs": {
-    "DiscoveredDatasetRecord": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["dataset_id", "title", "provenance"],
-      "properties": {
-        "dataset_id": { "type": "string", "minLength": 1 },
-        "title": { "type": "string", "minLength": 1 },
-        "description": { "type": "string" },
-        "experiment_domain": { "type": "string" },
-        "local_path": { "type": ["string", "null"] },
-        "file_format": { "type": "string" },
-        "headers": {
-          "type": "array",
-          "items": { "type": "string" }
+  "additionalProperties": false,
+  "description": "Catalog entry describing the exact staged bytes and their disposition.",
+  "properties": {
+    "dataset_id": {
+      "minLength": 1,
+      "title": "Dataset Id",
+      "type": "string"
+    },
+    "source": {
+      "minLength": 1,
+      "title": "Source",
+      "type": "string"
+    },
+    "external_id": {
+      "minLength": 1,
+      "title": "External Id",
+      "type": "string"
+    },
+    "title": {
+      "minLength": 1,
+      "title": "Title",
+      "type": "string"
+    },
+    "license": {
+      "minLength": 1,
+      "title": "License",
+      "type": "string"
+    },
+    "staged_path": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
         },
-        "provenance": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["provider", "external_id", "license_id"],
-          "properties": {
-            "provider": {
-              "type": "string",
-              "enum": ["zenodo", "figshare", "dryad", "dataverse", "openml", "local_sample"]
-            },
-            "external_id": { "type": "string", "minLength": 1 },
-            "doi": { "type": ["string", "null"] },
-            "source_url": { "type": "string" },
-            "license_id": { "type": "string", "minLength": 1 },
-            "authors": { "type": "array", "items": { "type": "string" } },
-            "published_at": { "type": ["string", "null"] },
-            "fetched_at": { "type": "string" },
-            "sha256": { "type": ["string", "null"] }
-          }
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Staged Path"
+    },
+    "sha256": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
         },
-        "quality": {
-          "type": ["object", "null"],
-          "additionalProperties": false,
-          "required": ["admitted", "row_count", "column_count", "numeric_column_count"],
-          "properties": {
-            "admitted": { "type": "boolean" },
-            "row_count": { "type": "integer", "minimum": 0 },
-            "column_count": { "type": "integer", "minimum": 0 },
-            "numeric_column_count": { "type": "integer", "minimum": 0 },
-            "has_unit_annotations": { "type": "boolean" },
-            "license_approved": { "type": "boolean" },
-            "injection_detected": { "type": "boolean" },
-            "rejection_reasons": { "type": "array", "items": { "type": "string" } },
-            "warnings": { "type": "array", "items": { "type": "string" } }
-          }
-        },
-        "tags": { "type": "array", "items": { "type": "string" } },
-        "metadata": { "type": "object" }
-      }
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sha256"
+    },
+    "suitability": {
+      "$ref": "#/$defs/TabularSuitabilityReport"
+    },
+    "recommended_experiment_type": {
+      "default": "generic_physics",
+      "minLength": 1,
+      "title": "Recommended Experiment Type",
+      "type": "string"
+    },
+    "status": {
+      "$ref": "#/$defs/DiscoveryStatus"
+    },
+    "discovered_at": {
+      "format": "date-time",
+      "title": "Discovered At",
+      "type": "string"
     }
-  }
+  },
+  "required": [
+    "dataset_id",
+    "source",
+    "external_id",
+    "title",
+    "license",
+    "suitability",
+    "status"
+  ],
+  "title": "DiscoveredDatasetManifest",
+  "type": "object"
 }

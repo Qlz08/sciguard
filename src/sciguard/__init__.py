@@ -5,9 +5,9 @@ from .kernel import DockerSandbox, SciGuardEngine, Settings, ToolGateway
 __version__ = "0.1.0"
 
 __all__ = [
-    "__version__",
+    "DockerSandbox",
     "SciGuardEngine",
     "Settings",
     "ToolGateway",
-    "DockerSandbox",
+    "__version__",
 ]

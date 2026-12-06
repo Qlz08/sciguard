@@ -5,6 +5,7 @@ image: "sciguard-sandbox:v1"
 # Mandatory Docker isolation flags enforced by src/sciguard/kernel/sandbox.py
 docker_flags:
   rm: true
+  pull: "never"
   network: "none"
   read_only: true
   user: "1000:1000"

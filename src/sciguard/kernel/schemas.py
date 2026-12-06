@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any, Literal
 from uuid import uuid4
@@ -36,7 +36,7 @@ PlotStrategy = Literal["single_axes", "multi_subplot_per_channel", "grouped_by_u
 
 
 class Role(str, Enum):
-    """Four-level, five-role hierarchy."""
+    """Four-level role hierarchy."""
 
     L0_HUMAN = "L0_HUMAN"
     L1_ORCHESTRATOR = "L1_ORCHESTRATOR"
@@ -160,13 +160,13 @@ class TaskRequest(BaseModel):
     dataset_path: str
     experiment_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
     require_external_publish: bool = False
-    requested_by: str = "L0-TA"
+    requested_by: str = "L0-HUMAN"
     instrument_metadata_policy: InstrumentMetadataPolicy = "strict_ledger"
     dynamic_spec: dict[str, Any] | None = None
     manifest_path: str | None = None
     include_security_rule_fixtures: bool | None = None
     dataset_bundle_paths: list[str] = Field(default_factory=list)
-    dataset_bundle: "ExperimentDatasetBundle | None" = None
+    dataset_bundle: ExperimentDatasetBundle | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -226,13 +226,13 @@ class Lease(BaseModel):
     task_id: str
     role: Role
     generation: int = Field(..., ge=1)
-    issued_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    issued_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     expires_at: datetime
     revoked: bool = False
 
     def is_active(self, now: datetime | None = None) -> bool:
         """Check whether lease is unrevoked and unexpired."""
-        ref = now or datetime.now(timezone.utc)
+        ref = now or datetime.now(UTC)
         return (not self.revoked) and (ref < self.expires_at)
 
 
@@ -249,7 +249,7 @@ class TaskContract(BaseModel):
     budget_limits: BudgetLimits = Field(default_factory=BudgetLimits)
     max_rework_rounds: int = Field(default=2, ge=0, le=5)
     max_retries: int = Field(default=2, ge=0, le=5)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
 class EvidenceRef(BaseModel):
@@ -278,7 +278,7 @@ class HandoffArtifact(BaseModel):
     evidence_refs: list[EvidenceRef] = Field(default_factory=list)
     known_limitations: list[str] = Field(default_factory=list)
     summary_data: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @staticmethod
     def sha256_bytes(data: bytes) -> str:
@@ -301,7 +301,7 @@ class ReworkOrder(BaseModel):
     failed_checks: list[str]
     corrective_instructions: str
     evidence_refs: list[EvidenceRef] = Field(default_factory=list)
-    issued_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    issued_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
 class ApprovalToken(BaseModel):
@@ -315,7 +315,7 @@ class ApprovalToken(BaseModel):
     action: str = "external_publish"
     payload_sha256: str = Field(..., pattern=r"^[a-fA-F0-9]{64}$")
     approved_by: str = "L0-HUMAN"
-    issued_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    issued_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     expires_at: datetime
     signature: str
 
@@ -363,10 +363,10 @@ class ApprovalToken(BaseModel):
         action: str = "external_publish",
         approved_by: str = "L0-HUMAN",
         ttl_seconds: int = 300,
-    ) -> "ApprovalToken":
+    ) -> ApprovalToken:
         """Create a signed ApprovalToken bound to the exact payload hash."""
         token_id = f"appr-{uuid4().hex[:10]}"
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         expires_at = now + timedelta(seconds=ttl_seconds)
         payload_hash = cls.compute_payload_sha256(payload)
         sig = cls._sign(
@@ -401,7 +401,7 @@ class ApprovalToken(BaseModel):
         now: datetime | None = None,
     ) -> None:
         """Verify HMAC signature, task binding, revision, payload hash, and expiration."""
-        ref_now = now or datetime.now(timezone.utc)
+        ref_now = now or datetime.now(UTC)
         if self.task_id != task_id:
             raise ApprovalInvalidError(f"ApprovalToken task_id mismatch: {self.task_id} != {task_id}")
         if self.revision != revision:
@@ -436,7 +436,7 @@ class AuditEvent(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    timestamp: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     trace_id: str
     task_id: str
     sop_step: SopStep

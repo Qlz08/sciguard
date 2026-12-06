@@ -13,13 +13,13 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..kernel.config import DATA_DIR, LOGS_DIR, OUTPUTS_DIR, PROJECT_ROOT, SKILLS_DIR, Settings
+from ..kernel.config import DATA_DIR, LOGS_DIR, OUTPUTS_DIR, SKILLS_DIR, Settings
 from ..kernel.llm_client import LLMClient
 from ..kernel.schemas import ApprovalToken, Role, SciGuardError, SopStep
 
@@ -81,7 +81,7 @@ class ProposalManifest(BaseModel):
     feedback_summary: dict[str, Any]
     diffs: list[SkillDiff] = Field(default_factory=list)
     candidate_dir: str
-    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 class EvolutionProposer:
@@ -227,7 +227,7 @@ class EvolutionProposer:
     def _log_evolver_event(self, event_type: str, payload: dict[str, Any]) -> None:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         entry = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "sop_step": "EVOLVER_PROPOSE",
             "event_type": event_type,
             "payload": payload,

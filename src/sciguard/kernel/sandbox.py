@@ -138,6 +138,7 @@ class DockerSandbox:
             "--name",
             container_name,
             "--rm",
+            "--pull=never",
             "--network",
             "none",
             "--read-only",

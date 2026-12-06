@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ..kernel.config import DATASETS_DIR, OUTPUTS_DIR
+from ..kernel.config import OUTPUTS_DIR
+from ..kernel.sandbox import format_stderr_excerpt
 from ..kernel.schemas import (
     AnalysisPlan,
     AuditDecision,
@@ -21,13 +22,12 @@ from ..kernel.schemas import (
     SopStep,
     TaskRequest,
 )
-from ..kernel.sandbox import format_stderr_excerpt
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.analysis_plan_runtime import build_analysis_plan_audit_script
+from ..metrology.metrology import verify_report_v3_consistency
 from ..tools.audit_tools import audit_read_output, audit_verify_in_sandbox
 from ..tools.db_tools import db_list_active_instruments
 from ..tools.format_tools import validate_format_mapping_plan
-from ..metrology.metrology import verify_report_v3_consistency
 from .base import BaseAgent
 
 
@@ -701,8 +701,8 @@ class AuditorAgent(BaseAgent):
 
         if not sbx_res.success:
             hard_failures = [
-                f"Independent Docker audit crashed: {sbx_res.error_code.value} "
-                f"{format_stderr_excerpt(sbx_res.stderr)}"
+                (f"Independent Docker audit crashed: {sbx_res.error_code.value} "
+                f"{format_stderr_excerpt(sbx_res.stderr)}")
             ]
             independent_verify: dict[str, Any] = {"hard_failures": hard_failures, "checks": {}}
         else:

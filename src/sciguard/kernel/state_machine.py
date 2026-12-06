@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .audit_log import AuditLogger
@@ -180,7 +180,7 @@ class TaskStateMachine:
 
     def issue_lease(self, role: Role, ttl_seconds: int = 120) -> Lease:
         """Issue a new Lease bound to the current generation."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         lease = Lease(
             task_id=self.contract.task_id,
             role=role,

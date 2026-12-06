@@ -16,10 +16,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from sciguard.experiments import (
     detect_experiment_type,
@@ -41,11 +42,10 @@ from sciguard.kernel.schemas import (
     TaskState,
 )
 from sciguard.kernel.state_machine import TaskStateMachine
+from sciguard.metrology.bundle_tools import inspect_dataset_bundle, is_multi_section_file
 from sciguard.tools.format_tools import (
     TARGET_SCHEMAS,
-    inspect_dataset_bundle,
     inspect_raw_dataset,
-    is_multi_section_file,
     propose_format_mapping,
     run_controlled_format_pipeline,
 )
@@ -276,9 +276,8 @@ class LiveSopTracker:
             self.revision = int(payload["new_revision"])
 
         if step in self.step_status:
-            if step != self.current_step and self.current_step in self.step_status:
-                if self.step_status[self.current_step] == "ACTIVE":
-                    self.step_status[self.current_step] = "DONE"
+            if step != self.current_step and self.step_status.get(self.current_step) == "ACTIVE":
+                self.step_status[self.current_step] = "DONE"
             self.current_step = step
             self.step_status[step] = "ACTIVE"
 
@@ -407,7 +406,7 @@ def run_task_with_live_tracker(
                 cancel_token=cancel_token,
                 post_compute_hook=_rework_demo_hook if inject_rework else None,
             )
-        except BaseException as exc:  # pragma: no cover
+        except BaseException as exc:  # noqa: BLE001 - relay worker failures to the main thread
             error_box["exc"] = exc
 
     prev_handler = signal.getsignal(signal.SIGINT)
@@ -544,8 +543,8 @@ def handle_human_in_the_loop(
         f"Task ID      : {res.task_id}",
         f"Final State  : {res.final_state.value}",
         f"Gen / Rev    : {res.generation} / {res.revision} (Rework rounds={res.rework_rounds})",
-        f"Budget Used  : LLM={res.budget_used.llm_calls}, Tools={res.budget_used.tool_calls}, "
-        f"Tokens={res.budget_used.tokens}, Cost=${res.budget_used.cost_usd:.5f}",
+        (f"Budget Used  : LLM={res.budget_used.llm_calls}, Tools={res.budget_used.tool_calls}, "
+        f"Tokens={res.budget_used.tokens}, Cost=${res.budget_used.cost_usd:.5f}"),
         f"Output Dir   : {out_dir}",
         f"Audit Log    : {res.audit_log_path}",
     ]
@@ -554,8 +553,8 @@ def handle_human_in_the_loop(
         summary_lines.extend(
             [
                 f"Active Rule  : v{cr.get('active_rule_version')}",
-                f"Result       : {cr.get('primary_value_rounded')} +/- {cr.get('u_c_rounded')} "
-                f"(raw={cr.get('primary_value_raw')}, sig_figs={cr.get('u_c_sig_figs')})",
+                (f"Result       : {cr.get('primary_value_rounded')} +/- {cr.get('u_c_rounded')} "
+                f"(raw={cr.get('primary_value_raw')}, sig_figs={cr.get('u_c_sig_figs')})"),
                 f"Outliers     : {cr.get('grubbs_outliers')}",
                 f"Missing Meta : {cr.get('missing_metadata_records')}",
             ]
@@ -623,7 +622,7 @@ def preflight_custom_dataset(
     is_standard_csv = Path(resolved_path).suffix.lower() == ".csv" and preview["detected_delimiter"] == ","
     if not is_standard_csv:
         issues.append(
-            f"非标准逗号 CSV（当前后缀='{Path(resolved_path).suffix}', 探测分隔符={repr(preview['detected_delimiter'])}）。"
+            f"非标准逗号 CSV（当前后缀='{Path(resolved_path).suffix}', 探测分隔符={preview['detected_delimiter']!r}）。"
         )
     if missing_required:
         issues.append(f"缺少目标实验 '{experiment_type}' 必需标准列: {missing_required}")
@@ -700,7 +699,7 @@ def _render_raw_preview_header(
         "受控格式转换向导 · 原始数据脱敏诊断",
         f"源文件       : {source_path}\n"
         f"目标 Schema  : {experiment_type}\n"
-        f"编码/分隔符  : {preview.get('detected_encoding')} / {repr(preview.get('detected_delimiter'))}\n"
+        f"编码/分隔符  : {preview.get('detected_encoding')} / {preview.get('detected_delimiter')!r}\n"
         f"总数据行数   : {preview.get('total_rows')}\n"
         f"源列名清单   : {numbered_headers}\n"
         f"必需标准列   : {req_cols}\n"
@@ -801,9 +800,9 @@ def run_format_conversion_wizard(
         try:
             parsed_map = json.loads(raw_json)
             if not isinstance(parsed_map, dict):
-                raise ValueError("映射必须是 JSON 对象")
+                raise TypeError("映射必须是 JSON 对象")
             column_mapping = {str(k): str(v) for k, v in parsed_map.items()}
-        except Exception as exc:
+        except (ValueError, TypeError) as exc:
             ui.error(f"JSON 映射解析失败: {exc}")
             return None
         amb_raw = input_fn("是否存在歧义/无法确定的源字段？如有请逗号分隔输入，否则直接回车: ").strip()
@@ -1292,7 +1291,7 @@ def _handle_custom_task_flow(
         diag_lines = [
             f"文件路径       : {preflight.resolved_path}",
             f"目标实验类型   : {exp_type}",
-            f"探测编码/分隔  : {preflight.preview.get('detected_encoding')} / {repr(preflight.preview.get('detected_delimiter'))}",
+            f"探测编码/分隔  : {preflight.preview.get('detected_encoding')} / {preflight.preview.get('detected_delimiter')!r}",
             f"缺失必需标准列 : {preflight.missing_required}",
             f"额外未对齐列   : {preflight.extra_columns}",
             "诊断问题列表   :\n  - " + "\n  - ".join(preflight.issues),
@@ -1457,7 +1456,7 @@ def interactive_loop(ui: WorkbenchUI, auto_format: bool = False) -> None:
         if choice == "6":
             try:
                 _handle_custom_task_flow(ui, auto_format=auto_format)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - keep the interactive menu available
                 ui.error(f"自定义任务流程拦截或异常: {type(exc).__name__}: {exc}")
             continue
 
@@ -1472,7 +1471,7 @@ def interactive_loop(ui: WorkbenchUI, auto_format: bool = False) -> None:
             engine = SciGuardEngine()
             res = run_task_with_live_tracker(ui, engine, req, inject_rework=inject_rework)
             handle_human_in_the_loop(ui, engine, res, auto_approve=False)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - report task failures at the CLI boundary
             ui.error(f"任务执行异常: {type(exc).__name__}: {exc}")
 
 

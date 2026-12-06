@@ -5,7 +5,7 @@
   "versions": {
     "v1.0": {
       "status": "STABLE",
-      "description": "Clean open-source baseline initialized from verified multi-agent prompts",
+      "description": "Initial stable SciGuard skill baseline",
       "updated_at": "2026-12-06T00:00:00+00:00"
     }
   }

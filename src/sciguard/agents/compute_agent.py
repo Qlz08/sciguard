@@ -8,8 +8,9 @@ import math
 from pathlib import Path
 from typing import Any
 
-from ..kernel.config import DATASETS_DIR, OUTPUTS_DIR
 from ..experiments import get_default_registry
+from ..kernel.config import OUTPUTS_DIR
+from ..kernel.sandbox import format_stderr_excerpt
 from ..kernel.schemas import (
     AnalysisPlan,
     EvidenceRef,
@@ -21,12 +22,11 @@ from ..kernel.schemas import (
     SopStep,
     TaskRequest,
 )
-from ..kernel.sandbox import format_stderr_excerpt
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.analysis_plan_runtime import build_analysis_plan_compute_script
+from ..metrology.metrology import format_value_with_uncertainty
 from ..tools.compute_tools import compute_read_dataset, compute_run_sandbox
 from ..tools.db_tools import db_list_active_instruments
-from ..metrology.metrology import format_value_with_uncertainty
 from .base import BaseAgent
 
 MATPLOTLIB_CJK_FONT_FAMILIES = ["WenQuanYi Zen Hei", "DejaVu Sans"]
@@ -70,7 +70,7 @@ class ComputeAgent(BaseAgent):
         except SyntaxError:
             while insert_idx < len(lines):
                 stripped = lines[insert_idx].strip()
-                if not stripped or stripped.startswith("#") or stripped.startswith("from __future__"):
+                if not stripped or stripped.startswith(("#", "from __future__")):
                     insert_idx += 1
                 else:
                     break

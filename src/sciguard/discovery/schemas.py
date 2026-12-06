@@ -1,95 +1,119 @@
-"""Pydantic v2 contracts for the SciGuard automated scientific dataset discovery module."""
+"""Validated contracts for offline discovery and benchmark admission."""
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from enum import Enum
-from typing import Any
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
+DEFAULT_EXTENSIONS = ("csv", "tsv", "txt")
+DEFAULT_LICENSES = ("CC-BY-4.0", "CC0-1.0", "MIT", "BSD-3-Clause")
 
-class SourceProvider(str, Enum):
-    """Supported open-science repository providers for dataset discovery."""
-
-    ZENODO = "zenodo"
-    FIGSHARE = "figshare"
-    DRYAD = "dryad"
-    DATAVERSE = "dataverse"
-    OPENML = "openml"
-    LOCAL_SAMPLE = "local_sample"
+NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Extension = Annotated[
+    str,
+    StringConstraints(pattern=r"^[a-z0-9]+$"),
+    BeforeValidator(lambda value: value.strip().lower().removeprefix(".") if isinstance(value, str) else value),
+]
 
 
 class DiscoveryQuery(BaseModel):
-    """Structured search query submitted to one or more dataset connectors."""
+    """Search criteria and admission limits for a single discovery run."""
 
     model_config = ConfigDict(extra="forbid")
 
-    keywords: list[str] = Field(min_length=1)
-    disciplines: list[str] = Field(default_factory=lambda: ["physics"])
-    required_formats: list[str] = Field(default_factory=lambda: ["csv", "tsv"])
-    allowed_licenses: list[str] = Field(
-        default_factory=lambda: ["CC-BY-4.0", "CC0-1.0", "MIT", "BSD-3-Clause", "Apache-2.0", "ODC-BY-1.0"]
-    )
-    max_results: int = Field(default=20, ge=1, le=200)
-    require_uncertainty_or_units: bool = False
+    keywords: list[NonBlank]
+    domain: Literal["mechanics", "optics", "thermodynamics", "electromagnetism", "general"] = "general"
+    allowed_extensions: list[Extension] = Field(default_factory=lambda: list(DEFAULT_EXTENSIONS), min_length=1)
+    max_file_size_mb: float = Field(default=10.0, gt=0, allow_inf_nan=False, strict=True)
+    allowed_licenses: list[NonBlank] = Field(default_factory=lambda: list(DEFAULT_LICENSES), min_length=1)
+    max_results: int = Field(default=20, ge=1, le=200, strict=True)
+
+    @property
+    def max_file_size_bytes(self) -> int:
+        numerator, denominator = self.max_file_size_mb.as_integer_ratio()
+        return numerator * 1024**2 // denominator
 
 
-class DatasetProvenance(BaseModel):
-    """Source attribution, licensing, and cryptographic integrity metadata."""
+class DatasetCandidate(BaseModel):
+    """Source metadata for one candidate with a fetchable tabular payload."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
-    provider: SourceProvider
-    external_id: str
-    doi: str | None = None
-    source_url: str = ""
-    license_id: str
-    authors: list[str] = Field(default_factory=list)
-    published_at: str | None = None
-    fetched_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-    sha256: str | None = None
-
-
-class DatasetQualityReport(BaseModel):
-    """Offline admission-gate quality and security assessment for a candidate dataset."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    admitted: bool
-    row_count: int = 0
-    column_count: int = 0
-    numeric_column_count: int = 0
-    has_unit_annotations: bool = False
-    license_approved: bool = False
-    injection_detected: bool = False
-    rejection_reasons: list[str] = Field(default_factory=list)
-    warnings: list[str] = Field(default_factory=list)
-
-
-class DiscoveredDatasetRecord(BaseModel):
-    """Catalog entry describing a discovered open-science dataset."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    dataset_id: str
-    title: str
-    description: str = ""
-    experiment_domain: str = "generic_physics"
-    local_path: str | None = None
-    file_format: str = "csv"
-    headers: list[str] = Field(default_factory=list)
-    provenance: DatasetProvenance
-    quality: DatasetQualityReport | None = None
-    tags: list[str] = Field(default_factory=list)
+    source: NonBlank
+    external_id: NonBlank
+    title: NonBlank
+    url: NonBlank
+    license: NonBlank
+    files: list[NonBlank] = Field(min_length=1)
+    sha256: Sha256 | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
-class DatasetCatalog(BaseModel):
-    """Versioned catalog of discovered and admitted benchmark datasets."""
+class TabularSuitabilityReport(BaseModel):
+    """Physical morphology and admission findings from static inspection."""
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: str = "1.0"
-    generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
-    records: list[DiscoveredDatasetRecord] = Field(default_factory=list)
+    row_count: int = Field(default=0, ge=0)
+    col_count: int = Field(default=0, ge=0)
+    numeric_column_ratio: float = Field(default=0.0, ge=0, le=1)
+    detected_units: list[str] = Field(default_factory=list)
+    has_repeat_groups: bool = False
+    has_hysteresis_pairs: bool = False
+    injection_alerts: list[str] = Field(default_factory=list)
+    is_suitable: bool
+    rejection_reasons: list[str] = Field(default_factory=list)
+
+
+class DiscoveryStatus(StrEnum):
+    DISCOVERED = "DISCOVERED"
+    VALIDATED = "VALIDATED"
+    QUARANTINED = "QUARANTINED"
+    REJECTED = "REJECTED"
+
+
+class DiscoveredDatasetManifest(BaseModel):
+    """Catalog entry describing the exact staged bytes and their disposition."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: NonBlank
+    source: NonBlank
+    external_id: NonBlank
+    title: NonBlank
+    license: NonBlank
+    staged_path: NonBlank | None = None
+    sha256: Sha256 | None = None
+    suitability: TabularSuitabilityReport
+    recommended_experiment_type: NonBlank = "generic_physics"
+    status: DiscoveryStatus
+    discovered_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @field_validator("discovered_at")
+    @classmethod
+    def normalize_utc(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def check_disposition(self) -> Self:
+        if self.status == DiscoveryStatus.VALIDATED and (
+            not self.staged_path or not self.sha256 or not self.suitability.is_suitable
+            or self.suitability.injection_alerts or self.suitability.rejection_reasons
+        ):
+            raise ValueError("VALIDATED requires an intact staged payload and a clean suitability report")
+        if self.status == DiscoveryStatus.QUARANTINED and not self.suitability.injection_alerts:
+            raise ValueError("QUARANTINED requires injection alerts")
+        return self

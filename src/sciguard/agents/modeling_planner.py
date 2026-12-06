@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import re
 from pathlib import Path
@@ -18,6 +19,7 @@ from ..kernel.schemas import (
     Lease,
     PhysicalConstantSpec,
     Role,
+    SciGuardError,
     SopStep,
     SupportedFitModel,
 )
@@ -127,9 +129,7 @@ def _needs_nonlinear_override(pm: dict[str, Any]) -> bool:
         return True
     if curv_gain is not None and curv_gain >= 0.05:
         return True
-    if dyn_ratio is not None and dyn_ratio >= 20.0:
-        return True
-    return False
+    return bool(dyn_ratio is not None and dyn_ratio >= 20.0)
 
 
 def _pick_probe_nonlinear_model(pm: dict[str, Any]) -> SupportedFitModel:
@@ -202,11 +202,10 @@ def validate_analysis_plan(plan: AnalysisPlan, probe: dict[str, Any]) -> Analysi
                 )
 
     # Multi-channel plot strategy check
-    if len(probe_channels) >= 2 and not plan.builtin_fast_path:
-        if plan.plot_strategy == "single_axes":
-            errors.append(
-                "Multi-channel datasets require plot_strategy='multi_subplot_per_channel' or 'grouped_by_unit' (single_axes forbidden)."
-            )
+    if len(probe_channels) >= 2 and not plan.builtin_fast_path and plan.plot_strategy == "single_axes":
+        errors.append(
+            "Multi-channel datasets require plot_strategy='multi_subplot_per_channel' or 'grouped_by_unit' (single_axes forbidden)."
+        )
 
     # Anti-lazy-linear & redline checks
     if not plan.builtin_fast_path:
@@ -281,12 +280,11 @@ def validate_analysis_plan(plan: AnalysisPlan, probe: dict[str, Any]) -> Analysi
                         f"IndirectFormula '{formula.formula_id}' variable '{var.symbol}' "
                         f"references missing repeat parameter '{var.source_name}'."
                     )
-            elif var.source_kind == "constant":
-                if var.symbol not in const_syms and var.source_name not in const_syms:
-                    errors.append(
-                        f"IndirectFormula '{formula.formula_id}' constant variable '{var.symbol}' "
-                        "is missing from constants list."
-                    )
+            elif var.source_kind == "constant" and var.symbol not in const_syms and var.source_name not in const_syms:
+                errors.append(
+                    f"IndirectFormula '{formula.formula_id}' constant variable '{var.symbol}' "
+                    "is missing from constants list."
+                )
             if var.raw_unit and var.si_target_unit:
                 try:
                     convert_unit_scale(1.0, var.raw_unit, var.si_target_unit)
@@ -546,7 +544,7 @@ class ModelingPlannerAgent(BaseAgent):
                     headers, rows, _ = _parse_tabular_lines(lines, delim=tbl.detected_delimiter or None)
                 else:
                     headers, rows, _ = _parse_tabular_lines(raw_text.splitlines(), delim=tbl.detected_delimiter or None)
-            except Exception:
+            except (SciGuardError, OSError, csv.Error, ValueError):
                 continue
 
             param_col = next((h for h in headers if h.strip().lower() in _PARAM_NAME_COL_ALIASES), None)

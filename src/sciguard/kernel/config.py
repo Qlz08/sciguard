@@ -187,7 +187,7 @@ class Settings:
             )
 
     @classmethod
-    def from_env(cls, env_path: Path | None = None) -> "Settings":
+    def from_env(cls, env_path: Path | None = None) -> Settings:
         """Load `.env` and construct a Settings instance."""
         load_env(env_path)
         secret, is_ephemeral = resolve_approval_secret()

@@ -7,8 +7,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..kernel.config import OUTPUTS_DIR
 from ..experiments import get_default_registry
+from ..kernel.config import OUTPUTS_DIR
 from ..kernel.schemas import AnalysisPlan, EvidenceRef, HandoffArtifact, Lease, ReworkOrder, Role, SopStep, TaskRequest
 from ..kernel.state_machine import TaskStateMachine
 from ..tools.report_tools import report_read_upstream, report_write_draft
@@ -191,8 +191,8 @@ class ReportAgent(BaseAgent):
             ])
         else:
             lines.extend([
-                "> **阶段 B 核算边界说明**：本报告已完成外部仪器台账（`external_bundle_ledger`）接入及全部原始测量节点"
-                "（静态标量参数、重复测量组、成对加减载均值回归斜率）的 $u_A$、$u_B$ 与合成 $u_c$ 核算（间接物理量公式合成将在后续阶段接入）。",
+                ("> **阶段 B 核算边界说明**：本报告已完成外部仪器台账（`external_bundle_ledger`）接入及全部原始测量节点"
+                "（静态标量参数、重复测量组、成对加减载均值回归斜率）的 $u_A$、$u_B$ 与合成 $u_c$ 核算（间接物理量公式合成将在后续阶段接入）。"),
                 "",
             ])
         return "\n".join(lines)

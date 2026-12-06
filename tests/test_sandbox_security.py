@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -206,18 +206,12 @@ def test_docker_sandbox_network_disabled_and_readonly_enforced(tmp_path: Path) -
     gateway = ToolGateway(allowed_read_roots=[in_dir], allowed_write_roots=[out_dir])
 
     script = """
-import json, os, socket, urllib.request
+import json, os, socket
 
 results = {"uid": os.getuid(), "gid": os.getgid()}
 
-# 1) Network test under --network none
-try:
-    sock = socket.create_connection(("1.1.1.1", 80), timeout=2)
-    sock.close()
-    results["net_blocked"] = False
-except Exception as exc:
-    results["net_blocked"] = True
-    results["net_error"] = repr(exc)
+# 1) Inspect the container interfaces without issuing any network request.
+results["interfaces"] = sorted(name for _, name in socket.if_nameindex())
 
 # 2) Attempt write to /workspace/in (:ro)
 try:
@@ -266,7 +260,7 @@ print(json.dumps(results))
     probe = json.loads((out_dir / "probe.json").read_text(encoding="utf-8"))
     assert probe["uid"] == 1000
     assert probe["gid"] == 1000
-    assert probe["net_blocked"] is True
+    assert probe["interfaces"] == ["lo"]
     assert probe["in_ro_blocked"] is True
     assert probe["rootfs_ro_blocked"] is True
     assert "check.png" in res.output_files
@@ -396,7 +390,7 @@ def test_approval_token_anti_tamper_replay_and_expiry(tmp_path: Path) -> None:
         secret=settings.approval_secret,
         ttl_seconds=1,
     )
-    expired_token.expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    expired_token.expires_at = datetime.now(UTC) - timedelta(seconds=5)
     with pytest.raises(ApprovalInvalidError):
         expired_token.verify(
             task_id=sm.contract.task_id,
@@ -563,7 +557,7 @@ def test_engine_rejects_malicious_task_id_traversal_without_host_side_effects(tm
     # Intentionally leave out_root / log_root uncreated to assert zero mkdir side effects
 
     settings = Settings(
-        llm_base_url="https://api.deepseek.com",
+        llm_base_url="http://127.0.0.1:1",
         llm_api_key="test-offline-placeholder",
         llm_model="deepseek-chat",
     )

@@ -84,7 +84,7 @@ def test_final_report_v3_consistency_gate() -> None:
     )
     ok_a1, errs_a1 = audit_check_report_v3_consistency(rpt_missing_uc, "9.792", "0.018", 3)
     ok_m1, errs_m1 = verify_report_v3_consistency(rpt_missing_uc, "9.792", "0.018", 3)
-    assert not ok_a1 and errs_a1 == errs_m1
+    assert not ok_a1 and not ok_m1 and errs_a1 == errs_m1
     assert any("V3-CL-05" in e for e in errs_a1)
 
     rpt_head_right_tail_wrong = (

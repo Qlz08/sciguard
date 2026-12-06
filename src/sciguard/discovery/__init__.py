@@ -1,29 +1,27 @@
-"""Automated open-science dataset discovery interfaces and offline admission gate."""
+"""Offline dataset discovery and benchmark admission."""
 
-from .interfaces import (
-    ALLOWED_OPEN_LICENSES,
-    BaseDatasetConnector,
-    DatasetAdmissionGate,
-    DiscoveryAgent,
-)
+from .inspector import inspect_tabular_file
+from .pipeline import DiscoveryPipeline
 from .schemas import (
-    DatasetCatalog,
-    DatasetProvenance,
-    DatasetQualityReport,
-    DiscoveredDatasetRecord,
+    DatasetCandidate,
+    DiscoveredDatasetManifest,
     DiscoveryQuery,
-    SourceProvider,
+    DiscoveryStatus,
+    TabularSuitabilityReport,
 )
+from .sources import BaseDatasetSource, HarvardDataverseSource, LocalDirectorySource, OpenMLSource, ZenodoSource
 
 __all__ = [
-    "ALLOWED_OPEN_LICENSES",
-    "BaseDatasetConnector",
-    "DatasetAdmissionGate",
-    "DiscoveryAgent",
-    "DatasetCatalog",
-    "DatasetProvenance",
-    "DatasetQualityReport",
-    "DiscoveredDatasetRecord",
+    "BaseDatasetSource",
+    "DatasetCandidate",
+    "DiscoveredDatasetManifest",
+    "DiscoveryPipeline",
     "DiscoveryQuery",
-    "SourceProvider",
+    "DiscoveryStatus",
+    "HarvardDataverseSource",
+    "LocalDirectorySource",
+    "OpenMLSource",
+    "TabularSuitabilityReport",
+    "ZenodoSource",
+    "inspect_tabular_file",
 ]

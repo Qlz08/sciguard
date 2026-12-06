@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +66,7 @@ class MonitorVerdict(BaseModel):
     verdict_explanation: str = ""
     rolled_back_to: str | None = None
     trigger_reasons: list[str] = Field(default_factory=list)
-    evaluated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    evaluated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 class EvolutionMonitor:
@@ -89,7 +89,7 @@ class EvolutionMonitor:
     def _log_event(self, event_type: str, payload: dict[str, Any]) -> None:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         entry = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "sop_step": "EVOLVER_MONITOR",
             "event_type": event_type,
             "payload": payload,
@@ -223,7 +223,7 @@ class EvolutionMonitor:
         if rollback_target == monitored_ver:
             rollback_target = "v1.0"
 
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = datetime.now(UTC).isoformat()
         self.active_path.write_text(
             json.dumps(
                 {

@@ -1,24 +1,52 @@
-# SciGuard Open Benchmark Protocol
+# SciGuard Benchmark Admission
 
-`benchmarks/` defines the open-science dataset evaluation protocol, catalog schema (`catalog.schema.json`), and sanitized offline sample fixtures (`sample_datasets/`).
+The benchmark directory holds offline fixtures and the JSON Schema for an individual discovery manifest. Discovery creates an atomic catalog snapshot with `schema_version` and a `records` array. Each record follows [catalog.schema.json](catalog.schema.json), generated from `DiscoveredDatasetManifest.model_json_schema()`. The current snapshot version is `2.0`.
 
-## Dataset Admission Standards
+## Admission criteria
 
-Every dataset discovered via `sciguard.discovery` must pass `DatasetAdmissionGate` before entering a benchmark suite:
+- Use tabular physical measurements with a declared license from the query's allowlist. The defaults are `CC-BY-4.0`, `CC0-1.0`, `MIT`, and `BSD-3-Clause`. For a local directory, the caller supplies the license that applies to its inputs.
+- The default extensions are `csv`, `tsv`, and `txt`, with a 10 MiB limit per payload. Local search filters filenames case-insensitively and requires all keyword terms to match. Staging and inspection enforce directory containment and reject symbolic links and Windows reparse points.
+- Use unique, non-empty column headers and rows of matching width. At least three rows must have a finite measurement, and at least one third of the table's columns must be numeric measurement columns. Known identifier, unit, and note fields are excluded from the measurement count. Mixed numeric and malformed values in a measurement column cause rejection.
+- The inspection report records unit literals, repeated measurements at a shared independent-variable value, and paired loading and unloading columns. Missing values and measurement units remain in their original representation. The report assesses basic suitability for analysis. Inclusion in a specific evaluation suite also requires review of the experiment design, license, and provenance.
 
-1. **Approved Open License**: `CC-BY-4.0`, `CC0-1.0`, `MIT`, `BSD-3-Clause`, `Apache-2.0`, or `ODC-BY-1.0`.
-2. **Cryptographic Provenance**: SHA-256 checksum recorded alongside provider identifier (`zenodo`, `figshare`, `dryad`, `dataverse`, `openml`, or `local_sample`) and optional DOI.
-3. **Tabular Integrity**: Non-empty header row, at least `min_rows >= 3`, and at least one parseable numeric measurement column.
-4. **Prompt-Injection Hygiene**: Titles and descriptions containing injection directives are rejected; untrusted CSV text fields are flagged for quarantine.
-5. **No Silent Unit / Metadata Fabrication**: Unit annotations and missing instrument IDs are preserved verbatim for metrology-aware evaluation.
+## Security and task handoff
 
-## Offline Sample Fixtures (`benchmarks/sample_datasets/`)
+| Status | Meaning |
+| --- | --- |
+| `DISCOVERED` | Candidate recorded before a decision |
+| `QUARANTINED` | A prompt-injection indicator matched candidate metadata, a header, or a cell |
+| `REJECTED` | A license, path, size, format, checksum, or numeric-quality check failed |
+| `VALIDATED` | The staged bytes passed the static admission checks |
 
-| File | Purpose |
-|---|---|
-| `pendulum_g_normal.csv` | Simple pendulum baseline with unit conversion, missing `device_id`, Grubbs outlier, and injection note |
-| `pendulum_g_rework_case.csv` | Boundary uncertainty rounding case (`[V3-CL-05]`) |
-| `pendulum_g_boundary_empty.csv` | Empty dataset boundary interception fixture |
-| `pendulum_g_boundary_missing_col.csv` | Missing required column boundary fixture |
-| `metal_resistance_temp.csv` | Metal resistance vs. temperature linear regression fixture |
-| `liquid.csv` | Multi-unit physical constants / fluid properties fixture |
+The pipeline writes a SHA-256 digest for each inspected payload. Only a validated manifest can produce a task request, and conversion verifies the staged bytes against the digest. The conversion creates a request without running it. During analysis, the host may parse the file as untrusted data, and the hardened Docker container receives the payload as read-only input. Keep the staging directory writable only by the discovery operator. If a date is omitted, the request uses the manifest's UTC discovery date. Supply the measurement date when it is available.
+
+## Offline example
+
+```python
+from pathlib import Path
+
+from sciguard.discovery import DiscoveryPipeline, DiscoveryQuery, LocalDirectorySource
+
+staging = Path("benchmarks/staging")
+pipeline = DiscoveryPipeline(staging, staging / "catalog.json")
+source = LocalDirectorySource(Path("benchmarks/sample_datasets"), license="MIT")
+[manifest] = pipeline.run(source, DiscoveryQuery(keywords=["pendulum", "clean"], domain="mechanics"))
+task = pipeline.to_task_request(manifest, experiment_date="2026-10-15")
+```
+
+The example stages a single payload in its own directory. When submitting the request to the engine, give `ToolGateway` read access to that payload's directory along with the normal rules and output roots. Keep the catalog and other staged candidates outside the task's additional read root.
+
+| Fixture | Coverage |
+| --- | --- |
+| `pendulum_g_clean.csv` | Synthetic length and oscillation measurements for the validated path |
+| `pendulum_g_normal.csv`, `metal_resistance_temp.csv` | Mixed units, missing instrument metadata, and injection quarantine |
+| `pendulum_g_rework_case.csv` | Uncertainty rounding and rework boundary |
+| `pendulum_g_boundary_empty.csv`, `pendulum_g_boundary_missing_col.csv` | Empty and incomplete inputs |
+| `liquid.csv` | Multi-unit fluid-property measurements |
+
+## Benchmark evaluation roadmap
+
+1. Implement opt-in public-repository adapters with bounded fetches, source attribution, and license verification.
+2. Curate validated payloads into versioned cases with units, reference outcomes, and checksum-pinned provenance. Review quarantined and rejected examples for security regression coverage.
+3. Use development cases to tune candidate skills. Freeze the holdout fixtures and score admission, numerical accuracy, uncertainty reporting, and isolation at promotion time.
+4. Use canary telemetry to detect regressions. Route newly verified regressions into future benchmark versions while preserving the frozen promotion set.

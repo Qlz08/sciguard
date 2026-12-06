@@ -6,7 +6,7 @@ from .registry import ExperimentProfile, ExperimentRegistry, get_default_registr
 __all__ = [
     "ExperimentProfile",
     "ExperimentRegistry",
-    "get_default_registry",
     "detect_experiment_type",
+    "get_default_registry",
     "propose_dynamic_experiment_spec",
 ]

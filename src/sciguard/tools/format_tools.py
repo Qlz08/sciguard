@@ -19,8 +19,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..kernel.audit_log import SecretRedactor
 from ..experiments import get_default_registry, propose_dynamic_experiment_spec
+from ..kernel.audit_log import SecretRedactor
 from ..kernel.gateway import ToolGateway
 from ..kernel.llm_client import LLMClient
 from ..kernel.schemas import (
@@ -36,12 +36,6 @@ from ..kernel.schemas import (
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.bundle_tools import (
     VALID_MISSING_PLACEHOLDERS,
-    classify_table_role,
-    detect_hysteresis_pairs,
-    inspect_dataset_bundle,
-    is_multi_section_file,
-    stage_dataset_bundle_inputs,
-    validate_no_heterogeneous_concat,
     validate_numeric_column_values,
 )
 from .rule_tools import _INJECTION_PATTERNS
@@ -214,7 +208,7 @@ def _parse_tabular_records(
     """Parse CSV/TSV/semicolon/JSON into (headers, row_dicts, delimiter, skipped_row_numbers)."""
     src_p = Path(source_path)
     stripped = raw_text.lstrip()
-    if src_p.suffix.lower() == ".json" or stripped.startswith("[") or stripped.startswith("{"):
+    if src_p.suffix.lower() == ".json" or stripped.startswith(("[", "{")):
         parsed = json.loads(raw_text)
         if isinstance(parsed, dict):
             if isinstance(parsed.get("records"), list):
@@ -232,7 +226,7 @@ def _parse_tabular_records(
         headers: list[str] = []
         seen: set[str] = set()
         for row in flat_rows:
-            for k in row.keys():
+            for k in row:
                 if k not in seen:
                     seen.add(k)
                     headers.append(k)
@@ -501,6 +495,7 @@ def propose_format_mapping(
             llm_client=llm_client,
             dynamic_spec=dynamic_spec,
             state_machine=state_machine,
+            lease=lease,
         )
         trace.result_summary = f"mapped={len(plan.column_mapping)} ambiguous={len(plan.ambiguous_fields)}"
         return plan
@@ -515,6 +510,7 @@ def _propose_format_mapping_impl(
     llm_client: LLMClient | None = None,
     dynamic_spec: dict[str, Any] | None = None,
     state_machine: TaskStateMachine | None = None,
+    lease: Lease | None = None,
 ) -> FormatMappingPlan:
     source_path = str(preview.get("source_path") or "")
     safe_source = gateway.resolve_safe_path(

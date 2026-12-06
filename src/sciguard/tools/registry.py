@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 from ..kernel.gateway import ROLE_TOOL_PERMISSIONS, ToolGateway
 from ..kernel.schemas import Role
@@ -63,7 +64,7 @@ class ToolRegistry:
         )
         self._register(
             "read_dataset",
-            "Read a dataset CSV file within data/datasets via ToolGateway.",
+            "Read a dataset CSV file from an allowed input directory via ToolGateway.",
             compute_tools.compute_read_dataset,
         )
         self._register(

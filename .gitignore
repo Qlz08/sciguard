@@ -24,4 +24,5 @@ outputs/
 logs/
 benchmarks/downloads/
 benchmarks/cache/
+/benchmarks/staging/
 *.log

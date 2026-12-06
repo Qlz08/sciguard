@@ -6,6 +6,8 @@ import csv
 import io
 import math
 import re
+from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -98,7 +100,7 @@ def _extract_unit_literal(header: str) -> str:
     m = re.search(r"[\(\[]([^\)\]]+)[\)\]]$", h)
     if m:
         return m.group(1).strip()
-    m_under = re.search(r"_(cm|mm|m|C|K|mV|uV|V|mA|uA|A|kΩ|Ω|ohm|THz|Hz|nm|N|kg|g|s)$", h, re.IGNORECASE)
+    m_under = re.search(r"_(cm|mm|m|C|K|mV|uV|V|mA|uA|A|kΩ|Ω|ohm|THz|Hz|nm|(?-i:N)|kg|g|s)$", h, re.IGNORECASE)
     if m_under:
         return m_under.group(1)
     return ""
@@ -113,6 +115,11 @@ def _parse_float(raw: Any, missing_set: set[str]) -> float | None:
     except ValueError:
         return None
     return val if math.isfinite(val) else None
+
+
+def count_measurements_by_x(values: Iterable[float | None]) -> dict[float, int]:
+    """Count repeat measurements using the modeling probe's numeric tolerance."""
+    return dict(Counter(round(value, 9) for value in values if value is not None))
 
 
 def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float] | None:
@@ -317,12 +324,9 @@ def _probe_dataset_modeling_features_impl(
     x_vals = parsed_col_vals[chosen_x]
 
     # Analyze repeat groups along x_column
-    x_groups: dict[float, list[int]] = {}
-    for idx, xv in enumerate(x_vals):
-        if xv is not None:
-            x_groups.setdefault(round(xv, 9), []).append(idx)
+    x_groups = count_measurements_by_x(x_vals)
     unique_x_count = len(x_groups)
-    repeat_group_sizes = [len(x_groups[k]) for k in sorted(x_groups.keys())]
+    repeat_group_sizes = [x_groups[k] for k in sorted(x_groups)]
     has_repeat_groups = any(sz >= 2 for sz in repeat_group_sizes)
     repeat_group_count = unique_x_count if has_repeat_groups else 0
 

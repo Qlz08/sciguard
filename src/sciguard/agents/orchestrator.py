@@ -8,9 +8,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ..kernel.config import DATASETS_DIR
 from ..experiments import get_default_registry
-from ..kernel.schemas import DAGNode, ExperimentDatasetBundle, FormatValidationError, Role, SopStep, TaskRequest
+from ..kernel.config import DATASETS_DIR
+from ..kernel.schemas import DAGNode, FormatValidationError, Role, SciGuardError, SopStep, TaskRequest
 from ..kernel.state_machine import TaskStateMachine, validate_dag
 from ..metrology.bundle_tools import inspect_dataset_bundle, is_multi_section_file
 from .base import BaseAgent
@@ -75,11 +75,23 @@ class OrchestratorAgent(BaseAgent):
             raw_ds_str = raw_ds_str[1:-1].strip()
         raw_ds = Path(raw_ds_str)
         cand_ds = raw_ds if raw_ds.is_absolute() else (DATASETS_DIR / raw_ds)
-        is_bundle_req = (
-            request.dataset_bundle is not None
-            or bool(request.dataset_bundle_paths)
-            or (cand_ds.exists() and (cand_ds.is_dir() or is_multi_section_file(cand_ds)))
-        )
+        is_bundle_req = request.dataset_bundle is not None or bool(request.dataset_bundle_paths)
+        if not is_bundle_req:
+            try:
+                cand_ds = self.gateway.resolve_safe_path(
+                    candidate_path=cand_ds, mode="read", role=self.role,
+                    sop_step=SopStep.SOP_01_INTAKE, state_machine=state_machine,
+                )
+                is_bundle_req = cand_ds.is_dir() or (cand_ds.is_file() and is_multi_section_file(cand_ds))
+            except (SciGuardError, OSError, ValueError, RuntimeError) as exc:
+                return {
+                    "hard_blocked": True,
+                    "issues": [f"Dataset unreadable or forbidden: {exc}"],
+                    "clarification_questions": ["Please provide a readable tabular file in an allowed input directory."],
+                    "fieldnames": [],
+                    "row_count": 0,
+                    "dataset_dates": [],
+                }
         if is_bundle_req:
             try:
                 if request.dataset_bundle is not None:
@@ -115,7 +127,7 @@ class OrchestratorAgent(BaseAgent):
                     "dataset_dates": [],
                     "resolved_bundle": None,
                 }
-            except Exception as exc:
+            except (SciGuardError, OSError, csv.Error, ValueError) as exc:
                 return {
                     "hard_blocked": True,
                     "issues": [f"Dataset bundle unreadable or forbidden: {exc}"],
@@ -173,11 +185,11 @@ class OrchestratorAgent(BaseAgent):
                 sop_step=SopStep.SOP_01_INTAKE,
                 state_machine=state_machine,
             )
-        except Exception as exc:
+        except (SciGuardError, OSError, csv.Error, ValueError) as exc:
             return {
                 "hard_blocked": True,
                 "issues": [f"Dataset unreadable or forbidden: {exc}"],
-                "clarification_questions": ["Please provide a valid CSV dataset path inside data/datasets/."],
+                "clarification_questions": ["Please provide a readable tabular file in an allowed input directory."],
                 "fieldnames": [],
                 "row_count": 0,
                 "dataset_dates": [],

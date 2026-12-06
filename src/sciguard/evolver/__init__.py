@@ -19,20 +19,20 @@ from .monitor_rollback import (
 from .proposer import EvolutionProposer, EvolutionSecurityError, ProposalManifest, SkillDiff
 
 __all__ = [
+    "EvalSetMetrics",
+    "EvalThresholds",
+    "EvolutionGatekeeper",
+    "EvolutionMonitor",
     "EvolutionProposer",
     "EvolutionSecurityError",
-    "ProposalManifest",
-    "SkillDiff",
-    "EvolutionGatekeeper",
     "GatekeeperDecision",
-    "EvalThresholds",
-    "PromotionPolicyConfig",
-    "freeze_promotion_policy",
-    "EvalSetMetrics",
-    "EvolutionMonitor",
     "MonitorVerdict",
     "ObservationSample",
     "ObservationThresholds",
+    "PromotionPolicyConfig",
+    "ProposalManifest",
+    "SkillDiff",
     "extract_observation_sample_from_task_log",
+    "freeze_promotion_policy",
     "replay_task_logs_to_observation_window",
 ]

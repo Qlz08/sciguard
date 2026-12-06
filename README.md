@@ -1,67 +1,79 @@
 # SciGuard
 
-**SciGuard** is an auditable multi-agent scientific data analysis, metrology verification, and sandboxed computation framework.
+SciGuard is an auditable framework for analyzing experimental physics data. It coordinates role-scoped analysis agents, applies deterministic metrology checks, and runs numerical scripts in a hardened Docker sandbox. Researchers can trace a reported measurement to its inputs, the applicable rule version, and the independent audit.
 
-## Key Capabilities
+## Four-level microkernel and two layers of isolation
 
-- **Deterministic Microkernel (`sciguard.kernel`)**: Server-enforced finite state machine (`SOP-01` through `SOP-07`), acyclic DAG orchestration, generation-fenced leases, HMAC-SHA256 `ApprovalToken` gating, budget circuit breakers, and regex-redacted JSONL audit logging.
-- **Hardened Docker Computation Sandbox**: Executes untrusted numerical scripts in ephemeral `--network none --read-only` containers (`sciguard-sandbox:v1`) with strict CPU, memory (`256m`), PID, and timeout limits plus CJK/physics symbol plotting support.
-- **Metrology & SI Unit Engine (`sciguard.metrology`)**: Deterministic `Decimal` uncertainty rounding (`[V3-CL-05]`), compound SI unit parsing and dimensional compatibility validation, multi-table dataset bundle classification, and shared host-vs-sandbox report consistency verification.
-- **Multi-Role Agents & Experiment Plugins (`sciguard.agents`, `sciguard.experiments`)**: Role-scoped separation across `OrchestratorAgent`, `RuleAgent`, `ModelingPlannerAgent`, `ComputeAgent`, `ReportAgent`, and independent read-only `AuditorAgent`.
-- **Frozen-Gate Evolver (`sciguard.evolver`)**: Safety-redlined prompt evolution with immutable dev/holdout separation and Canary rollback monitoring (`INSUFFICIENT_EVIDENCE` zero-denominator guard).
-- **Open-Science Dataset Discovery (`sciguard.discovery`)**: Pluggable repository connector abstractions and offline admission gates for curating reproducible benchmark catalogs (`benchmarks/catalog.schema.json`).
-
-## Architecture Layout
-
-```text
-src/sciguard/
-├── kernel/        # config, schemas, state_machine, audit_log, gateway, sandbox, engine, llm_client
-├── agents/        # orchestrator, rule_agent, modeling_planner, compute_agent, auditor, report_agent
-├── metrology/     # Decimal rounding, SI unit parser, modeling probe, bundle tools, runtime builders
-├── tools/         # ToolGateway-mediated role-scoped tools & registry
-├── experiments/   # Declarative experiment registry & hybrid detector
-├── evolver/       # Proposer, Gatekeeper, Monitor/Rollback
-├── discovery/     # Open-science repository connectors & DatasetAdmissionGate
-└── cli/           # Interactive CLI workbench (`sciguard`)
+```mermaid
+flowchart TB
+    L0["L0 Human · submit tasks and approve publication"]
+    subgraph host["Outer isolation · host microkernel"]
+        L1["L1 Orchestrator · validate inputs and schedule the DAG"]
+        L2["L2 Auditor · independently check results and order rework"]
+        L3["L3 Workers · rules, modeling, computation, reporting"]
+        GW["ToolGateway · role permissions, path limits, leases, budgets, audit log"]
+        L1 -->|SOP state transitions| L3
+        L3 -->|evidence and draft| L2
+        L2 -->|rework| L1
+        L1 --> GW
+        L2 --> GW
+        L3 --> GW
+    end
+    subgraph inner["Inner isolation · ephemeral Docker container"]
+        IN["Read-only dataset and script mounts"]
+        RUN["Non-root scientific Python · no network"]
+        OUT["Task-scoped results and plots"]
+        IN --> RUN --> OUT
+    end
+    L0 --> L1
+    L2 -->|verified draft for review| L0
+    GW -->|request sandbox execution| IN
+    OUT -->|read result artifacts| GW
 ```
 
-## Quickstart
+The kernel enforces SOP-01 through SOP-07 with a finite-state machine and generation-fenced leases. The gateway confines file access to configured roots, opens the instrument ledger in read-only SQLite mode, and records redacted JSONL audit events. External publication requires an expiring HMAC-SHA256 approval token bound to the exact report payload and revision.
 
-### 1. Create a virtual environment and install
+The `sciguard-sandbox:v1` image contains NumPy, SciPy, pandas, Matplotlib, and SymPy. The container runs with a read-only root filesystem, dropped capabilities, a non-root UID and GID, and CPU, memory, process, and wall-time limits. Sandbox execution requires a locally available image.
 
-```bash
+## Deterministic metrology
+
+SciGuard uses `Decimal` for uncertainty rounding and precision alignment. Compound SI unit checks enforce dimensional compatibility and consistent scale conversion. For indirect measurements, the sandbox uses SymPy to differentiate the declared formula, evaluate sensitivity coefficients, and combine the uncertainty contributions. An independent sandbox audit rechecks the calculation and report consistency.
+
+## Frozen-gate skill evolution
+
+The proposer can generate changes to a candidate skill version. A frozen promotion policy binds evaluation thresholds and keeps the development and holdout fixtures isolated. The gatekeeper evaluates a candidate against that policy before promotion. Canary monitoring uses version-scoped evidence to trigger rollback when required and reports `INSUFFICIENT_EVIDENCE` when there is too little data to decide.
+
+## Open data discovery
+
+`sciguard.discovery` currently supports an offline local-directory adapter. It records a SHA-256 digest, checks table structure and numeric measurements, and quarantines prompt-injection indicators. Validated manifests can generate `TaskRequest` inputs for the analysis workflow. See the [benchmark admission protocol](benchmarks/README.md).
+
+The next phase adds Zenodo, Harvard Dataverse, and OpenML adapters with source-specific provenance. Curated and versioned benchmark cases can then feed development, frozen holdout, and canary evaluation. The current remote adapter interfaces raise `NotImplementedError`.
+
+## Installation and offline tests
+
+Use Python 3.11 or later and Docker with Linux containers. Create and activate a virtual environment, then install SciGuard and its development dependencies.
+
+```powershell
 python -m venv .venv
-# Windows PowerShell:
-.\.venv\Scripts\pip.exe install -e ".[dev]"
-# POSIX:
-# .venv/bin/pip install -e ".[dev]"
+. .\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
 ```
 
-### 2. Configure environment (optional for offline tests)
+On POSIX systems, activate the environment with `source .venv/bin/activate`. Install dependencies and build the sandbox image in a setup environment where downloading packages is permitted.
 
-```bash
-cp .env.example .env
-# Edit .env with your OpenAI-compatible LLM credentials when running live tasks
-```
-
-### 3. Prepare the hardened Docker sandbox image
-
-```bash
+```sh
 docker build -t sciguard-sandbox:v1 -f docker/Dockerfile.sandbox .
 ```
 
-### 4. Run offline & local-Docker verification tests (zero LLM calls)
+With Docker running and the image already available locally, run the full suite. The suite needs no LLM credentials and the Docker tests use local containers with networking disabled.
 
-```bash
-pytest -v
+```powershell
+.\.venv\Scripts\pytest.exe -v
+.\.venv\Scripts\ruff.exe check src tests
 ```
 
-### 5. Launch CLI workbench
-
-```bash
-sciguard --help
-```
+On POSIX systems, run `pytest -v` and `ruff check src tests` in the activated environment. Use `sciguard --help` for the CLI entry point.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+[MIT](LICENSE)

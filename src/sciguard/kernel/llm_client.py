@@ -86,7 +86,7 @@ class LLMClient:
         self.settings = settings or Settings.from_env()
         self.max_retries = max_retries
         api_key = self.settings.llm_api_key.strip()
-        if not api_key or api_key.startswith("sk-" + "replace") or api_key.startswith("your-openai-compatible"):
+        if not api_key or api_key.startswith(("sk-" + "replace", "your-openai-compatible")):
             raise LLMConfigurationError(
                 "Valid LLM_API_KEY is missing in .env (still placeholder or empty). "
                 "SciGuard forbids mocking LLM calls."
@@ -242,7 +242,7 @@ class LLMClient:
                     )
                 raise LLMConfigurationError(f"LLM authentication failed: {exc}") from exc
 
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - account for provider and response errors at the client boundary
                 latency = round(time.monotonic() - t0, 3)
                 last_error = f"{type(exc).__name__}: {exc}"
                 record = LLMCallRecord(

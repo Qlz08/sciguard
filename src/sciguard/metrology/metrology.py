@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Any
 
 
@@ -225,7 +225,7 @@ def format_scientific_with_uncertainty(
 _UNIT_ATOM_SPECS: dict[str, tuple[Decimal, dict[str, int], dict[str, int]]] = {
     # Length
     "km": (Decimal("1e3"), {"m": 1}, {"m": 1}),
-    "m": (Decimal("1"), {"m": 1}, {"m": 1}),
+    "m": (Decimal(1), {"m": 1}, {"m": 1}),
     "dm": (Decimal("1e-1"), {"m": 1}, {"m": 1}),
     "cm": (Decimal("1e-2"), {"m": 1}, {"m": 1}),
     "mm": (Decimal("1e-3"), {"m": 1}, {"m": 1}),
@@ -236,42 +236,42 @@ _UNIT_ATOM_SPECS: dict[str, tuple[Decimal, dict[str, int], dict[str, int]]] = {
     "mL": (Decimal("1e-6"), {"m": 3}, {"m": 3}),
     "uL": (Decimal("1e-9"), {"m": 3}, {"m": 3}),
     # Mass
-    "kg": (Decimal("1"), {"kg": 1}, {"kg": 1}),
+    "kg": (Decimal(1), {"kg": 1}, {"kg": 1}),
     "g": (Decimal("1e-3"), {"kg": 1}, {"kg": 1}),
     "mg": (Decimal("1e-6"), {"kg": 1}, {"kg": 1}),
     "ug": (Decimal("1e-9"), {"kg": 1}, {"kg": 1}),
     # Time
-    "s": (Decimal("1"), {"s": 1}, {"s": 1}),
+    "s": (Decimal(1), {"s": 1}, {"s": 1}),
     "ms": (Decimal("1e-3"), {"s": 1}, {"s": 1}),
     "us": (Decimal("1e-6"), {"s": 1}, {"s": 1}),
     "ns": (Decimal("1e-9"), {"s": 1}, {"s": 1}),
-    "min": (Decimal("60"), {"s": 1}, {"s": 1}),
-    "h": (Decimal("3600"), {"s": 1}, {"s": 1}),
+    "min": (Decimal(60), {"s": 1}, {"s": 1}),
+    "h": (Decimal(3600), {"s": 1}, {"s": 1}),
     # Current
-    "A": (Decimal("1"), {"A": 1}, {"A": 1}),
+    "A": (Decimal(1), {"A": 1}, {"A": 1}),
     "mA": (Decimal("1e-3"), {"A": 1}, {"A": 1}),
     "uA": (Decimal("1e-6"), {"A": 1}, {"A": 1}),
     # Temperature
-    "K": (Decimal("1"), {"K": 1}, {"K": 1}),
-    "C": (Decimal("1"), {"K": 1}, {"K": 1}),
+    "K": (Decimal(1), {"K": 1}, {"K": 1}),
+    "C": (Decimal(1), {"K": 1}, {"K": 1}),
     # Voltage
     "kV": (Decimal("1e3"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
-    "V": (Decimal("1"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
+    "V": (Decimal(1), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
     "mV": (Decimal("1e-3"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
     "uV": (Decimal("1e-6"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
     # Resistance
     "MOhm": (Decimal("1e6"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
     "kOhm": (Decimal("1e3"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
-    "Ohm": (Decimal("1"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
+    "Ohm": (Decimal(1), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
     "mOhm": (Decimal("1e-3"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
     # Capacitance
-    "F": (Decimal("1"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    "F": (Decimal(1), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
     "mF": (Decimal("1e-3"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
     "uF": (Decimal("1e-6"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
     "nF": (Decimal("1e-9"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
     "pF": (Decimal("1e-12"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
     # Magnetic flux density
-    "T": (Decimal("1"), {"T": 1}, {"kg": 1, "s": -2, "A": -1}),
+    "T": (Decimal(1), {"T": 1}, {"kg": 1, "s": -2, "A": -1}),
     "mT": (Decimal("1e-3"), {"T": 1}, {"kg": 1, "s": -2, "A": -1}),
     "uT": (Decimal("1e-6"), {"T": 1}, {"kg": 1, "s": -2, "A": -1}),
     # Frequency
@@ -279,27 +279,27 @@ _UNIT_ATOM_SPECS: dict[str, tuple[Decimal, dict[str, int], dict[str, int]]] = {
     "GHz": (Decimal("1e9"), {"Hz": 1}, {"s": -1}),
     "MHz": (Decimal("1e6"), {"Hz": 1}, {"s": -1}),
     "kHz": (Decimal("1e3"), {"Hz": 1}, {"s": -1}),
-    "Hz": (Decimal("1"), {"Hz": 1}, {"s": -1}),
+    "Hz": (Decimal(1), {"Hz": 1}, {"s": -1}),
     # Force
     "kN": (Decimal("1e3"), {"N": 1}, {"kg": 1, "m": 1, "s": -2}),
-    "N": (Decimal("1"), {"N": 1}, {"kg": 1, "m": 1, "s": -2}),
+    "N": (Decimal(1), {"N": 1}, {"kg": 1, "m": 1, "s": -2}),
     "mN": (Decimal("1e-3"), {"N": 1}, {"kg": 1, "m": 1, "s": -2}),
     # Pressure / viscosity base
     "GPa": (Decimal("1e9"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
     "MPa": (Decimal("1e6"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
     "kPa": (Decimal("1e3"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
-    "Pa": (Decimal("1"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    "Pa": (Decimal(1), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
     "mPa": (Decimal("1e-3"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
     # Energy
     "kJ": (Decimal("1e3"), {"J": 1}, {"kg": 1, "m": 2, "s": -2}),
-    "J": (Decimal("1"), {"J": 1}, {"kg": 1, "m": 2, "s": -2}),
+    "J": (Decimal(1), {"J": 1}, {"kg": 1, "m": 2, "s": -2}),
     "mJ": (Decimal("1e-3"), {"J": 1}, {"kg": 1, "m": 2, "s": -2}),
     # Power
     "kW": (Decimal("1e3"), {"W": 1}, {"kg": 1, "m": 2, "s": -3}),
-    "W": (Decimal("1"), {"W": 1}, {"kg": 1, "m": 2, "s": -3}),
+    "W": (Decimal(1), {"W": 1}, {"kg": 1, "m": 2, "s": -3}),
     "mW": (Decimal("1e-3"), {"W": 1}, {"kg": 1, "m": 2, "s": -3}),
     # Angle
-    "rad": (Decimal("1"), {"rad": 1}, {"rad": 1}),
+    "rad": (Decimal(1), {"rad": 1}, {"rad": 1}),
     "deg": (Decimal("0.01745329251994329576923690768"), {"rad": 1}, {"rad": 1}),
 }
 
@@ -398,7 +398,7 @@ def _parse_unit_to_si_components(unit_str: str) -> tuple[Decimal, dict[str, int]
     """Parse a simple or compound unit expression into (scale_to_SI, base_dims, si_symbol_powers)."""
     cleaned = _preprocess_unit_expr(unit_str)
     if not cleaned or cleaned.lower() in {"dimensionless", "1", "无量纲", "unit"}:
-        return Decimal("1"), {}, {}
+        return Decimal(1), {}, {}
 
     tokens = _tokenize_unit_expr(cleaned)
     pos = 0
@@ -445,7 +445,7 @@ def _parse_unit_to_si_components(unit_str: str) -> tuple[Decimal, dict[str, int]
             pos += 1
         elif tok == "1":
             pos += 1
-            scale, dims, syms = Decimal("1"), {}, {}
+            scale, dims, syms = Decimal(1), {}, {}
         else:
             pos += 1
             atom = canonicalize_unit_symbol(tok)
@@ -471,7 +471,7 @@ def _parse_unit_to_si_components(unit_str: str) -> tuple[Decimal, dict[str, int]
             if exp_val >= 0:
                 scale = scale ** exp_val
             else:
-                scale = Decimal("1") / (scale ** (-exp_val))
+                scale = Decimal(1) / (scale ** (-exp_val))
             dims = {k: v * exp_val for k, v in dims.items() if v * exp_val != 0}
             syms = {k: v * exp_val for k, v in syms.items() if v * exp_val != 0}
         return scale, dims, syms
@@ -531,7 +531,7 @@ def convert_unit_scale(value: float, from_unit: str, to_unit: str) -> tuple[floa
         raise ValueError(f"UNIT_DIMENSION_INCOMPATIBLE: '{from_unit}' -> '{to_unit}'")
     ratio = f_scale / t_scale
     factor = float(ratio)
-    if ratio == Decimal("1") and fu_canon == tu_canon:
+    if ratio == Decimal(1) and fu_canon == tu_canon:
         return float(value), 1.0, "identity_same_unit"
     return (
         float(value) * factor,

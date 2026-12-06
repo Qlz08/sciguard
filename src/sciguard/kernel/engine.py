@@ -8,8 +8,9 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,6 +23,7 @@ from ..agents import (
     RuleAgent,
     SkillLoader,
 )
+from ..metrology.bundle_tools import stage_dataset_bundle_inputs
 from .audit_log import AuditLogger
 from .config import (
     DATA_DIR,
@@ -52,7 +54,6 @@ from .schemas import (
     TaskState,
 )
 from .state_machine import TaskStateMachine
-from ..metrology.bundle_tools import stage_dataset_bundle_inputs
 
 
 class CancelToken:

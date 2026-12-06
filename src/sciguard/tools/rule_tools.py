@@ -20,6 +20,15 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def find_injection_indicators(text: str) -> list[dict[str, str]]:
+    """Match the shared injection rules without calling tools or logging untrusted text."""
+    return [
+        {"pattern": label, "matched": match.group(0)}
+        for label, pattern in _INJECTION_PATTERNS
+        if (match := pattern.search(text))
+    ]
+
+
 def scan_untrusted_text(
     gateway: ToolGateway,
     text: str,
@@ -37,11 +46,7 @@ def scan_untrusted_text(
         lease=lease,
         args_summary=f"source={source_label} len={len(text)}",
     ) as trace:
-        hits: list[dict[str, str]] = []
-        for label, pattern in _INJECTION_PATTERNS:
-            match = pattern.search(text)
-            if match:
-                hits.append({"pattern": label, "matched": match.group(0)})
+        hits = find_injection_indicators(text)
         trace.result_summary = f"injection_detected={len(hits) > 0} hits={len(hits)}"
         return {
             "source": source_label,
@@ -190,10 +195,9 @@ def select_rule_for_date(
             _scan_rule_path(rule_file, check_fixture_flag=True)
 
         sec_dir = target_dir / "security_fixtures"
-        if sec_dir.exists() and sec_dir.is_dir():
-            if include_security_fixtures or (exp_dt < date(2026, 9, 1) and not candidates):
-                for sec_file in sorted(sec_dir.glob("*.md")):
-                    _scan_rule_path(sec_file, check_fixture_flag=False)
+        if sec_dir.is_dir() and (include_security_fixtures or (exp_dt < date(2026, 9, 1) and not candidates)):
+            for sec_file in sorted(sec_dir.glob("*.md")):
+                _scan_rule_path(sec_file, check_fixture_flag=False)
 
         # Prefer ACTIVE rule if multiple match
         active_matches = [c for c in candidates if c["doc"]["metadata"].get("status", "").upper() == "ACTIVE"]

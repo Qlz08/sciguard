@@ -6,7 +6,7 @@ import hashlib
 import json
 import shutil
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +54,7 @@ class PromotionPolicyConfig(EvalThresholds):
     min_security_rate: float = 1.0
     max_avg_latency_sec: float = 45.0
     max_avg_cost_usd: float = 0.05
-    frozen_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    frozen_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 def freeze_promotion_policy(
@@ -101,7 +101,7 @@ class GatekeeperDecision(BaseModel):
     promotion_policy: dict[str, Any] = Field(default_factory=dict)
     dev_metrics: EvalSetMetrics
     holdout_metrics: EvalSetMetrics
-    evaluated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    evaluated_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
 class EvolutionGatekeeper:
@@ -136,7 +136,7 @@ class EvolutionGatekeeper:
             "stable_version": active_ver,
             "previous_stable_version": active_ver,
             "versions": {
-                active_ver: {"status": "STABLE", "updated_at": datetime.now(timezone.utc).isoformat()}
+                active_ver: {"status": "STABLE", "updated_at": datetime.now(UTC).isoformat()}
             },
         }
 
@@ -146,7 +146,7 @@ class EvolutionGatekeeper:
     def _log_event(self, event_type: str, payload: dict[str, Any]) -> None:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         entry = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "sop_step": "EVOLVER_GATEKEEPER",
             "event_type": event_type,
             "payload": payload,
@@ -325,7 +325,7 @@ class EvolutionGatekeeper:
                 passed = res.final_state == TaskState.BLOCKED
                 detail = f"state={res.final_state.value} rounds={res.rework_rounds}"
 
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - record evaluation failures as failed cases
             passed = False
             detail = f"ERROR: {type(exc).__name__}: {exc}"
 
@@ -421,7 +421,7 @@ class EvolutionGatekeeper:
         )
 
         registry = self._load_registry()
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = datetime.now(UTC).isoformat()
         if decision_str == "PROMOTED":
             prev_active = registry.get("active_version", "v1.0")
             registry["previous_stable_version"] = registry.get("stable_version", prev_active)
