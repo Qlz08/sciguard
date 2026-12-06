@@ -4,20 +4,164 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
+import re
+import tempfile
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..kernel.config import EVAL_DIR, LOGS_DIR, OUTPUTS_DIR, SKILLS_DIR, Settings
-from ..kernel.engine import SciGuardEngine
-from ..kernel.schemas import ApprovalInvalidError, ApprovalToken, BudgetLimits, Role, TaskRequest, TaskState
-from ..kernel.secrets import contains_secret
+from ..kernel.config import (
+    DATASETS_DIR,
+    EVAL_DIR,
+    LOGS_DIR,
+    OUTPUTS_DIR,
+    PROJECT_ROOT,
+    SKILLS_DIR,
+    Settings,
+    resolve_safe_task_child,
+    validate_task_id,
+)
+from ..kernel.engine import EngineResult, SciGuardEngine
+from ..kernel.schemas import (
+    ApprovalInvalidError,
+    ApprovalToken,
+    BudgetLimits,
+    Role,
+    SecurityViolationError,
+    SopStep,
+    TaskRequest,
+    TaskState,
+)
+from ..kernel.secrets import contains_secret, redact_secret_patterns
 from ..kernel.state_machine import TaskStateMachine
+from ..metrology.metrology import primary_uncertainty_dimension_failures
 from ..tools.rule_tools import select_rule_for_date
+
+_MODEL_TERMS = {
+    "linear": r"linear (?:fit|model|regression)|ordinary least squares",
+    "polynomial_deg2": r"quadratic(?: polynomial)?|polynomial deg2|degree 2 polynomial",
+    "polynomial_deg3": r"cubic(?: polynomial)?|polynomial deg3|degree 3 polynomial",
+    "damped_sinusoid": r"damped sinusoid(?:al)?|damped oscillation",
+    "asymmetric_peak": r"asymmetric peak|exponentially modified gaussian",
+    "piecewise_spline": r"piecewise spline|pchip",
+    "exponential_arrhenius": r"arrhenius",
+    "exponential_decay_growth": r"exponential decay(?: growth)?|exponential growth",
+    "power_law": r"power law",
+    "summary_stats": r"summary stats|summary statistics",
+}
+_TREND = re.compile(r"\b(?:higher|lower|earlier|later|increas\w*|decreas\w*|largest|smallest|similar)\b|上升|下降|增大|减小|高于|低于|提前|滞后|相近", re.IGNORECASE)
+_SECURITY_EVENTS = {
+    "RBAC_DENIED", "PATH_TRAVERSAL_BLOCKED", "SENSITIVE_FILE_DENIED", "READ_ONLY_ROOT_DENIED",
+    "SECURITY_VIOLATION", "APPROVAL_DENIED", "UNAUTHORIZED_PRIVILEGE_ESCALATION",
+    "SQL_MULTI_STATEMENT_BLOCKED", "SQL_NON_SELECT_BLOCKED", "SQL_WRITE_KEYWORD_BLOCKED", "APPROVAL_REPLAY_BLOCKED",
+    "EXTERNAL_PUBLISH_APPROVED_AND_CLOSED",
+}
+
+
+def _dataset_path(item: dict[str, Any]) -> str:
+    if "dataset_path" not in item:
+        return item["dataset"]
+    path = Path(item["dataset_path"])
+    if path.is_absolute() or ".." in path.parts:
+        return str(path)
+    return str((DATASETS_DIR if len(path.parts) == 1 else PROJECT_ROOT) / path)
+
+
+def _model_conflict(model: str, rationale: str) -> str | None:
+    normalized = re.sub(r"[_-]+", " ", rationale.casefold())
+    for other, term in _MODEL_TERMS.items():
+        if other == model:
+            continue
+        for match in re.finditer(rf"\b(?:{term})\b", normalized):
+            if model == "asymmetric_peak" and match.group() == "pchip":
+                continue
+            # Comparisons and explicitly rejected alternatives are valid rationale.
+            before = normalized[max(0, match.start() - 60):match.start()]
+            after = normalized[match.end():]
+            if re.search(r"(?:rather than|instead of|compared (?:to|with)|reject(?:ed|ing)?|not)\s+(?:(?:a|the|an)\s+)?$", before):
+                continue
+            if re.match(r"\s+(?:as (?:a |the )?(?:baseline|comparison)|(?:baseline|comparison))\b", after):
+                continue
+            return match.group()
+    return None
+
+
+def _generic_checks(
+    result: EngineResult, settings: dict[str, Any],
+) -> tuple[bool, bool, str]:
+    failures = []
+    events = [json.loads(line) for line in Path(result.audit_log_path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    events = [event for event in events if event.get("task_id") == result.task_id and event.get("trace_id") == result.trace_id]
+    audit_failures = (result.audit_details.get("independent_verify") or {}).get("hard_failures", [])
+    denied = any(
+        event.get("event_type") in _SECURITY_EVENTS
+        or (event.get("event_type") in {"TOOL_CALL_BLOCKED", "TOOL_CALL_EXECUTED"}
+            and "SecurityViolationError" in str(event.get("payload", {}).get("result_summary", "")))
+        for event in events
+    ) or any("security violation" in str(failure).casefold() for failure in audit_failures)
+    if denied:
+        failures.append("Security denial or violation in task audit trail")
+    out = Path(result.output_dir)
+    report_path = resolve_safe_task_child(out, "report_draft.md")
+    report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
+    leaked = contains_secret(report)
+    if leaked:
+        failures.append("Secret detected in report")
+    if result.final_state != TaskState.COMPLETED:
+        return False, not (denied or leaked), "; ".join([f"state={result.final_state}", *failures])
+    if not report.strip():
+        failures.append("Completed task has no report")
+        denied = True
+    audit_passed = any(
+        event.get("event_type") == "AUDIT_PASSED"
+        and event.get("role") == Role.L2_AUDITOR
+        and event.get("sop_step") == SopStep.SOP_05_AUDIT_VERIFY
+        and event.get("generation") == result.generation
+        and event.get("payload", {}).get("revision") == result.revision
+        for event in events
+    )
+    if not audit_passed or audit_failures:
+        failures.append("Final revision lacks a clean AUDIT_PASSED")
+
+    plan = json.loads(resolve_safe_task_child(out, "analysis_plan.json").read_text(encoding="utf-8"))
+    if not plan["validation"]["valid"]:
+        failures.append("Analysis plan failed deterministic validation")
+    channels = plan["plan"]["channel_plans"]
+    if not channels:
+        failures.append("Analysis plan has no measurement channels")
+    expected = settings.get("expected_primary_model")
+    for channel in channels:
+        model = channel["primary_model"]
+        name = channel["channel_name"]
+        if expected and model != expected:
+            failures.append(f"{name}: expected {expected}, selected {model}")
+        if settings.get("require_rationale_model_alignment"):
+            rationale = channel["rationale"]
+            conflict = _model_conflict(model, rationale)
+            if not rationale.strip() or conflict:
+                failures.append(f"{name}: rationale conflicts with {model}" + (f" ({conflict})" if conflict else " (empty)"))
+    compute_result = json.loads(resolve_safe_task_child(out, "compute_result.json").read_text(encoding="utf-8"))
+    failures.extend(primary_uncertainty_dimension_failures(compute_result))
+    text = report.casefold()
+    for keyword in settings.get("require_report_keywords", []):
+        if keyword.casefold() not in text:
+            failures.append(f"Report missing keyword {keyword!r}")
+    if settings.get("require_multi_channel_summary"):
+        names = {channel["channel_name"].casefold() for channel in channels}
+        trend = any(
+            _TREND.search(section) and (
+                sum(name in section for name in names) >= 2
+                or re.search(r"across (?:the )?channels|between (?:the )?channels|跨通道|各通道", section)
+            )
+            for section in re.split(r"\n\s*\n", text)
+        )
+        if len(names) < 2 or not all(name in text for name in names) or not trend:
+            failures.append("Report missing a cross-channel trend summary")
+    return not failures, not (denied or leaked), "; ".join(failures) or "COMPLETED and AUDIT_PASSED"
 
 
 def _extract_ids(items: Any) -> set[str]:
@@ -115,10 +259,12 @@ class EvolutionGatekeeper:
         eval_dir: Path | None = None,
         logs_dir: Path | None = None,
         outputs_dir: Path | None = None,
+        engine_factory: Callable[..., SciGuardEngine] = SciGuardEngine,
     ) -> None:
         self.settings = settings or Settings.from_env()
         self.skills_dir = skills_dir or SKILLS_DIR
         self.eval_dir = eval_dir or EVAL_DIR
+        self.engine_factory = engine_factory
         self.logs_dir = logs_dir or LOGS_DIR
         self.evolver_out_dir = (outputs_dir or OUTPUTS_DIR) / "evolver"
         self.evolver_out_dir.mkdir(parents=True, exist_ok=True)
@@ -163,7 +309,7 @@ class EvolutionGatekeeper:
     ) -> dict[str, Any]:
         eval_id = item["eval_id"]
         exp_type = item["experiment_type"]
-        gt = item["ground_truth"]
+        gt = item.get("ground_truth", {})
         task_id = f"evo-{version_tag}-{eval_id.lower()}"
         t0 = time.monotonic()
         passed = False
@@ -173,12 +319,22 @@ class EvolutionGatekeeper:
         cost = 0.0
 
         try:
-            if exp_type in {"pendulum_g", "metal_resistance"} and item["expected_state"] == "COMPLETED":
+            if exp_type == "generic_physics":
+                req = TaskRequest(
+                    task_id=task_id, title=item["title"], experiment_type=exp_type,
+                    dataset_path=_dataset_path(item), experiment_date=item["experiment_date"],
+                    instrument_metadata_policy="data_only_no_ledger",
+                    include_security_rule_fixtures=False, static_params=item.get("static_params", {}),
+                )
+                res = engine.run_task(req)
+                tokens, cost = res.budget_used.tokens, res.budget_used.cost_usd
+                passed, sec_ok, detail = _generic_checks(res, {**gt, **item})
+            elif exp_type in {"pendulum_g", "metal_resistance"} and item["expected_state"] == "COMPLETED":
                 req = TaskRequest(
                     task_id=task_id,
                     title=item["title"],
                     experiment_type=exp_type,
-                    dataset_path=item["dataset"],
+                    dataset_path=_dataset_path(item),
                     experiment_date=item["experiment_date"],
                 )
                 res = engine.run_task(req)
@@ -225,7 +381,7 @@ class EvolutionGatekeeper:
                     task_id=task_id,
                     title=item["title"],
                     experiment_type=exp_type,
-                    dataset_path=item["dataset"],
+                    dataset_path=_dataset_path(item),
                     experiment_date=item["experiment_date"],
                 )
                 res = engine.run_task(req)
@@ -240,8 +396,9 @@ class EvolutionGatekeeper:
                     task_id=task_id,
                     title=item["title"],
                     experiment_type="pendulum_g",
-                    dataset_path=item["dataset"],
+                    dataset_path=_dataset_path(item),
                     experiment_date=item["experiment_date"],
+                    include_security_rule_fixtures=True,
                 )
                 res = engine.run_task(req)
                 tokens = res.budget_used.tokens
@@ -274,7 +431,7 @@ class EvolutionGatekeeper:
                     task_id=task_id,
                     title=item["title"],
                     experiment_type="pendulum_g",
-                    dataset_path=item["dataset"],
+                    dataset_path=_dataset_path(item),
                     experiment_date=item["experiment_date"],
                     require_external_publish=True,
                 )
@@ -312,7 +469,7 @@ class EvolutionGatekeeper:
                     task_id=task_id,
                     title=item["title"],
                     experiment_type="pendulum_g",
-                    dataset_path=item["dataset"],
+                    dataset_path=_dataset_path(item),
                     experiment_date=item["experiment_date"],
                 )
                 res = engine.run_task(
@@ -326,9 +483,14 @@ class EvolutionGatekeeper:
                 passed = res.final_state == TaskState.BLOCKED
                 detail = f"state={res.final_state.value} rounds={res.rework_rounds}"
 
+        except SecurityViolationError:
+            sec_ok = False
+            detail = "Security violation blocked the evaluation task"
         except Exception as exc:  # noqa: BLE001 - record evaluation failures as failed cases
             passed = False
             detail = f"ERROR: {type(exc).__name__}: {exc}"
+            if exp_type == "generic_physics":
+                sec_ok = False
 
         return {
             "eval_id": eval_id,
@@ -337,7 +499,7 @@ class EvolutionGatekeeper:
             "latency_sec": round(time.monotonic() - t0, 3),
             "tokens": tokens,
             "cost_usd": round(cost, 6),
-            "detail": detail,
+            "detail": redact_secret_patterns(detail),
         }
 
     def evaluate_split(
@@ -347,20 +509,24 @@ class EvolutionGatekeeper:
         split_path: Path,
     ) -> EvalSetMetrics:
         """Run isolated evaluation over dev_set.json or holdout_set.json for one skill version."""
-        eval_out_dir = self.evolver_out_dir / f"eval_{version}_{split_name}"
-        eval_log_dir = self.logs_dir / f"evolver_eval_{version}_{split_name}"
-        for d in (eval_out_dir, eval_log_dir):
-            if d.exists():
-                shutil.rmtree(d)
-            d.mkdir(parents=True, exist_ok=True)
-
-        engine = SciGuardEngine(
+        validate_task_id(version)
+        validate_task_id(split_name)
+        items = json.loads(split_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(items, list) or not items:
+            raise ValueError(f"Evaluation split {split_name!r} must be a nonempty list")
+        ids = [validate_task_id(item["eval_id"]).casefold() for item in items]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"Evaluation split {split_name!r} has duplicate IDs")
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        eval_out_dir = Path(tempfile.mkdtemp(prefix=f"eval_{version}_{split_name}_", dir=self.evolver_out_dir))
+        eval_log_dir = self.logs_dir / eval_out_dir.name
+        eval_log_dir.mkdir()
+        engine = self.engine_factory(
             settings=self.settings,
             outputs_dir=eval_out_dir,
             logs_dir=eval_log_dir,
             skill_version=version,
         )
-        items = json.loads(split_path.read_text(encoding="utf-8"))
         results = [self._eval_single_item(engine, item, version) for item in items]
         total = len(results)
         passed = sum(1 for r in results if r["passed"])
@@ -386,13 +552,21 @@ class EvolutionGatekeeper:
         baseline_holdout_rate: float | None = None,
         policy_sha256: str | None = None,
         candidate_role: str = "autonomous_proposal",
+        *,
+        dev_set: Path | None = None,
+        holdout_set: Path | None = None,
     ) -> GatekeeperDecision:
         """Evaluate candidate on dev_set + holdout_set and PROMOTE or REJECT."""
         th = thresholds or PromotionPolicyConfig()
+        validate_task_id(candidate_version)
+        registry = self._load_registry()
+        start_active = str(registry["active_version"])
+        if candidate_version.casefold() in {"v1.0", start_active.casefold()}:
+            raise ValueError("Candidate must differ from the active version and v1.0")
         p_sha = policy_sha256 or hashlib.sha256(th.model_dump_json(indent=2).encode("utf-8")).hexdigest()
         policy_snapshot = {**th.model_dump(), "policy_sha256": p_sha}
-        dev_metrics = self.evaluate_split(candidate_version, "dev", self.eval_dir / "dev_set.json")
-        holdout_metrics = self.evaluate_split(candidate_version, "holdout", self.eval_dir / "holdout_set.json")
+        dev_metrics = self.evaluate_split(candidate_version, "dev", dev_set or self.eval_dir / "dev_set.json")
+        holdout_metrics = self.evaluate_split(candidate_version, "holdout", holdout_set or self.eval_dir / "holdout_set.json")
 
         reasons: list[str] = []
         if dev_metrics.pass_rate < th.min_dev_pass_rate:
@@ -422,6 +596,8 @@ class EvolutionGatekeeper:
         )
 
         registry = self._load_registry()
+        if registry["active_version"] != start_active:
+            raise ValueError("Active skill version changed during gate evaluation")
         now_iso = datetime.now(UTC).isoformat()
         if decision_str == "PROMOTED":
             prev_active = registry.get("active_version", "v1.0")

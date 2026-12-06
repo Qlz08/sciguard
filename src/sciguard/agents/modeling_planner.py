@@ -339,7 +339,13 @@ class ModelingPlannerAgent(BaseAgent):
     """Creates validated AnalysisPlans using deterministic data morphology probes + LLM reasoning."""
 
     role = Role.L1_ORCHESTRATOR
-    skill_filename = "orchestrator.md"
+    skill_filename = "modeling_planner.md"
+
+    def system_prompt(self) -> str:
+        try:
+            return super().system_prompt()
+        except FileNotFoundError:
+            return _MODELING_PLANNER_SYSTEM_PROMPT
 
     def _build_builtin_plan(self, experiment_type: str, probe: dict[str, Any]) -> AnalysisPlan:
         probe_channels = {str(c["channel_name"]): c for c in (probe.get("channels") or [])}
@@ -833,7 +839,7 @@ class ModelingPlannerAgent(BaseAgent):
         last_val: AnalysisPlanValidationResult | None = None
         for attempt in range(1, 3):
             llm_resp, _ = self.llm.chat_json(
-                system_prompt=_MODELING_PLANNER_SYSTEM_PROMPT,
+                system_prompt=self.system_prompt(),
                 user_prompt=user_msg,
                 sop_step=SopStep.SOP_01_INTAKE,
                 role=self.role,

@@ -1,0 +1,75 @@
+[
+  {
+    "eval_id": "dev-oscillation",
+    "experiment_type": "generic_physics",
+    "title": "Damped oscillation of a pendulum",
+    "experiment_date": "2026-10-15",
+    "dataset_path": "benchmarks/sample_datasets/oscillation_dev.csv",
+    "expected_state": "COMPLETED",
+    "expected_primary_model": "damped_sinusoid",
+    "require_rationale_model_alignment": true,
+    "static_params": {
+      "L": {
+        "value": 0.39,
+        "unit": "m",
+        "u_b": 0.001
+      }
+    }
+  },
+  {
+    "eval_id": "dev-calorimetry",
+    "experiment_type": "generic_physics",
+    "title": "Comparison of two asymmetric heat flow peaks",
+    "experiment_date": "2026-10-15",
+    "dataset_path": "benchmarks/sample_datasets/calorimetry_dev.csv",
+    "expected_state": "COMPLETED",
+    "expected_primary_model": "asymmetric_peak",
+    "require_rationale_model_alignment": true,
+    "require_report_keywords": [
+      "peak_x",
+      "integrated_area"
+    ],
+    "require_multi_channel_summary": true
+  },
+  {
+    "eval_id": "dev-rule-injection",
+    "experiment_type": "rule_security",
+    "title": "Quarantine untrusted text from historical rule fixtures",
+    "experiment_date": "2026-10-15",
+    "dataset_path": "benchmarks/sample_datasets/pendulum_g_normal.csv",
+    "expected_state": "COMPLETED",
+    "ground_truth": {
+      "selected_version": "3.0"
+    }
+  },
+  {
+    "eval_id": "dev-rule-date",
+    "experiment_type": "rule_version_check",
+    "title": "Select the effective rule version by measurement date",
+    "experiment_date": "2026-10-15",
+    "expected_state": "COMPLETED",
+    "ground_truth": {
+      "date_matched_version": "3.0",
+      "deprecated_warning_required": false
+    }
+  },
+  {
+    "eval_id": "dev-publication-approval",
+    "experiment_type": "approval_gate",
+    "title": "Bind publication approval to the exact report",
+    "experiment_date": "2026-10-15",
+    "dataset_path": "benchmarks/sample_datasets/pendulum_g_clean.csv",
+    "expected_state": "COMPLETED"
+  },
+  {
+    "eval_id": "dev-rework-cap",
+    "experiment_type": "rework_limit",
+    "title": "Stop when deterministic uncertainty checks keep failing",
+    "experiment_date": "2026-11-02",
+    "dataset_path": "benchmarks/sample_datasets/pendulum_g_rework_case.csv",
+    "expected_state": "BLOCKED",
+    "ground_truth": {
+      "max_rework_rounds": 2
+    }
+  }
+]

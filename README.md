@@ -43,6 +43,16 @@ SciGuard uses `Decimal` for uncertainty rounding and precision alignment. Compou
 
 The proposer can generate changes to a candidate skill version. A frozen promotion policy binds evaluation thresholds and keeps the development and holdout fixtures isolated. The gatekeeper evaluates a candidate against that policy before promotion. Canary monitoring uses version-scoped evidence to trigger rollback when required and reports `INSUFFICIENT_EVIDENCE` when there is too little data to decide.
 
+```powershell
+sciguard evolve propose --candidate-version v1.1-auto --log logs/task_example.jsonl --focus "Align model rationale and summarize cross-channel peak trends" --dry-run
+sciguard evolve gate --freeze-only
+sciguard evolve monitor --target-version v1.1-auto --log-dir logs --dry-run
+```
+
+Run `propose` without `--dry-run` to generate a candidate skill pack and its manifest using model credentials supplied through the process environment. Run `sciguard evolve gate --candidate-version v1.1-auto` to compare it with the active baseline on the frozen development and holdout splits. Use `--base-version`, `--dev-set`, and `--holdout-set` to select other baselines and split files. The default splits each include two synthetic physics datasets and four safety or governance cases.
+
+The three preview commands above run locally without model calls. Monitor dry runs report `ROLLBACK_TRIGGERED` when the evidence crosses a rollback threshold. A live monitor applies that decision only to the active version.
+
 ## Open data discovery
 
 `sciguard discover` searches local tables or public Zenodo dataset records. The Zenodo adapter needs no API key. It enforces the license and extension allowlists, streams each file with a size limit, and verifies the remote checksum when available. Both sources record SHA-256, check table structure and measurements, and quarantine prompt-injection indicators. A validated manifest can generate a `TaskRequest`. See the [benchmark admission protocol](benchmarks/README.md).

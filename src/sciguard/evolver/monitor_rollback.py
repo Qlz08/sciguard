@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..kernel.config import LOGS_DIR, OUTPUTS_DIR, SKILLS_DIR
+from ..kernel.config import LOGS_DIR, OUTPUTS_DIR, SKILLS_DIR, resolve_safe_task_child, validate_task_id
 
 
 class ObservationSample(BaseModel):
@@ -81,7 +81,6 @@ class EvolutionMonitor:
         self.skills_dir = skills_dir or SKILLS_DIR
         self.logs_dir = logs_dir or LOGS_DIR
         self.evolver_out_dir = (outputs_dir or OUTPUTS_DIR) / "evolver"
-        self.evolver_out_dir.mkdir(parents=True, exist_ok=True)
         self.active_path = self.skills_dir / "active_version.json"
         self.registry_path = self.skills_dir / "version_registry.json"
         self.audit_log_path = self.logs_dir / "evolver_audit.jsonl"
@@ -102,11 +101,14 @@ class EvolutionMonitor:
         samples: list[ObservationSample],
         thresholds: ObservationThresholds | None = None,
         target_version: str | None = None,
+        *,
+        dry_run: bool = False,
     ) -> MonitorVerdict:
         """Filter strictly by target_version & exclude expected governance blocks; guard zero denominator."""
         th = thresholds or ObservationThresholds()
-        active_cfg = json.loads(self.active_path.read_text(encoding="utf-8"))
-        monitored_ver = str(target_version or active_cfg.get("active_version", "v1.0")).strip()
+        active_cfg = json.loads(self.active_path.read_text(encoding="utf-8")) if self.active_path.exists() else {}
+        active_ver = str(active_cfg.get("active_version", "v1.0"))
+        monitored_ver = validate_task_id(str(target_version or active_ver).strip())
 
         total_input = len(samples)
         # Step 1: Filter strictly by skill_version == target_version (unversioned or mismatched -> mismatch count)
@@ -165,7 +167,8 @@ class EvolutionMonitor:
                 action="INSUFFICIENT_EVIDENCE",
                 verdict_explanation=explanation,
             )
-            self._log_event("OBSERVATION_INSUFFICIENT_EVIDENCE", verdict.model_dump())
+            if not dry_run:
+                self._log_event("OBSERVATION_INSUFFICIENT_EVIDENCE", verdict.model_dump())
             return verdict
 
         err_rate = round(sum(1 for s in biz_samples if not s.success) / bn, 4)
@@ -212,35 +215,35 @@ class EvolutionMonitor:
                 action="HEALTHY",
                 verdict_explanation=explanation,
             )
-            self._log_event("OBSERVATION_HEALTHY", verdict.model_dump())
+            if not dry_run:
+                self._log_event("OBSERVATION_HEALTHY", verdict.model_dump())
             return verdict
 
         # Trigger automatic rollback to previous stable version
         registry: dict[str, Any] = {}
         if self.registry_path.exists():
             registry = json.loads(self.registry_path.read_text(encoding="utf-8"))
-        rollback_target = str(registry.get("previous_stable_version", "v1.0"))
+        rollback_target = validate_task_id(str(registry.get("previous_stable_version") or "v1.0"))
         if rollback_target == monitored_ver:
             rollback_target = "v1.0"
 
-        now_iso = datetime.now(UTC).isoformat()
-        self.active_path.write_text(
-            json.dumps(
-                {
-                    "active_version": rollback_target,
-                    "description": f"Auto-rolled back from {monitored_ver} at {now_iso}",
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        registry["active_version"] = rollback_target
-        registry["stable_version"] = rollback_target
-        registry.setdefault("versions", {}).setdefault(monitored_ver, {})["status"] = "ROLLED_BACK"
-        registry["versions"][monitored_ver]["rolled_back_at"] = now_iso
-        registry["versions"][monitored_ver]["rollback_reasons"] = triggers
-        self.registry_path.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
+        applied = not dry_run and active_ver == monitored_ver and monitored_ver != rollback_target
+        status = "ROLLBACK" if applied else "ROLLBACK_TRIGGERED"
+        if applied:
+            now_iso = datetime.now(UTC).isoformat()
+            self.active_path.write_text(
+                json.dumps(
+                    {"active_version": rollback_target, "description": f"Auto-rolled back from {monitored_ver} at {now_iso}"},
+                    ensure_ascii=False, indent=2,
+                ),
+                encoding="utf-8",
+            )
+            registry["active_version"] = rollback_target
+            registry["stable_version"] = rollback_target
+            registry.setdefault("versions", {}).setdefault(monitored_ver, {})["status"] = "ROLLED_BACK"
+            registry["versions"][monitored_ver]["rolled_back_at"] = now_iso
+            registry["versions"][monitored_ver]["rollback_reasons"] = triggers
+            self.registry_path.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
 
         verdict = MonitorVerdict(
             target_version=monitored_ver,
@@ -258,17 +261,18 @@ class EvolutionMonitor:
             avg_latency_sec=avg_lat,
             avg_cost_usd=avg_cost,
             security_violations=sec_viols,
-            status="ROLLBACK",
-            action="ROLLBACK",
-            verdict_explanation=f"ROLLBACK triggered for {monitored_ver}: {'; '.join(triggers)}",
-            rolled_back_to=rollback_target,
+            status=status,
+            action=status,
+            verdict_explanation=f"{status} for {monitored_ver}: {'; '.join(triggers)}",
+            rolled_back_to=rollback_target if applied else None,
             trigger_reasons=triggers,
         )
-        self._log_event("ROLLBACK", verdict.model_dump())
-        (self.evolver_out_dir / f"{monitored_ver}_rollback_report.json").write_text(
-            verdict.model_dump_json(indent=2),
-            encoding="utf-8",
-        )
+        if not dry_run:
+            self._log_event(status, verdict.model_dump())
+        if applied:
+            self.evolver_out_dir.mkdir(parents=True, exist_ok=True)
+            report_path = resolve_safe_task_child(self.evolver_out_dir, f"{monitored_ver}_rollback_report.json")
+            report_path.write_text(verdict.model_dump_json(indent=2), encoding="utf-8")
         return verdict
 
 
@@ -289,7 +293,7 @@ def extract_observation_sample_from_task_log(
             break
 
     last = events[-1]
-    task_id = str(last.get("task_id") or path.stem)
+    task_id = validate_task_id(str(last.get("task_id") or path.stem))
     actual_outcome = str(last.get("state_to") or "UNKNOWN").upper()
     skill_version = str(submitted_payload.get("skill_version") or "").strip()
     expected_outcome = str(submitted_payload.get("expected_outcome") or "COMPLETED").upper()
@@ -323,7 +327,7 @@ def extract_observation_sample_from_task_log(
             is_success = actual_outcome == expected_outcome
         if is_success and actual_outcome in {"COMPLETED", "PENDING_APPROVAL"}:
             out_root = outputs_dir or OUTPUTS_DIR
-            task_out = out_root / task_id
+            task_out = resolve_safe_task_child(out_root, task_id)
             cr_path = task_out / "compute_result.json"
             rpt_path = task_out / "report_draft.md"
             if cr_path.exists() and rpt_path.exists():
@@ -366,11 +370,14 @@ def replay_task_logs_to_observation_window(
     thresholds: ObservationThresholds | None = None,
     outputs_dir: Path | None = None,
     target_version: str | None = None,
+    *,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Replay real task JSONL logs through EvolutionMonitor.evaluate_window with strict version filter."""
-    parsed = [extract_observation_sample_from_task_log(p, outputs_dir=outputs_dir) for p in log_paths]
+    paths = dict.fromkeys(Path(path).resolve(strict=True) for path in log_paths)
+    parsed = [extract_observation_sample_from_task_log(p, outputs_dir=outputs_dir) for p in paths]
     samples = [item["sample"] for item in parsed]
-    verdict = monitor.evaluate_window(samples=samples, thresholds=thresholds, target_version=target_version)
+    verdict = monitor.evaluate_window(samples=samples, thresholds=thresholds, target_version=target_version, dry_run=dry_run)
     sample_details = [
         {
             "log_file": item["log_file"],

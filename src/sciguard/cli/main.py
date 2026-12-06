@@ -62,6 +62,8 @@ from sciguard.tools.format_tools import (
     run_controlled_format_pipeline,
 )
 
+from .evolve import add_evolve_arguments, run_evolve
+
 try:
     from rich.console import Console
     from rich.layout import Layout
@@ -1691,6 +1693,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     subcommands = parser.add_subparsers(dest="command")
     _add_discover_arguments(subcommands.add_parser("discover", help="Discover and inspect public tabular datasets"))
     _add_run_arguments(subcommands.add_parser("run", help="Prepare or analyze a validated catalog dataset"))
+    add_evolve_arguments(subcommands.add_parser("evolve", help="Propose, evaluate and monitor skill versions"))
     return parser.parse_args(argv)
 
 
@@ -1700,6 +1703,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_discover(args)
     if args.command == "run":
         return _run_catalog_task(args)
+    if args.command == "evolve":
+        return run_evolve(args)
     ui = WorkbenchUI(force_plain=args.plain)
     ui.banner()
 

@@ -192,7 +192,3 @@ class Settings:
         load_env(env_path)
         secret, is_ephemeral = resolve_approval_secret()
         return cls(approval_secret=secret, approval_secret_is_ephemeral=is_ephemeral)
-
-
-# Load `.env` on module import if present (does not fail if absent)
-load_env()
