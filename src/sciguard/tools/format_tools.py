@@ -38,6 +38,7 @@ from ..metrology.bundle_tools import (
     VALID_MISSING_PLACEHOLDERS,
     validate_numeric_column_values,
 )
+from ..metrology.modeling_probe import MeasurementTable, _extract_unit_literal
 from .rule_tools import _INJECTION_PATTERNS
 
 _NUMERIC_TARGET_COLUMNS: set[str] = {
@@ -79,6 +80,50 @@ def _validate_mapped_numeric_rows(
                 validate_numeric_column_values(rows, src_col, allow_all_missing=True)
 
 TARGET_SCHEMAS: dict[str, dict[str, set[str]]] = get_default_registry().to_target_schemas()
+
+
+def render_discovery_csv(table: MeasurementTable, experiment_type: str, experiment_date: str) -> bytes:
+    """Export an authenticated external table without changing measurements or units."""
+    registry = get_default_registry()
+    if not registry.has(experiment_type):
+        raise FormatValidationError(f"Unsupported discovery experiment type: {experiment_type}")
+    profile = registry.get(experiment_type)
+    required_metadata = ("record_id", "experiment_date")
+    mapping: dict[str, str] = {}
+    for header in table.headers:
+        if header.casefold() in required_metadata:
+            mapping[header] = header.casefold()
+        elif header not in table.profile.empty_columns:
+            unit = table.profile.column_units.get(header)
+            if unit and header not in profile.all_known_columns and not _extract_unit_literal(header):
+                mapping[header] = f"{header} ({unit})"
+            else:
+                mapping[header] = header
+    fieldnames = list(mapping.values())
+    if len({header.casefold() for header in fieldnames}) != len(fieldnames):
+        raise FormatValidationError("Canonical dataset would contain duplicate column names")
+    for header in required_metadata:
+        if header not in fieldnames:
+            fieldnames.append(header)
+
+    source_id = next((header for header, name in mapping.items() if name == "record_id"), "")
+    used_ids = {row.get(source_id, "").strip() for row in table.rows}
+    sequence = 1
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=fieldnames)
+    writer.writeheader()
+    for raw in table.rows:
+        row = {target: raw[source] for source, target in mapping.items()}
+        if not row.get("record_id", "").strip():
+            while f"REC-{sequence:06d}" in used_ids:
+                sequence += 1
+            row["record_id"] = f"REC-{sequence:06d}"
+            sequence += 1
+        if not row.get("experiment_date", "").strip():
+            row["experiment_date"] = experiment_date
+        writer.writerow(row)
+    return output.getvalue().encode("utf-8")
+
 
 _FORMAT_AUDIT_SYSTEM_PROMPT = """You are the SciGuard Schema Semantic Auditor.
 Review ONLY the FormatMappingPlan (including `column_mapping` and `derived_columns`), sanitized column headers, and 5-row sanitized preview.

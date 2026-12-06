@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-import io
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,8 @@ from ..kernel.config import DATASETS_DIR
 from ..kernel.schemas import DAGNode, FormatValidationError, Role, SciGuardError, SopStep, TaskRequest
 from ..kernel.state_machine import TaskStateMachine, validate_dag
 from ..metrology.bundle_tools import inspect_dataset_bundle, is_multi_section_file
+from ..metrology.modeling_probe import numeric_measurement_columns, parse_measurement_table
+from ..tools.rule_tools import find_injection_indicators
 from .base import BaseAgent
 
 REQUIRED_COLUMNS_BY_TYPE: dict[str, set[str]] = {
@@ -68,6 +70,8 @@ class OrchestratorAgent(BaseAgent):
         """Run deterministic fail-closed boundary checks before invoking LLM."""
         issues: list[str] = []
         questions: list[str] = []
+        discovered = request.requested_by == "discovery"
+        external = discovered or request.instrument_metadata_policy == "data_only_no_ledger"
 
         # Multi-table dataset bundle intake branch (Phase B)
         raw_ds_str = str(request.dataset_path or "").strip()
@@ -82,7 +86,7 @@ class OrchestratorAgent(BaseAgent):
                     candidate_path=cand_ds, mode="read", role=self.role,
                     sop_step=SopStep.SOP_01_INTAKE, state_machine=state_machine,
                 )
-                is_bundle_req = cand_ds.is_dir() or (cand_ds.is_file() and is_multi_section_file(cand_ds))
+                is_bundle_req = cand_ds.is_dir() or (not discovered and cand_ds.is_file() and is_multi_section_file(cand_ds))
             except (SciGuardError, OSError, ValueError, RuntimeError) as exc:
                 return {
                     "hard_blocked": True,
@@ -178,13 +182,18 @@ class OrchestratorAgent(BaseAgent):
         dataset_path = cand_ds
 
         try:
-            raw_text = self.gateway.read_text_file(
-                role=Role.L1_ORCHESTRATOR,
-                tool_name="read_dataset",
-                file_path=dataset_path,
-                sop_step=SopStep.SOP_01_INTAKE,
-                state_machine=state_machine,
-            )
+            with self.gateway.track_tool_call(
+                role=self.role, tool_name="read_dataset", sop_step=SopStep.SOP_01_INTAKE,
+                state_machine=state_machine, args_summary=f"path={dataset_path.name}",
+            ) as trace:
+                dataset_path = self.gateway.resolve_safe_path(
+                    dataset_path, mode="read", role=self.role,
+                    sop_step=SopStep.SOP_01_INTAKE, state_machine=state_machine,
+                )
+                if not dataset_path.is_file():
+                    raise FileNotFoundError(f"Dataset is not a regular file: {dataset_path.name}")
+                payload = dataset_path.read_bytes()
+                trace.result_summary = f"read {len(payload)} bytes from {dataset_path.name}"
         except (SciGuardError, OSError, csv.Error, ValueError) as exc:
             return {
                 "hard_blocked": True,
@@ -195,9 +204,25 @@ class OrchestratorAgent(BaseAgent):
                 "dataset_dates": [],
             }
 
-        reader = csv.DictReader(io.StringIO(raw_text))
-        fieldnames = list(reader.fieldnames or [])
-        rows = [dict(r) for r in reader]
+        alerts: set[str] = set()
+
+        def scan(_location: str, cell: str) -> None:
+            alerts.update(hit["pattern"] for hit in find_injection_indicators(cell))
+
+        canonical_sha = request.metadata.get("normalized_sha256") if discovered else None
+        if canonical_sha is not None and hashlib.sha256(payload).hexdigest() != canonical_sha:
+            issues.append("Canonical discovery input no longer matches its SHA-256")
+        table = parse_measurement_table(
+            payload, dataset_path.suffix.lower(), scan=scan if discovered else None,
+            delimiter_hint="," if canonical_sha is not None else None,
+        )
+        issues.extend(table.issues)
+        if alerts:
+            issues.append("Discovery input contains prompt-injection indicators")
+        if issues:
+            questions.append("Provide an intact, readable and validated measurement table.")
+        fieldnames, rows = table.headers, table.rows
+        numeric: dict[str, list[float | None]] = {}
 
         if len(rows) == 0:
             issues.append("Dataset contains 0 data rows (empty table).")
@@ -216,6 +241,8 @@ class OrchestratorAgent(BaseAgent):
             # When data_only_no_ledger is explicitly declared, blank/absent instrument ID columns are permitted
             if request.instrument_metadata_policy == "data_only_no_ledger":
                 required_cols -= set(profile.instrument_columns)
+            if external and request.experiment_type == "generic_physics":
+                required_cols -= {"record_id", "experiment_date"}
             missing_cols = sorted(required_cols - set(fieldnames))
             if missing_cols:
                 issues.append(f"Missing required columns for {request.experiment_type}: {missing_cols}")
@@ -227,15 +254,21 @@ class OrchestratorAgent(BaseAgent):
                     issues.append(f"multi_sensor_thermometry requires >=2 sensor channels, found {sensor_cols}")
                     questions.append("Multi-sensor thermometry requires at least 2 sensor channel columns.")
             elif request.experiment_type == "generic_physics":
+                if external:
+                    numeric, dirty = numeric_measurement_columns(table)
+                    if dirty:
+                        issues.append("A measurement column mixes numeric and invalid values")
+                        questions.append("Resolve invalid cells in the measurement columns.")
                 if request.dynamic_spec:
                     x_col = str(request.dynamic_spec.get("x_column") or "")
                     y_cols = [str(y) for y in (request.dynamic_spec.get("y_columns") or [])]
-                    missing_dyn = [c for c in [x_col, *y_cols] if c and c not in fieldnames]
+                    available = numeric if external else fieldnames
+                    missing_dyn = [c for c in [x_col, *y_cols] if c and c not in available]
                     if missing_dyn or not x_col or not y_cols:
                         issues.append(f"generic_physics dynamic_spec columns missing in CSV: {missing_dyn}")
                         questions.append(f"CSV is missing dynamic_spec columns: {missing_dyn}.")
                 else:
-                    data_cols = [c for c in fieldnames if c not in profile.all_known_columns]
+                    data_cols = list(numeric) if external else [c for c in fieldnames if c not in profile.all_known_columns]
                     if len(data_cols) < 2:
                         issues.append(f"generic_physics requires >=2 measurement columns, found {data_cols}")
                         questions.append("Generic physics requires at least 2 measurement columns (X and Y).")
@@ -266,6 +299,8 @@ class OrchestratorAgent(BaseAgent):
             "clarification_questions": questions,
             "fieldnames": fieldnames,
             "row_count": len(rows),
+            "numeric_measurement_columns": list(numeric),
+            "format_profile": table.profile.model_dump(mode="json"),
             "dataset_dates": dataset_dates,
             "resolved_dataset_path": str(dataset_path),
         }
@@ -277,6 +312,17 @@ class OrchestratorAgent(BaseAgent):
     ) -> dict[str, Any]:
         """Execute SOP-01 intake assessment combining deterministic boundary checks + real LLM review."""
         boundary = self.inspect_intake_boundaries(request, state_machine=state_machine)
+        if request.requested_by == "discovery" and boundary["hard_blocked"]:
+            return {
+                "intake_decision": "CLARIFYING",
+                "reason": "; ".join(boundary["issues"]),
+                "clarification_questions": boundary["clarification_questions"],
+                "dag": self.default_dag(),
+                "boundary": boundary,
+                "llm_record": None,
+            }
+        if self.llm is None:
+            raise RuntimeError("Intake LLM is unavailable in preparation-only mode")
         rb = boundary.get("resolved_bundle")
         req_dump = request.model_dump()
         bundle_summary = None

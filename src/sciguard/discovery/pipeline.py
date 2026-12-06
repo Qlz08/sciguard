@@ -10,9 +10,17 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ..kernel.schemas import SecurityViolationError, TaskRequest
+from ..tools.format_tools import render_discovery_csv
 from ..tools.rule_tools import find_injection_indicators
-from ._files import DatasetAdmissionError, license_allowed, open_dataset, prepare_staging_root, replace_atomically
-from .inspector import _inspect_staged
+from ._files import (
+    DatasetAdmissionError,
+    license_allowed,
+    open_dataset,
+    prepare_staging_root,
+    replace_atomically,
+    staged_batch,
+)
+from .inspector import _inspect_staged, parse_discovery_table
 from .schemas import (
     DatasetCandidate,
     DiscoveredDatasetManifest,
@@ -165,27 +173,76 @@ class DiscoveryPipeline:
 
     def to_task_request(
         self, manifest: DiscoveredDatasetManifest, experiment_date: date | str | None = None,
+        *, input_root: Path | None = None,
     ) -> TaskRequest:
-        """Hand off validated data for read-only sandbox input. Never execute a staged file on the host."""
+        """Verify raw bytes and optionally publish a separate, canonical task input."""
         if (
             manifest.status != DiscoveryStatus.VALIDATED or not manifest.staged_path or not manifest.sha256
             or not manifest.suitability.is_suitable or manifest.suitability.injection_alerts
             or manifest.suitability.rejection_reasons
         ):
             raise ValueError(f"Only VALIDATED datasets can become tasks (status={manifest.status})")
-        with open_dataset(self.staging_dir, Path(manifest.staged_path)) as (path, stream, _):
+        staged_path = Path(manifest.staged_path)
+        if staged_path.name.casefold() == ".env" or staged_path.name.casefold().startswith(".env."):
+            raise SecurityViolationError("Discovery input cannot be an environment file")
+        with open_dataset(self.staging_dir, staged_path) as (path, stream, size):
             if hashlib.file_digest(stream, "sha256").hexdigest() != manifest.sha256:
                 raise ValueError("Staged payload no longer matches the manifest SHA-256")
+            stream.seek(0)
+            payload = stream.read(size + 1)
+        if len(payload) != size or hashlib.sha256(payload).hexdigest() != manifest.sha256:
+            raise ValueError("Staged payload changed while preparing the task")
+        table, alerts = parse_discovery_table(payload, path.suffix.lower())
+        if alerts or any(find_injection_indicators(value) for value in (
+            manifest.title, manifest.external_id, manifest.dataset_id, manifest.license, manifest.source,
+        )):
+            raise SecurityViolationError("Discovery input contains prompt-injection indicators")
+        if table.issues:
+            raise ValueError("Could not prepare discovery table: " + ", ".join(table.issues))
+        if manifest.suitability.format_profile is not None and manifest.suitability.format_profile != table.profile:
+            raise ValueError("Staged payload format differs from the discovery manifest")
+
         if experiment_date is None:
             experiment_date = manifest.discovered_at.date()
+            if input_root is not None:
+                dates = {row.get("experiment_date", "").strip() for row in table.rows} - {""}
+                if len(dates) == 1:
+                    experiment_date = date.fromisoformat(dates.pop())
         elif isinstance(experiment_date, str):
             experiment_date = date.fromisoformat(experiment_date)
-        return TaskRequest(
+        task = TaskRequest(
             title=manifest.title,
             experiment_type=manifest.recommended_experiment_type,
             dataset_path=str(path),
             experiment_date=experiment_date.isoformat(),
             requested_by="discovery",
             instrument_metadata_policy="data_only_no_ledger",
-            metadata={"dataset_id": manifest.dataset_id, "sha256": manifest.sha256, "source": manifest.source},
+            metadata={
+                "dataset_id": manifest.dataset_id,
+                "sha256": manifest.sha256,
+                "raw_sha256": manifest.sha256,
+                "source": manifest.source,
+                "license": manifest.license,
+                "format_profile": table.profile.model_dump(mode="json"),
+            },
         )
+        if input_root is None:
+            return task
+
+        canonical = render_discovery_csv(table, task.experiment_type, task.experiment_date)
+        task.metadata["normalized_sha256"] = hashlib.sha256(canonical).hexdigest()
+        root = prepare_staging_root(input_root)
+        with staged_batch(root, f"{task.task_id}-") as (pending, published):
+            (pending / "input").mkdir()
+            (pending / "input" / "data.csv").write_bytes(canonical)
+            (pending / "provenance.json").write_text(
+                json.dumps(
+                    {**task.metadata, "raw_path": str(path), "experiment_date": task.experiment_date},
+                    ensure_ascii=False, indent=2,
+                ) + "\n",
+                encoding="utf-8",
+            )
+        return task.model_copy(update={
+            "dataset_path": str(published / "input" / "data.csv"),
+            "manifest_path": str(published / "provenance.json"),
+        })

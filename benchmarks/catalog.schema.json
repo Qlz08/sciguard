@@ -10,6 +10,63 @@
       "title": "DiscoveryStatus",
       "type": "string"
     },
+    "TabularFormatProfile": {
+      "additionalProperties": false,
+      "description": "Observed source dialect and units for a tabular dataset.",
+      "properties": {
+        "delimiter": {
+          "enum": [
+            ",",
+            ";",
+            "\t",
+            " ",
+            "|"
+          ],
+          "title": "Delimiter",
+          "type": "string"
+        },
+        "decimal_mark": {
+          "enum": [
+            ".",
+            ","
+          ],
+          "title": "Decimal Mark",
+          "type": "string"
+        },
+        "encoding": {
+          "title": "Encoding",
+          "type": "string"
+        },
+        "has_unit_row": {
+          "title": "Has Unit Row",
+          "type": "boolean"
+        },
+        "column_units": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Column Units",
+          "type": "object"
+        },
+        "empty_columns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Empty Columns",
+          "type": "array"
+        }
+      },
+      "required": [
+        "delimiter",
+        "decimal_mark",
+        "encoding",
+        "has_unit_row",
+        "column_units",
+        "empty_columns"
+      ],
+      "title": "TabularFormatProfile",
+      "type": "object"
+    },
     "TabularSuitabilityReport": {
       "additionalProperties": false,
       "description": "Physical morphology and admission findings from static inspection.",
@@ -67,6 +124,17 @@
           },
           "title": "Rejection Reasons",
           "type": "array"
+        },
+        "format_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TabularFormatProfile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [

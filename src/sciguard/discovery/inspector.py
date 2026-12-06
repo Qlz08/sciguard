@@ -2,28 +2,19 @@
 
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
 import re
 from dataclasses import dataclass
-from itertools import chain, islice
 from pathlib import Path
 
 from ..experiments.detector import _heuristic_scores
-from ..kernel.schemas import FormatValidationError
-from ..metrology.bundle_tools import VALID_MISSING_PLACEHOLDERS, detect_hysteresis_pairs, validate_numeric_column_values
+from ..metrology.bundle_tools import VALID_MISSING_PLACEHOLDERS, detect_hysteresis_pairs
 from ..metrology.modeling_probe import (
-    _METADATA_COLUMNS,
     _TEMP_COL_RE,
-    _decode_bytes,
-    _detect_delimiter,
-    _detect_unit_row,
-    _extract_unit_literal,
-    _parse_float,
-    _prepare_tabular_row,
-    _tabular_rows,
+    MeasurementTable,
     count_measurements_by_x,
+    numeric_measurement_columns,
+    parse_measurement_table,
 )
 from ..tools.rule_tools import find_injection_indicators
 from ._files import check_extension, read_dataset
@@ -54,72 +45,31 @@ class _Inspection:
     experiment_type: str
 
 
+def parse_discovery_table(payload: bytes, suffix: str) -> tuple[MeasurementTable, list[str]]:
+    """Inspect source cells for injection before any structural normalization."""
+    alerts: set[str] = set()
+
+    def scan(location: str, text: str) -> None:
+        alerts.update(f"{location}:{hit['pattern']}" for hit in find_injection_indicators(text))
+
+    table = parse_measurement_table(payload, suffix, scan=scan)
+    return table, sorted(alerts)
+
+
 def _inspect_staged(
     file_path: Path, staging_dir: Path, query: DiscoveryQuery, *, original_name: str | None = None,
 ) -> _Inspection:
     root = staging_dir.absolute()
     check_extension(file_path, query.allowed_extensions)
     path, payload = read_dataset(root, file_path, query.max_file_size_bytes)
-    text, encoding = _decode_bytes(payload)
-    reasons: list[str] = []
-    alerts: set[str] = set()
-
-    if encoding == "utf-8-replace" or "\x00" in text:
-        reasons.append("Payload is not a supported text encoding")
-    suffix = path.suffix.lower()
-    delimiter = _detect_delimiter(text, preferred="\t" if suffix == ".tsv" else ",", whitespace=suffix == ".txt")
-    reader = (
-        row for row in _tabular_rows(io.StringIO(text, newline=""), delimiter) if any(cell.strip() for cell in row)
-    )
-    if delimiter == " ":
-        # A directive in whitespace-delimited text can span several tokenized cells.
-        alerts.update(f"cell:{hit['pattern']}" for hit in find_injection_indicators(text))
-    headers: list[str] = []
-    rows: list[dict[str, str]] = []
-    unit_literals: dict[str, str] = {}
-    header_ok = False
-    malformed = False
-    unnamed_data = False
-    try:
-        raw_headers = [cell.strip() for cell in next(reader, [])]
-        width = len(raw_headers)
-        named_columns = [i for i, header in enumerate(raw_headers) if header]
-        unnamed_columns = [i for i, header in enumerate(raw_headers) if not header]
-        headers = [raw_headers[i] for i in named_columns]
-        alerts.update(f"header:{hit['pattern']}" for cell in headers for hit in find_injection_indicators(cell))
-        header_ok = bool(headers) and len({h.casefold() for h in headers}) == len(headers)
-        preview = list(islice(reader, MIN_VALID_ROWS + 1))
-        if header_ok:
-            unit_literals = _detect_unit_row(
-                raw_headers, [_prepare_tabular_row(row, width, delimiter) for row in preview],
-            )
-        for index, row in enumerate(chain(preview, reader)):
-            alerts.update(f"cell:{hit['pattern']}" for cell in row for hit in find_injection_indicators(cell))
-            if index == 0 and unit_literals:
-                continue
-            if len(row) > width:
-                malformed = True
-            elif header_ok:
-                row = _prepare_tabular_row(row, width, delimiter)
-                for position in unnamed_columns:
-                    value = row[position].strip()
-                    if value and (position != 0 or not re.fullmatch(r"[0-9]+", value)):
-                        unnamed_data = True
-                rows.append({raw_headers[i]: row[i] for i in named_columns})
-    except csv.Error:
-        reasons.append("Malformed delimited text")
-        alerts.update(f"content:{hit['pattern']}" for hit in find_injection_indicators(text))
-    if not header_ok:
-        reasons.append("Missing header or duplicate column names")
-    if malformed:
-        reasons.append("Data rows must match the header width")
-    if unnamed_data:
-        reasons.append("Unexpected data in an unnamed column")
-
-    numeric: dict[str, list[float | None]] = {}
-    units = {unit for header in headers if (unit := _extract_unit_literal(header))}
-    units.update(unit_literals.values())
-    for header in headers if header_ok else []:
+    table, alerts = parse_discovery_table(payload, path.suffix.lower())
+    headers, rows = table.headers, table.rows
+    reasons = list(table.issues)
+    numeric, dirty = numeric_measurement_columns(table)
+    if dirty:
+        reasons.append("A measurement column mixes numeric and invalid values")
+    units = set(table.profile.column_units.values())
+    for header in headers:
         normalized = header.casefold()
         if normalized in {"unit", "units", "单位"} or normalized.endswith(("_unit", "_units")):
             units.update(
@@ -127,16 +77,6 @@ def _inspect_staged(
                 if (value := row[header].strip()) not in VALID_MISSING_PLACEHOLDERS
                 and len(value) <= 64 and not find_injection_indicators(value)
             )
-        if normalized in _METADATA_COLUMNS or normalized.endswith(("_unit", "_units")):
-            continue
-        try:
-            values = validate_numeric_column_values(rows, header)
-        except FormatValidationError:
-            if any(_parse_float(row[header], VALID_MISSING_PLACEHOLDERS) is not None for row in rows):
-                reasons.append("A measurement column mixes numeric and invalid values")
-            continue
-        if any(value is not None for value in values):
-            numeric[header] = values
 
     if _MANIFEST_FILENAME.search(Path(original_name or path.name).stem) or (
         headers and not units and all(re.sub(r"[\s_-]+", "", h.casefold()) in _MANIFEST_COLUMNS for h in headers)
@@ -151,7 +91,7 @@ def _inspect_staged(
 
     x_column = next((h for h in numeric if _TEMP_COL_RE.search(h)), next(iter(numeric), ""))
     repeat_counts = count_measurements_by_x(numeric.get(x_column, []))
-    pairs = detect_hysteresis_pairs(headers) if header_ok else []
+    pairs = detect_hysteresis_pairs(headers)
     has_hysteresis = any(
         any(load is not None and unload is not None for load, unload in zip(
             numeric.get(pair.load_col, []), numeric.get(pair.unload_col, []),
@@ -165,9 +105,10 @@ def _inspect_staged(
         detected_units=sorted(units),
         has_repeat_groups=any(count >= 2 for count in repeat_counts.values()),
         has_hysteresis_pairs=has_hysteresis,
-        injection_alerts=sorted(alerts),
+        injection_alerts=alerts,
         is_suitable=not reasons and not alerts,
         rejection_reasons=list(dict.fromkeys(reasons)),
+        format_profile=table.profile,
     )
     experiment_type = "generic_physics"
     if report.is_suitable:

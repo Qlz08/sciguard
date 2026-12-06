@@ -18,11 +18,18 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from sciguard.discovery import DiscoveryPipeline, DiscoveryQuery, DiscoveryStatus, LocalDirectorySource, ZenodoSource
+from sciguard.discovery import (
+    DiscoveredDatasetManifest,
+    DiscoveryPipeline,
+    DiscoveryQuery,
+    DiscoveryStatus,
+    LocalDirectorySource,
+    ZenodoSource,
+)
 from sciguard.experiments import (
     detect_experiment_type,
     get_default_registry,
@@ -38,6 +45,7 @@ from sciguard.kernel.schemas import (
     FormatExportResult,
     FormatMappingPlan,
     Role,
+    SciGuardError,
     SecurityViolationError,
     SopStep,
     TaskRequest,
@@ -1564,6 +1572,76 @@ def _run_discover(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--catalog", type=Path, default=BENCHMARKS_DIR / "catalog.json")
+    parser.add_argument("--dataset-id", required=True, help="Exact ID of a VALIDATED manifest")
+    parser.add_argument("--output-dir", type=Path, default=OUTPUTS_DIR, help="Base directory for analysis results")
+    parser.add_argument("--experiment-date", metavar="YYYY-MM-DD")
+    parser.add_argument("--staging-dir", type=Path, help="Explicit root for payloads outside the catalog directory")
+    parser.add_argument("--prepare-only", action="store_true", help="Prepare and check the input before model execution")
+
+
+def _run_catalog_task(args: argparse.Namespace) -> int:
+    try:
+        experiment_date = None
+        if args.experiment_date is not None:
+            experiment_date = date.fromisoformat(args.experiment_date)
+            if experiment_date.isoformat() != args.experiment_date:
+                raise ValueError("--experiment-date must be YYYY-MM-DD")
+        catalog = args.catalog.absolute()
+        if catalog.resolve(strict=True) != catalog:
+            raise SecurityViolationError("Catalog must be a real file without parent traversal")
+        document = json.loads(catalog.read_text(encoding="utf-8-sig"))
+        if not isinstance(document, dict) or not isinstance(document.get("records"), list):
+            raise TypeError("Catalog has no records list")
+        matching = [
+            entry for entry in document["records"] if isinstance(entry, dict) and entry.get("dataset_id") == args.dataset_id
+        ]
+        if not matching:
+            raise ValueError(f"Dataset ID not found in catalog: {args.dataset_id}")
+        if len(matching) != 1:
+            raise ValueError(f"Ambiguous dataset ID in catalog: {args.dataset_id}")
+        manifest = DiscoveredDatasetManifest.model_validate(matching[0])
+        staging = args.staging_dir or (
+            BENCHMARKS_DIR / "staging" if catalog.parent == BENCHMARKS_DIR else catalog.parent
+        )
+        pipeline = DiscoveryPipeline(staging, catalog)
+        if pipeline.staging_dir == pipeline.staging_dir.parent:
+            raise SecurityViolationError("Staging directory cannot be a filesystem root")
+        prepared_root = (BENCHMARKS_DIR / "staging" if catalog.parent == BENCHMARKS_DIR else catalog.parent) / "prepared"
+        if ".." in args.output_dir.parts:
+            raise SecurityViolationError("Output directory must not contain parent traversal")
+        outputs = args.output_dir.absolute()
+        if manifest.status == DiscoveryStatus.VALIDATED and manifest.staged_path is not None:
+            raw = Path(manifest.staged_path)
+            if any(raw.is_relative_to(root.resolve()) for root in (outputs, OUTPUTS_DIR)):
+                raise SecurityViolationError("Writable output root would expose the raw discovery input")
+        request = pipeline.to_task_request(manifest, experiment_date, input_root=prepared_root)
+        read_roots = [Path(request.dataset_path).parent]
+        task_output = (outputs / request.task_id).resolve()
+        if any(task_output.is_relative_to(root) or root.is_relative_to(task_output) for root in read_roots):
+            raise SecurityViolationError("Task output overlaps the prepared input mount")
+        preparation = SciGuardEngine(extra_read_roots=read_roots, outputs_dir=outputs, prepare_only=True)
+        boundary = preparation.orchestrator.inspect_intake_boundaries(request)
+        if boundary["hard_blocked"] or boundary["clarification_questions"]:
+            raise ValueError("SOP-01 blocked discovery input: " + ", ".join(boundary["issues"]))
+
+        print(f"Ready | dataset={manifest.dataset_id!a} | task={request.task_id} | rows={boundary['row_count']}")
+        print(f"Canonical CSV: {request.dataset_path}")
+        print(f"Provenance: {request.manifest_path}")
+        if args.prepare_only:
+            return 0
+
+        engine = SciGuardEngine(extra_read_roots=read_roots, outputs_dir=outputs)
+        ui = WorkbenchUI(force_plain=args.plain)
+        result = run_task_with_live_tracker(ui, engine, request)
+        handle_human_in_the_loop(ui, engine, result)
+        return 0 if result.final_state == TaskState.COMPLETED else 1
+    except (OSError, SciGuardError, TypeError, ValueError, RuntimeError) as exc:
+        print(f"Run failed: {str(exc)!r}", file=sys.stderr)
+        return 1
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="SciGuard Interactive CLI Workbench")
     parser.add_argument(
@@ -1587,6 +1665,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--plain", action="store_true", help="Force pure-stdlib plain text UI fallback")
     subcommands = parser.add_subparsers(dest="command")
     _add_discover_arguments(subcommands.add_parser("discover", help="Discover and inspect public tabular datasets"))
+    _add_run_arguments(subcommands.add_parser("run", help="Prepare or analyze a validated catalog dataset"))
     return parser.parse_args(argv)
 
 
@@ -1594,6 +1673,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.command == "discover":
         return _run_discover(args)
+    if args.command == "run":
+        return _run_catalog_task(args)
     ui = WorkbenchUI(force_plain=args.plain)
     ui.banner()
 

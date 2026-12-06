@@ -47,7 +47,7 @@ class BaseAgent:
     def __init__(
         self,
         gateway: ToolGateway,
-        llm_client: LLMClient,
+        llm_client: LLMClient | None,
         skill_loader: SkillLoader | None = None,
     ) -> None:
         self.gateway = gateway

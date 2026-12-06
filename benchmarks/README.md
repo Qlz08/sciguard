@@ -33,6 +33,16 @@ Zenodo searches public metadata over HTTPS. A dry run fetches metadata, which ca
 
 The command exits with `0` for a completed search or catalog snapshot, including snapshots with rejection or quarantine decisions. It exits with `1` if discovery cannot complete the operation and `2` for invalid CLI options or configuration.
 
+## Prepare a validated dataset for analysis
+
+```sh
+sciguard run --catalog benchmarks/catalog.json --dataset-id '<dataset-id>' --prepare-only
+```
+
+Preparation verifies the raw SHA-256 and tokenizes the table using the shared discovery and intake parser. It writes a separate canonical CSV, derives missing record IDs and dates, and records the source dialect and both hashes in `provenance.json`. An explicit `--experiment-date YYYY-MM-DD` provides the task date. Otherwise the bridge uses a single date found in the table or the UTC discovery date.
+
+For the default catalog, prepared inputs go under `benchmarks/staging/prepared/`. For other catalogs they go in a sibling `prepared/` directory. Use `--staging-dir` when the catalog points to payloads outside its own directory. The engine grants read access to the canonical CSV's input directory, and mounts that directory read-only in Docker. `--output-dir` sets the base directory for analysis results. `--prepare-only` stops after local SOP-01 checks.
+
 ## Offline example
 
 ```python

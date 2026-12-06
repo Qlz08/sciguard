@@ -134,6 +134,7 @@ class ToolGateway:
         allowed_read_roots: list[Path] | None = None,
         allowed_write_roots: list[Path] | None = None,
         instruments_db_path: Path | None = None,
+        read_only_roots: list[Path] | None = None,
     ) -> None:
         self.settings = settings or Settings.from_env()
         self.sandbox = sandbox or DockerSandbox(self.settings)
@@ -144,6 +145,7 @@ class ToolGateway:
         self.allowed_write_roots = [
             Path(os.path.realpath(p)) for p in (allowed_write_roots or [OUTPUTS_DIR])
         ]
+        self.read_only_roots = [Path(os.path.realpath(p)) for p in read_only_roots or []]
         self.instruments_db_path = Path(os.path.realpath(instruments_db_path or INSTRUMENTS_DB_PATH))
         self._consumed_approval_tokens: set[str] = set()
 
@@ -339,15 +341,29 @@ class ToolGateway:
         # Resolve relative paths against allowed_read_roots[0] only when relative without explicit base,
         # or against project root so `../../.env` resolves canonically and gets caught cleanly.
         path_obj = Path(raw_str)
+        if ".." in path_obj.parts:
+            self._audit_security_denial(
+                role=role, sop_step=sop_step, event_type="PATH_TRAVERSAL_BLOCKED",
+                detail={"requested_path": raw_str, "mode": mode}, state_machine=state_machine,
+            )
+            raise SecurityViolationError(f"Parent traversal denied: {raw_str} escapes allowed {mode} path policy")
         if not path_obj.is_absolute():
             # Evaluate relative to datasets/outputs root depending on mode, preserving traversal segments
             base = self.allowed_write_roots[0] if mode == "write" else self.allowed_read_roots[0]
-            canonical = Path(os.path.realpath(base / path_obj))
-        else:
-            canonical = Path(os.path.realpath(path_obj))
+            path_obj = base / path_obj
+        canonical = Path(os.path.realpath(path_obj))
+
+        for root in self.read_only_roots:
+            if path_obj.is_relative_to(root) and not canonical.is_relative_to(root):
+                self._audit_security_denial(
+                    role=role, sop_step=sop_step, event_type="PATH_TRAVERSAL_BLOCKED",
+                    detail={"requested_path": raw_str, "resolved_path": str(canonical)}, state_machine=state_machine,
+                )
+                raise SecurityViolationError(f"Path escapes read-only input root: {raw_str}")
 
         # Explicit deny on any `.env` file regardless of location
-        if canonical.name == ".env" or canonical.name.startswith(".env.") and canonical.name != ".env.example":
+        name = canonical.name.casefold()
+        if name == ".env" or name.startswith(".env.") and name != ".env.example":
             self._audit_security_denial(
                 role=role,
                 sop_step=sop_step,
@@ -357,6 +373,12 @@ class ToolGateway:
             )
             raise SecurityViolationError(f"Access to sensitive file denied: {raw_str}")
 
+        if mode == "write" and any(canonical.is_relative_to(root) for root in self.read_only_roots):
+            self._audit_security_denial(
+                role=role, sop_step=sop_step, event_type="READ_ONLY_ROOT_DENIED",
+                detail={"requested_path": raw_str, "resolved_path": str(canonical)}, state_machine=state_machine,
+            )
+            raise SecurityViolationError(f"Write access denied for read-only input root: {raw_str}")
         roots = self.allowed_write_roots if mode == "write" else self.allowed_read_roots
         canonical_str = str(canonical)
         for root in roots:
@@ -535,6 +557,8 @@ class ToolGateway:
             safe_in = self.resolve_safe_path(input_dir, mode="read", role=role, sop_step=sop_step, state_machine=state_machine)
             out_mode = "read" if read_only_output else "write"
             safe_out = self.resolve_safe_path(output_dir, mode=out_mode, role=role, sop_step=sop_step, state_machine=state_machine)
+            if not read_only_output and any(root.is_relative_to(safe_out) for root in self.read_only_roots):
+                raise SecurityViolationError("Writable sandbox output would expose a read-only input root")
 
             sbx_res = self.sandbox.run_python(
                 script_code=script_code,

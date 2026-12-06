@@ -7,13 +7,14 @@ import io
 import math
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from itertools import chain, islice
 from pathlib import Path
 from typing import Any
 
 from ..kernel.gateway import ToolGateway
-from ..kernel.schemas import FormatValidationError, Lease, Role, SopStep
+from ..kernel.schemas import FormatValidationError, Lease, Role, SopStep, TabularFormatProfile
 from ..kernel.state_machine import TaskStateMachine
 from .bundle_tools import VALID_MISSING_PLACEHOLDERS, detect_hysteresis_pairs, validate_numeric_column_values
 from .metrology import normalize_unit_to_si
@@ -210,6 +211,113 @@ def _detect_unit_row(headers: list[str], preview: list[list[str]]) -> dict[str, 
     return units
 
 
+@dataclass(frozen=True)
+class MeasurementTable:
+    headers: list[str]
+    rows: list[dict[str, str]]
+    profile: TabularFormatProfile
+    issues: list[str]
+
+
+def parse_measurement_table(
+    payload: bytes,
+    suffix: str,
+    *,
+    scan: Callable[[str, str], None] | None = None,
+    line_range: tuple[int, int] | None = None,
+    delimiter_hint: str | None = None,
+) -> MeasurementTable:
+    """Decode one table and retain its observable dialect without altering the source."""
+    text, encoding = _decode_bytes(payload)
+    if line_range is not None:
+        start, end = line_range
+        text = "\n".join(text.splitlines()[start - 1:end])
+    delimiter = delimiter_hint or _detect_delimiter(text, preferred="\t" if suffix == ".tsv" else ",", whitespace=suffix == ".txt")
+    if scan is not None and delimiter == " ":
+        scan("cell", text)
+    reader = (row for row in _tabular_rows(io.StringIO(text, newline=""), delimiter) if any(c.strip() for c in row))
+    headers: list[str] = []
+    rows: list[dict[str, str]] = []
+    unit_row: dict[str, str] = {}
+    issues: list[str] = []
+    decimal_mark = "."
+    if encoding == "utf-8-replace" or "\x00" in text:
+        issues.append("Payload is not a supported text encoding")
+    try:
+        raw_headers = [cell.strip() for cell in next(reader, [])]
+        named = [(index, header) for index, header in enumerate(raw_headers) if header]
+        unnamed = [index for index, header in enumerate(raw_headers) if not header]
+        headers = [header for _, header in named]
+        header_ok = bool(headers) and len({header.casefold() for header in headers}) == len(headers)
+        if not header_ok:
+            issues.append("Missing header or duplicate column names")
+        if scan is not None:
+            for header in headers:
+                scan("header", header)
+        width = len(raw_headers)
+        preview = list(islice(reader, 4))
+        if header_ok:
+            unit_row = _detect_unit_row(raw_headers, [_prepare_tabular_row(row, width, delimiter) for row in preview])
+        wide = unnamed_data = False
+        for index, row in enumerate(chain(preview, reader)):
+            if scan is not None:
+                for cell in row:
+                    scan("cell", cell)
+            if index == 0 and unit_row:
+                continue
+            if len(row) > width:
+                wide = True
+                continue
+            if header_ok:
+                prepared = _prepare_tabular_row(row, width, delimiter)
+                for position, header in named:
+                    if position < len(row) and (
+                        header.casefold() in _METADATA_COLUMNS or header.casefold().endswith(("_unit", "_units"))
+                    ):
+                        prepared[position] = row[position]
+                for position in unnamed:
+                    value = prepared[position].strip()
+                    if value and (position != 0 or not re.fullmatch(r"[0-9]+", value)):
+                        unnamed_data = True
+                if delimiter != "," and any(position < len(row) and prepared[position] != row[position] for position, _ in named):
+                    decimal_mark = ","
+                rows.append({header: prepared[position] for position, header in named})
+        if wide:
+            issues.append("Data rows must match the header width")
+        if unnamed_data:
+            issues.append("Unexpected data in an unnamed column")
+    except csv.Error:
+        issues.append("Malformed delimited text")
+        if scan is not None:
+            scan("content", text)
+    profile = TabularFormatProfile(
+        delimiter=delimiter,
+        decimal_mark=decimal_mark,
+        encoding=encoding,
+        has_unit_row=bool(unit_row),
+        column_units={h: unit for h in headers if (unit := _extract_unit_literal(h) or unit_row.get(h))},
+        empty_columns=[h for h in headers if rows and all(not row[h].strip() for row in rows)],
+    )
+    return MeasurementTable(headers, rows, profile, issues)
+
+
+def numeric_measurement_columns(table: MeasurementTable) -> tuple[dict[str, list[float | None]], bool]:
+    """Return finite measurement columns and whether any mix numbers with invalid values."""
+    numeric: dict[str, list[float | None]] = {}
+    dirty = False
+    for header in table.headers:
+        normalized = header.casefold()
+        if normalized in _METADATA_COLUMNS or normalized.endswith(("_unit", "_units")):
+            continue
+        if not any(_parse_float(row[header], VALID_MISSING_PLACEHOLDERS) is not None for row in table.rows):
+            continue
+        try:
+            numeric[header] = validate_numeric_column_values(table.rows, header)
+        except FormatValidationError:
+            dirty = True
+    return numeric, dirty
+
+
 def count_measurements_by_x(values: Iterable[float | None]) -> dict[float, int]:
     """Count repeat measurements using the modeling probe's numeric tolerance."""
     return dict(Counter(round(value, 9) for value in values if value is not None))
@@ -353,27 +461,10 @@ def _probe_dataset_modeling_features_impl(
     if not safe_path.exists() or not safe_path.is_file():
         raise FileNotFoundError(f"Dataset not found for probe: {safe_path}")
 
-    raw_text, encoding = _decode_bytes(safe_path.read_bytes())
-    if line_range is not None:
-        s_line, e_line = int(line_range[0]), int(line_range[1])
-        all_lines = raw_text.splitlines()
-        raw_text = "\n".join(all_lines[s_line - 1 : e_line])
-    suffix = safe_path.suffix.lower()
-    delim = _detect_delimiter(raw_text, preferred="\t" if suffix == ".tsv" else ",", whitespace=suffix == ".txt")
-    reader = (
-        row for row in _tabular_rows(io.StringIO(raw_text, newline=""), delim) if any(cell.strip() for cell in row)
-    )
-    headers = next(reader, [])
-    width = len(headers)
-    preview = [_prepare_tabular_row(row, width, delim) for row in islice(reader, 4)]
-    unit_literals = _detect_unit_row(headers, preview)
-    if unit_literals:
-        preview.pop(0)
-    rows = []
-    for row in chain(preview, (_prepare_tabular_row(row, width, delim) for row in reader)):
-        if len(row) > width:
-            raise FormatValidationError("Data rows must match the header width")
-        rows.append(dict(zip(headers, row, strict=True)))
+    table = parse_measurement_table(safe_path.read_bytes(), safe_path.suffix.lower(), line_range=line_range)
+    if table.issues:
+        raise FormatValidationError("; ".join(table.issues))
+    headers, rows, profile = table.headers, table.rows, table.profile
     miss_set = set(missing_tokens) if missing_tokens is not None else set(DEFAULT_MISSING_TOKENS)
 
     # Detect hysteresis load/unload pairs before finalizing channels
@@ -421,7 +512,7 @@ def _probe_dataset_modeling_features_impl(
             (non_hyst_numeric or numeric_cols)[0],
         )
 
-    x_unit_literal = _extract_unit_literal(chosen_x) or unit_literals.get(chosen_x, "")
+    x_unit_literal = profile.column_units.get(chosen_x, "")
     if not x_unit_literal and "temp_unit" in headers:
         tu_vals = [str(r.get("temp_unit", "")).strip() for r in rows if str(r.get("temp_unit", "")).strip()]
         if tu_vals:
@@ -505,7 +596,7 @@ def _probe_dataset_modeling_features_impl(
         channels.append(
             {
                 "channel_name": ch,
-                "y_unit_literal": _extract_unit_literal(ch) or unit_literals.get(ch) or hyst_unit_by_mean.get(ch, ""),
+                "y_unit_literal": profile.column_units.get(ch) or hyst_unit_by_mean.get(ch, ""),
                 "valid_n": valid_n,
                 "missing_count": missing_count,
                 "min_val": round(min_v, 6),
@@ -527,8 +618,8 @@ def _probe_dataset_modeling_features_impl(
     return {
         "dataset_path": str(safe_path),
         "dataset_filename": safe_path.name,
-        "detected_encoding": encoding,
-        "detected_delimiter": delim,
+        "detected_encoding": profile.encoding,
+        "detected_delimiter": profile.delimiter,
         "total_rows": len(rows),
         "x_column": chosen_x,
         "x_unit_literal": x_unit_literal,

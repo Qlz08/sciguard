@@ -54,6 +54,12 @@ sciguard discover --source zenodo --query pendulum --domain mechanics --dry-run
 
 The first command uses bundled fixtures. The second queries Zenodo metadata and prints eligible records without staging files or writing a catalog. Use `sciguard discover --help` for options. Harvard Dataverse and OpenML remain scheduled for later phases.
 
+```sh
+sciguard run --catalog benchmarks/catalog.json --dataset-id '<dataset-id>' --prepare-only
+```
+
+Use the exact ID printed for a validated dataset. Preparation checks the raw checksum, writes a separate UTF-8 CSV with its provenance, then runs the deterministic SOP-01 checks. The command with `--prepare-only` needs no model credentials. Running without the flag starts the configured analysis workflow.
+
 ## Installation and offline tests
 
 Use Python 3.11 or later and Docker with Linux containers. Create and activate a virtual environment, then install SciGuard and its development dependencies.

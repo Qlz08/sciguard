@@ -17,6 +17,8 @@ from pydantic import (
     model_validator,
 )
 
+from ..kernel.schemas import TabularFormatProfile
+
 DEFAULT_EXTENSIONS = ("csv", "tsv", "txt")
 DEFAULT_LICENSES = ("CC-BY-4.0", "CC0-1.0", "MIT", "BSD-3-Clause")
 _LICENSE_IDS = {license_id.casefold(): license_id for license_id in DEFAULT_LICENSES}
@@ -85,6 +87,7 @@ class TabularSuitabilityReport(BaseModel):
     injection_alerts: list[str] = Field(default_factory=list)
     is_suitable: bool
     rejection_reasons: list[str] = Field(default_factory=list)
+    format_profile: TabularFormatProfile | None = None
 
 
 class DiscoveryStatus(StrEnum):

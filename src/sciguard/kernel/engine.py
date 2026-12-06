@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,7 @@ from .schemas import (
     Lease,
     ReworkOrder,
     Role,
+    SecurityViolationError,
     SopStep,
     TaskContract,
     TaskRequest,
@@ -105,21 +106,33 @@ class SciGuardEngine:
         outputs_dir: Path | None = None,
         logs_dir: Path | None = None,
         skill_version: str | None = None,
+        *,
+        extra_read_roots: Sequence[Path] | None = None,
+        prepare_only: bool = False,
     ) -> None:
         self.settings = settings or Settings.from_env()
         self.outputs_dir = outputs_dir or OUTPUTS_DIR
         self.logs_dir = logs_dir or LOGS_DIR
+        if gateway is not None and extra_read_roots:
+            raise ValueError("Supply extra_read_roots when constructing the engine gateway")
         if gateway is not None:
             self.gateway = gateway
         else:
-            read_roots = list(dict.fromkeys([DATASETS_DIR, RULES_DIR, OUTPUTS_DIR, DATA_DIR / "eval", self.outputs_dir]))
+            extra_roots = []
+            for path in extra_read_roots or ():
+                root = path.absolute()
+                if root == root.parent or root.resolve(strict=True) != root or not root.is_dir():
+                    raise SecurityViolationError("Extra read roots must be explicit real directories")
+                extra_roots.append(root)
+            read_roots = list(dict.fromkeys([DATASETS_DIR, RULES_DIR, OUTPUTS_DIR, DATA_DIR / "eval", self.outputs_dir, *extra_roots]))
             write_roots = list(dict.fromkeys([OUTPUTS_DIR, self.outputs_dir]))
             self.gateway = ToolGateway(
                 settings=self.settings,
                 allowed_read_roots=read_roots,
                 allowed_write_roots=write_roots,
+                read_only_roots=extra_roots,
             )
-        self.llm = llm_client or LLMClient(settings=self.settings)
+        self.llm = None if prepare_only else (llm_client or LLMClient(settings=self.settings))
         self.skills = SkillLoader(forced_version=skill_version)
 
         self.orchestrator = OrchestratorAgent(self.gateway, self.llm, self.skills)
@@ -191,9 +204,16 @@ class SciGuardEngine:
         on_step_hook: Callable[[SopStep, TaskStateMachine, CancelToken | None], None] | None = None,
     ) -> EngineResult:
         """Execute a TaskRequest through SOP-01..SOP-07 with full governance."""
+        if self.llm is None:
+            raise RuntimeError("Preparation-only engine cannot execute an analysis task")
         safe_task_id = validate_task_id(request.task_id)
         task_out_dir = resolve_safe_task_child(self.outputs_dir, safe_task_id, kind="task output dir")
         _ = resolve_safe_task_child(self.logs_dir, f"task_{safe_task_id}.jsonl", kind="task audit log")
+        if any(
+            task_out_dir.is_relative_to(root) or root.is_relative_to(task_out_dir)
+            for root in self.gateway.read_only_roots
+        ):
+            raise SecurityViolationError("Task output overlaps a read-only input root")
 
         dataset_path = Path(request.dataset_path)
         if not dataset_path.is_absolute():
@@ -218,6 +238,10 @@ class SciGuardEngine:
             request.metadata.get("expected_outcome")
             or ("PENDING_APPROVAL" if request.require_external_publish else "COMPLETED")
         )
+        provenance = {
+            key: request.metadata[key] for key in ("dataset_id", "source", "license", "raw_sha256", "normalized_sha256")
+            if key in request.metadata
+        }
         sm.audit.log(
             sop_step=SopStep.SOP_01_INTAKE,
             role=Role.L0_HUMAN,
@@ -232,6 +256,7 @@ class SciGuardEngine:
                 "experiment_date": request.experiment_date,
                 "skill_version": self.skills.get_active_version(),
                 "expected_outcome": expected_outcome,
+                **({"input_provenance": provenance} if provenance else {}),
             },
         )
 

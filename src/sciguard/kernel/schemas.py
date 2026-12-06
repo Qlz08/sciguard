@@ -149,6 +149,19 @@ class FormatValidationError(SciGuardError):
 # ---------------------------------------------------------------------------
 
 
+class TabularFormatProfile(BaseModel):
+    """Observed source dialect and units for a tabular dataset."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    delimiter: Literal[",", ";", "\t", " ", "|"]
+    decimal_mark: Literal[".", ","]
+    encoding: str
+    has_unit_row: bool
+    column_units: dict[str, str]
+    empty_columns: list[str]
+
+
 class TaskRequest(BaseModel):
     """Incoming task request submitted by L0 Human via CLI/API."""
 
