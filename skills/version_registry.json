@@ -1,12 +1,19 @@
 {
-  "active_version": "v1.0",
-  "stable_version": "v1.0",
-  "previous_stable_version": null,
+  "active_version": "v1.1-auto",
+  "stable_version": "v1.1-auto",
+  "previous_stable_version": "v1.0",
   "versions": {
     "v1.0": {
       "status": "STABLE",
       "description": "Initial stable SciGuard skill baseline",
       "updated_at": "2026-12-06T00:00:00+00:00"
+    },
+    "v1.1-auto": {
+      "status": "PROMOTED",
+      "candidate_role": "autonomous_proposal",
+      "promoted_at": "2026-12-06T14:50:06.096856+00:00",
+      "dev_pass_rate": 0.8333,
+      "holdout_pass_rate": 0.8333
     }
   }
 }
