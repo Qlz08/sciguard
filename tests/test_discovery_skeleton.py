@@ -24,7 +24,6 @@ from sciguard.discovery import (
     HarvardDataverseSource,
     LocalDirectorySource,
     OpenMLSource,
-    ZenodoSource,
     inspect_tabular_file,
 )
 from sciguard.kernel.config import BENCHMARKS_DIR, SAMPLE_DATASETS_DIR
@@ -289,7 +288,7 @@ def test_catalog_replace_failure_preserves_previous_snapshot(tmp_path: Path, mon
     assert list(tmp_path.glob("*.tmp")) == []
 
 
-@pytest.mark.parametrize("source_type", [ZenodoSource, HarvardDataverseSource, OpenMLSource])
+@pytest.mark.parametrize("source_type", [HarvardDataverseSource, OpenMLSource])
 def test_remote_source_is_an_offline_placeholder(tmp_path: Path, source_type: type[BaseDatasetSource]) -> None:
     source = source_type(timeout_sec=2, allowed_licenses=["MIT"])
     candidate = DatasetCandidate(

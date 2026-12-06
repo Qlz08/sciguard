@@ -45,9 +45,14 @@ The proposer can generate changes to a candidate skill version. A frozen promoti
 
 ## Open data discovery
 
-`sciguard.discovery` currently supports an offline local-directory adapter. It records a SHA-256 digest, checks table structure and numeric measurements, and quarantines prompt-injection indicators. Validated manifests can generate `TaskRequest` inputs for the analysis workflow. See the [benchmark admission protocol](benchmarks/README.md).
+`sciguard discover` searches local tables or public Zenodo dataset records. The Zenodo adapter needs no API key. It enforces the license and extension allowlists, streams each file with a size limit, and verifies the remote checksum when available. Both sources record SHA-256, check table structure and measurements, and quarantine prompt-injection indicators. A validated manifest can generate a `TaskRequest`. See the [benchmark admission protocol](benchmarks/README.md).
 
-The next phase adds Zenodo, Harvard Dataverse, and OpenML adapters with source-specific provenance. Curated and versioned benchmark cases can then feed development, frozen holdout, and canary evaluation. The current remote adapter interfaces raise `NotImplementedError`.
+```sh
+sciguard discover --query pendulum,clean
+sciguard discover --source zenodo --query pendulum --domain mechanics --dry-run
+```
+
+The first command uses bundled fixtures. The second queries Zenodo metadata and prints eligible records without staging files or writing a catalog. Use `sciguard discover --help` for options. Harvard Dataverse and OpenML remain scheduled for later phases.
 
 ## Installation and offline tests
 
@@ -65,7 +70,7 @@ On POSIX systems, activate the environment with `source .venv/bin/activate`. Ins
 docker build -t sciguard-sandbox:v1 -f docker/Dockerfile.sandbox .
 ```
 
-With Docker running and the image already available locally, run the full suite. The suite needs no LLM credentials and the Docker tests use local containers with networking disabled.
+With Docker running and the image already available locally, run the full suite. The suite needs no LLM credentials. Zenodo tests inject offline HTTP responses, and Docker tests use local containers with networking disabled.
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v

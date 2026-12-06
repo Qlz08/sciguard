@@ -1,4 +1,4 @@
-"""Offline dataset discovery and benchmark admission."""
+"""Dataset discovery and benchmark admission."""
 
 from .inspector import inspect_tabular_file
 from .pipeline import DiscoveryPipeline

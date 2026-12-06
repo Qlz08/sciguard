@@ -20,6 +20,19 @@ The benchmark directory holds offline fixtures and the JSON Schema for an indivi
 
 The pipeline writes a SHA-256 digest for each inspected payload. Only a validated manifest can produce a task request, and conversion verifies the staged bytes against the digest. The conversion creates a request without running it. During analysis, the host may parse the file as untrusted data, and the hardened Docker container receives the payload as read-only input. Keep the staging directory writable only by the discovery operator. If a date is omitted, the request uses the manifest's UTC discovery date. Supply the measurement date when it is available.
 
+## Discovery CLI
+
+```sh
+sciguard discover --source local --dir benchmarks/sample_datasets --query pendulum,clean
+sciguard discover --source zenodo --query "simple pendulum" --domain mechanics --max-results 5 --dry-run
+```
+
+Use `--local-license` to declare the license of a custom local directory. A single `--license` value can supply the declaration and restrict the allowlist to that value. The bundled fixtures declare MIT. Use `--license` repeatedly or give it a comma-separated allowlist.
+
+Zenodo searches public metadata over HTTPS. A dry run fetches metadata, which can include file listings, and leaves both the staging directory and catalog untouched. A regular run defaults to `benchmarks/staging/` and `benchmarks/catalog.json`. `--max-results` caps source records. A Zenodo record can produce multiple manifests, each with its own staged input directory. If any download in a record fails, the adapter discards the unpublished batch. The adapter checks Zenodo's declared size and checksum when supplied, enforces the byte cap while streaming, and records file-level SHA-256 values.
+
+The command exits with `0` for a completed search or catalog snapshot, including snapshots with rejection or quarantine decisions. It exits with `1` if discovery cannot complete the operation and `2` for invalid CLI options or configuration.
+
 ## Offline example
 
 ```python
@@ -46,7 +59,7 @@ The example stages a single payload in its own directory. When submitting the re
 
 ## Benchmark evaluation roadmap
 
-1. Implement opt-in public-repository adapters with bounded fetches, source attribution, and license verification.
+1. Extend the Zenodo workflow to Harvard Dataverse and OpenML with source attribution and license verification.
 2. Curate validated payloads into versioned cases with units, reference outcomes, and checksum-pinned provenance. Review quarantined and rejected examples for security regression coverage.
 3. Use development cases to tune candidate skills. Freeze the holdout fixtures and score admission, numerical accuracy, uncertainty reporting, and isolation at promotion time.
 4. Use canary telemetry to detect regressions. Route newly verified regressions into future benchmark versions while preserving the frozen promotion set.

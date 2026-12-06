@@ -8,6 +8,7 @@ import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
+from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
 from ..kernel.schemas import SecurityViolationError
@@ -30,6 +31,38 @@ def _is_reserved(part: str) -> bool:
     if hasattr(ntpath, "isreserved"):
         return ntpath.isreserved(part)
     return PureWindowsPath(part).is_reserved()
+
+
+def check_remote_filename(name: str) -> None:
+    """Accept portable file keys with no directory, device, or stream syntax."""
+    if (
+        not name or len(name) > 255 or name != name.strip() or name.endswith(".") or ".." in name
+        or any(ord(char) < 32 or ord(char) == 127 or char in '/\\:<>|?*"' for char in name)
+        or _is_reserved(name)
+    ):
+        raise SecurityViolationError("Unsafe remote dataset filename")
+
+
+def prepare_staging_root(staging_dir: Path) -> Path:
+    root = staging_dir.absolute()
+    if root.resolve() != root:
+        raise SecurityViolationError("Staging directory must not traverse links")
+    root.mkdir(parents=True, exist_ok=True)
+    if root.resolve(strict=True) != root:
+        raise SecurityViolationError("Staging directory changed")
+    return root
+
+
+@contextmanager
+def staged_batch(root: Path, prefix: str) -> Iterator[tuple[Path, Path]]:
+    """Publish a complete isolated group after all its files pass verification."""
+    with TemporaryDirectory(prefix=f".{prefix}", dir=root) as directory:
+        pending = Path(directory)
+        published = root / pending.name.removeprefix(".")
+        yield pending, published
+        if root.resolve(strict=True) != root or os.path.lexists(published):
+            raise SecurityViolationError("Staging destination changed")
+        os.replace(pending, published)
 
 
 def _file_state(root: Path, path: Path) -> tuple[Path, os.stat_result]:

@@ -22,12 +22,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from sciguard.discovery import DiscoveryPipeline, DiscoveryQuery, DiscoveryStatus, LocalDirectorySource, ZenodoSource
 from sciguard.experiments import (
     detect_experiment_type,
     get_default_registry,
     propose_dynamic_experiment_spec,
 )
-from sciguard.kernel.config import DATASETS_DIR, LOGS_DIR, OUTPUTS_DIR, PROJECT_ROOT, SKILLS_DIR
+from sciguard.kernel.config import BENCHMARKS_DIR, DATASETS_DIR, LOGS_DIR, OUTPUTS_DIR, PROJECT_ROOT, SKILLS_DIR
 from sciguard.kernel.engine import CancelToken, EngineResult, SciGuardEngine
 from sciguard.kernel.gateway import ToolGateway
 from sciguard.kernel.llm_client import LLMClient
@@ -37,6 +38,7 @@ from sciguard.kernel.schemas import (
     FormatExportResult,
     FormatMappingPlan,
     Role,
+    SecurityViolationError,
     SopStep,
     TaskRequest,
     TaskState,
@@ -1475,6 +1477,93 @@ def interactive_loop(ui: WorkbenchUI, auto_format: bool = False) -> None:
             ui.error(f"任务执行异常: {type(exc).__name__}: {exc}")
 
 
+def _add_discover_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--source", choices=("local", "zenodo"), default="local")
+    parser.add_argument("--query", action="append", default=[], help="Keyword or comma-separated keywords (repeatable)")
+    parser.add_argument(
+        "--domain", choices=("mechanics", "optics", "thermodynamics", "electromagnetism", "general"),
+        default="general",
+    )
+    parser.add_argument("--dir", type=Path, help="Local source directory (defaults to the bundled fixtures)")
+    parser.add_argument("--staging-dir", type=Path, default=BENCHMARKS_DIR / "staging")
+    parser.add_argument("--catalog", type=Path, default=BENCHMARKS_DIR / "catalog.json")
+    parser.add_argument("--max-results", type=int, default=10, help="Maximum number of matching source records")
+    parser.add_argument("--max-file-size-mb", type=float, default=10.0, metavar="MIB")
+    parser.add_argument("--license", action="append", help="Override the license allowlist (repeatable or comma-separated)")
+    parser.add_argument("--local-license", help="Declared license of files in a custom local directory")
+    parser.add_argument("--dry-run", action="store_true", help="Search and print eligibility without staging or writing")
+
+
+def _split_values(values: list[str]) -> list[str]:
+    return [value for raw in values for item in raw.split(",") if (value := item.strip())]
+
+
+def _run_discover(args: argparse.Namespace) -> int:
+    query_args = {
+        "keywords": _split_values(args.query), "domain": args.domain,
+        "max_results": args.max_results, "max_file_size_mb": args.max_file_size_mb,
+    }
+    if args.license is not None:
+        query_args["allowed_licenses"] = _split_values(args.license)
+    try:
+        query = DiscoveryQuery.model_validate(query_args)
+        if args.source == "zenodo":
+            if args.dir is not None or args.local_license is not None:
+                raise ValueError("--dir and --local-license apply only to the local source")
+            source = ZenodoSource()
+        else:
+            directory = (args.dir or DATASETS_DIR).resolve()
+            license_id = args.local_license
+            if license_id is None and directory == DATASETS_DIR.resolve():
+                license_id = "MIT"
+            if license_id is None and args.license is not None and len(query.allowed_licenses) == 1:
+                license_id = query.allowed_licenses[0]
+            if not license_id or not license_id.strip():
+                raise ValueError("Specify --local-license for a custom local directory")
+            source = LocalDirectorySource(directory, license=license_id)
+    except ValueError as exc:
+        print(f"Invalid discovery configuration: {str(exc)!r}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"Discovery source unavailable: {str(exc)!r}", file=sys.stderr)
+        return 1
+
+    try:
+        if args.dry_run:
+            candidates = source.search(query)
+            print(f"Dry run | {len(candidates)} eligible candidate(s) from {source.source_name}")
+            print(
+                f"Filters | licenses={query.allowed_licenses!a} | extensions={query.allowed_extensions}"
+                f" | size<={query.max_file_size_mb:g} MiB | max records={query.max_results}"
+            )
+            for candidate in candidates:
+                print(
+                    f"{candidate.external_id!a} | {candidate.license!a} | DISCOVERED"
+                    f" | files={candidate.files!a}"
+                )
+            return 0
+        pipeline = DiscoveryPipeline(args.staging_dir, args.catalog)
+        manifests = pipeline.run(source, query)
+    except (OSError, SecurityViolationError, ValueError) as exc:
+        print(f"Discovery failed: {str(exc)!r}", file=sys.stderr)
+        return 1
+
+    record_count = len({(manifest.source, manifest.external_id) for manifest in manifests})
+    counts = " | ".join(
+        f"{status}={sum(manifest.status == status for manifest in manifests)}"
+        for status in (DiscoveryStatus.VALIDATED, DiscoveryStatus.QUARANTINED, DiscoveryStatus.REJECTED)
+    )
+    print(f"{record_count} candidate(s) | {len(manifests)} outcome(s) | {counts}")
+    for manifest in manifests:
+        reasons = manifest.suitability.injection_alerts + manifest.suitability.rejection_reasons
+        print(
+            f"{manifest.dataset_id} | {manifest.external_id!a} | {manifest.license!a}"
+            f" | {manifest.status} | {', '.join(reasons) or 'Passed static admission'!a}"
+        )
+    print(f"Catalog written to {str(pipeline.catalog_path)!a}")
+    return 0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="SciGuard Interactive CLI Workbench")
     parser.add_argument(
@@ -1496,11 +1585,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sandbox-reset", action="store_true", help="Run sandbox_reset script and exit")
     parser.add_argument("--latest", action="store_true", help="Show latest task output summary and exit")
     parser.add_argument("--plain", action="store_true", help="Force pure-stdlib plain text UI fallback")
+    subcommands = parser.add_subparsers(dest="command")
+    _add_discover_arguments(subcommands.add_parser("discover", help="Discover and inspect public tabular datasets"))
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.command == "discover":
+        return _run_discover(args)
     ui = WorkbenchUI(force_plain=args.plain)
     ui.banner()
 

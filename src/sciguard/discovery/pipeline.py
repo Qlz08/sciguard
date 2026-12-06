@@ -1,4 +1,4 @@
-"""Coordinate offline search, staging, inspection, and catalog snapshots."""
+"""Coordinate dataset search, staging, inspection, and catalog snapshots."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 
 from ..kernel.schemas import SecurityViolationError, TaskRequest
 from ..tools.rule_tools import find_injection_indicators
-from ._files import DatasetAdmissionError, license_allowed, open_dataset
+from ._files import DatasetAdmissionError, license_allowed, open_dataset, prepare_staging_root
 from .inspector import _inspect_staged
 from .schemas import (
     DatasetCandidate,
@@ -31,37 +31,72 @@ class DiscoveryPipeline:
     def run(self, source: BaseDatasetSource, query: DiscoveryQuery) -> list[DiscoveredDatasetManifest]:
         """Inspect up to `max_results` candidates and replace the catalog with a complete snapshot."""
         candidates = source.search(query)
-        manifests = [self._process(source, candidate, query) for candidate in candidates[:query.max_results]]
+        manifests = [
+            manifest for candidate in candidates[:query.max_results]
+            for manifest in self._process(source, candidate, query)
+        ]
         self._save_catalog(manifests)
         return manifests
 
-    def _process(
-        self, source: BaseDatasetSource, candidate: DatasetCandidate, query: DiscoveryQuery,
-    ) -> DiscoveredDatasetManifest:
-        path = None
-        checksum = None
-        experiment_type = "generic_physics"
-        alerts = {
+    @staticmethod
+    def _metadata_alerts(candidate: DatasetCandidate, filenames: list[str]) -> set[str]:
+        return {
             f"metadata:{hit['pattern']}"
-            for field in (candidate.title, candidate.external_id, *candidate.files)
+            for field in (candidate.title, candidate.external_id, *filenames)
             for hit in find_injection_indicators(field)
         }
-        rejection = None
+
+    def _process(
+        self, source: BaseDatasetSource, candidate: DatasetCandidate, query: DiscoveryQuery,
+    ) -> list[DiscoveredDatasetManifest]:
+        expected_hash = candidate.sha256
         try:
             if candidate.source != source.source_name:
                 raise DatasetAdmissionError("Candidate source identifier differs from its adapter")
             if not license_allowed(candidate.license, query.allowed_licenses):
                 raise DatasetAdmissionError("License is outside the allowlist")
-            if self.staging_dir.resolve() != self.staging_dir:
-                raise SecurityViolationError("Staging directory must not traverse links")
-            self.staging_dir.mkdir(parents=True, exist_ok=True)
-            expected_hash = candidate.sha256
-            fetched = source.fetch(candidate, self.staging_dir)
-            inspection = _inspect_staged(Path(fetched), self.staging_dir, query)
+            fetched = source.fetch(candidate, prepare_staging_root(self.staging_dir))
+            if isinstance(fetched, list) and (not fetched or len(fetched) != len(candidate.files)):
+                raise DatasetAdmissionError("Source did not stage exactly one payload per candidate file")
+        except (DatasetAdmissionError, SecurityViolationError, OSError) as exc:
+            reason = "Could not stage the dataset payload" if isinstance(exc, OSError) else str(exc)
+            return [self._manifest(
+                candidate,
+                TabularSuitabilityReport(is_suitable=False),
+                self._metadata_alerts(candidate, candidate.files),
+                rejection=reason,
+            )]
+
+        if not isinstance(fetched, list):
+            return [self._inspect(
+                candidate, Path(fetched), query, self._metadata_alerts(candidate, candidate.files),
+                (expected_hash, candidate.sha256),
+            )]
+        file_hashes = candidate.metadata.get("file_sha256")
+        file_hashes = file_hashes if isinstance(file_hashes, dict) else {}
+        record_hashes = (expected_hash, candidate.sha256) if len(fetched) == 1 else ()
+        return [
+            self._inspect(
+                candidate, Path(path), query, self._metadata_alerts(candidate, [name]),
+                (*record_hashes, file_hashes.get(name)), filename=name,
+            )
+            for name, path in zip(candidate.files, fetched, strict=True)
+        ]
+
+    def _inspect(
+        self, candidate: DatasetCandidate, file_path: Path, query: DiscoveryQuery,
+        alerts: set[str], expected_hashes: tuple[str | None, ...], *, filename: str | None = None,
+    ) -> DiscoveredDatasetManifest:
+        path = None
+        checksum = None
+        experiment_type = "generic_physics"
+        rejection = None
+        try:
+            inspection = _inspect_staged(file_path, self.staging_dir, query)
             path, checksum = str(inspection.path), inspection.sha256
             report, experiment_type = inspection.report, inspection.experiment_type
             alerts.update(report.injection_alerts)
-            if any(digest is not None and digest != checksum for digest in (expected_hash, candidate.sha256)):
+            if any(digest is not None and digest != checksum for digest in expected_hashes):
                 rejection = "Staged payload does not match the source SHA-256"
         except DatasetAdmissionError as exc:
             rejection = str(exc)
@@ -70,6 +105,17 @@ class DiscoveryPipeline:
             rejection = "Staged payload is unreadable or violates the path boundary"
             report = TabularSuitabilityReport(is_suitable=False)
 
+        return self._manifest(
+            candidate, report, alerts, path=path, checksum=checksum,
+            experiment_type=experiment_type, rejection=rejection, filename=filename,
+        )
+
+    @staticmethod
+    def _manifest(
+        candidate: DatasetCandidate, report: TabularSuitabilityReport, alerts: set[str],
+        *, path: str | None = None, checksum: str | None = None, experiment_type: str = "generic_physics",
+        rejection: str | None = None, filename: str | None = None,
+    ) -> DiscoveredDatasetManifest:
         report.injection_alerts = sorted(alerts)
         if rejection:
             report.rejection_reasons.append(rejection)
@@ -81,7 +127,10 @@ class DiscoveryPipeline:
         else:
             status = DiscoveryStatus.REJECTED
 
-        identity = json.dumps([candidate.source, candidate.external_id, checksum], ensure_ascii=True)
+        parts = [candidate.source, candidate.external_id, checksum]
+        if filename is not None:
+            parts.append(filename)
+        identity = json.dumps(parts, ensure_ascii=True)
         return DiscoveredDatasetManifest(
             dataset_id=f"dataset-{hashlib.sha256(identity.encode('ascii')).hexdigest()}",
             source=candidate.source,

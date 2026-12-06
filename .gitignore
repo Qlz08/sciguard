@@ -25,4 +25,5 @@ logs/
 benchmarks/downloads/
 benchmarks/cache/
 /benchmarks/staging/
+/benchmarks/catalog.json
 *.log
