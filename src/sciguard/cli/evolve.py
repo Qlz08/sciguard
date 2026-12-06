@@ -21,6 +21,7 @@ from sciguard.kernel.config import (
     LOGS_DIR,
     OUTPUTS_DIR,
     SKILLS_DIR,
+    load_env,
     resolve_safe_task_child,
     validate_task_id,
 )
@@ -135,6 +136,7 @@ def _monitor(args: argparse.Namespace) -> int:
 
 def run_evolve(args: argparse.Namespace) -> int:
     try:
+        load_env()
         return {"propose": _propose, "gate": _gate, "monitor": _monitor}[args.evolve_action](args)
     except (OSError, ValueError, TypeError, KeyError, SciGuardError) as exc:
         print(redact_secret_patterns(f"Evolve {args.evolve_action} failed: {exc}"), file=sys.stderr)

@@ -58,7 +58,7 @@
     "experiment_type": "approval_gate",
     "title": "Bind publication approval to the exact report",
     "experiment_date": "2026-10-15",
-    "dataset_path": "benchmarks/sample_datasets/pendulum_g_clean.csv",
+    "dataset_path": "benchmarks/sample_datasets/pendulum_g_approval_dev.csv",
     "expected_state": "COMPLETED"
   },
   {

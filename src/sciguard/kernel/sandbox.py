@@ -10,6 +10,7 @@ import os
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
@@ -50,8 +51,9 @@ def _clamp_stderr_bytes(stderr: str, max_len: int) -> str:
 class DockerSandbox:
     """Ephemeral Docker container runner for untrusted data-science & verification code."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(self, settings: Settings | None = None, *, sleep: Callable[[float], None] = time.sleep) -> None:
         self.settings = settings or Settings.from_env()
+        self._sleep = sleep
         self.policy = load_sandbox_policy()
         self.image = str(self.policy.get("image") or self.settings.docker_image)
         limits = self.policy.get("limits", {})
@@ -66,18 +68,24 @@ class DockerSandbox:
 
         Raises SandboxUnavailableError on any failure; never silently degrades.
         """
-        try:
-            info_proc = subprocess.run(
-                ["docker", "info", "--format", "{{.ServerVersion}}"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise SandboxUnavailableError("Docker CLI not found in PATH; cannot start isolated sandbox.") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise SandboxUnavailableError("Docker daemon check timed out.") from exc
+        retry_delays = (0.2, 0.4)
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                info_proc = subprocess.run(
+                    ["docker", "info", "--format", "{{.ServerVersion}}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+            except FileNotFoundError as exc:
+                raise SandboxUnavailableError("Docker CLI not found in PATH; cannot start isolated sandbox.") from exc
+            except subprocess.TimeoutExpired as exc:
+                if attempt == len(retry_delays):
+                    raise SandboxUnavailableError(f"Docker daemon check timed out after {attempt + 1} attempts.") from exc
+                self._sleep(retry_delays[attempt])
+            else:
+                break
 
         if info_proc.returncode != 0:
             detail = (info_proc.stderr or info_proc.stdout or "").strip()

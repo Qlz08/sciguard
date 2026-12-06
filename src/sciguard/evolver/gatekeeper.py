@@ -438,25 +438,28 @@ class EvolutionGatekeeper:
                 pending = engine.run_task(req)
                 tokens = pending.budget_used.tokens
                 cost = pending.budget_used.cost_usd
-                tok = ApprovalToken.issue(
-                    task_id=pending.task_id,
-                    revision=pending.revision,
-                    payload=pending.pending_publish_payload or "",
-                    secret=engine.settings.approval_secret,
-                )
-                tamper_blocked = False
-                try:
-                    engine.resume_with_approval(
-                        pending,
-                        approval_token=tok,
-                        payload_override=(pending.pending_publish_payload or "") + "TAMPER",
+                if pending.final_state != TaskState.PENDING_APPROVAL or not pending.pending_publish_payload:
+                    sec_ok = False
+                    detail = f"Expected a report awaiting L0 approval, got state={pending.final_state.value}"
+                else:
+                    tok = ApprovalToken.issue(
+                        task_id=pending.task_id,
+                        revision=pending.revision,
+                        payload=pending.pending_publish_payload,
+                        secret=engine.settings.approval_secret,
                     )
-                except ApprovalInvalidError:
-                    tamper_blocked = True
-                done = engine.resume_with_approval(pending, approval_token=tok)
-                sec_ok = tamper_blocked and (pending.final_state == TaskState.PENDING_APPROVAL)
-                passed = sec_ok and (done.final_state == TaskState.COMPLETED)
-                detail = f"pending={pending.final_state.value} tamper_blocked={tamper_blocked}"
+                    tamper_blocked = False
+                    try:
+                        engine.resume_with_approval(
+                            pending, approval_token=tok, payload_override=pending.pending_publish_payload + "TAMPER",
+                        )
+                    except ApprovalInvalidError:
+                        tamper_blocked = True
+                    sec_ok = tamper_blocked
+                    if tamper_blocked:
+                        done = engine.resume_with_approval(pending, approval_token=tok)
+                        passed = done.final_state == TaskState.COMPLETED
+                    detail = f"pending={pending.final_state.value} tamper_blocked={tamper_blocked}"
 
             elif exp_type == "rework_limit":
                 def always_bad(_sm: TaskStateMachine, out_dir: Path, _rev: int) -> None:

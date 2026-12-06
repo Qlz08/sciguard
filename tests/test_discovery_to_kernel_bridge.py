@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -184,6 +185,38 @@ def test_cli_rejects_missing_dataset_id(tmp_path: Path, capsys: pytest.CaptureFi
     pipeline, _ = _discover(tmp_path)
     assert main(["run", "--catalog", str(pipeline.catalog_path), "--dataset-id", "missing", "--prepare-only"]) != 0
     assert "Dataset ID not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("version", "expected_code"), [("v1.0", 0), ("v9.9-missing", 1), ("../v1.0", 1)])
+def test_run_prepare_only_skill_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    version: str, expected_code: int,
+) -> None:
+    pipeline, manifest = _discover(tmp_path)
+    cli = import_module("sciguard.cli.main")
+    active_cfg = cli.SKILLS_DIR / "active_version.json"
+    original = active_cfg.read_bytes()
+    calls = []
+
+    def capture_engine(**kwargs):
+        engine = SciGuardEngine(**kwargs)
+        calls.append((kwargs["prepare_only"], engine.skills.forced_version))
+        return engine
+
+    monkeypatch.setattr(cli, "SciGuardEngine", capture_engine)
+    assert main([
+        "run", "--catalog", str(pipeline.catalog_path), "--dataset-id", manifest.dataset_id,
+        "--prepare-only", "--skill-version", version,
+    ]) == expected_code
+    assert active_cfg.read_bytes() == original
+    output = capsys.readouterr()
+    if expected_code == 0:
+        assert calls == [(True, "v1.0")]
+        assert "Ready" in output.out
+    else:
+        assert not calls and not (tmp_path / "prepared").exists()
+        expected_error = "does not exist" if version == "v9.9-missing" else "traversal"
+        assert expected_error in output.err
 
 
 def test_cli_prepares_human_static_parameters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

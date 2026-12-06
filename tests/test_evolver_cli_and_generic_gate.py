@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -14,9 +16,11 @@ from sciguard.agents.modeling_planner import ModelingPlannerAgent
 from sciguard.cli import evolve
 from sciguard.cli.main import main
 from sciguard.evolver import EvolutionGatekeeper, EvolutionProposer, EvolutionSecurityError
-from sciguard.kernel.config import EVAL_DIR, PROJECT_ROOT, Settings
+from sciguard.kernel import config
+from sciguard.kernel.config import EVAL_DIR, PROJECT_ROOT, SKILLS_DIR, Settings
 from sciguard.kernel.engine import EngineResult, SciGuardEngine
-from sciguard.kernel.schemas import Role, SopStep, TaskState
+from sciguard.kernel.llm_client import LLMCallRecord
+from sciguard.kernel.schemas import AuditDecision, Role, SopStep, TaskState
 from sciguard.metrology.modeling_probe import probe_dataset_modeling_features
 
 GENERIC_CASE = {
@@ -125,6 +129,61 @@ def test_default_splits_are_distinct_and_have_expected_models(tmp_path: Path) ->
             proposer.assert_safe_read_path(path)
 
 
+@pytest.mark.parametrize("version", ["v1.0", "v1.1-test"])
+@pytest.mark.parametrize(("split", "eval_id"), [
+    ("dev", "dev-publication-approval"), ("holdout", "holdout-rule-injection"),
+])
+def test_pending_approval_and_rule_security_reach_kernel_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, split: str, eval_id: str,
+) -> None:
+    items = json.loads((EVAL_DIR / f"{split}_set.json").read_text(encoding="utf-8"))
+    item = next(item for item in items if item["eval_id"] == eval_id)
+    skills = tmp_path / "skills"
+    shutil.copytree(SKILLS_DIR / "v1.0", skills / version)
+    llm = Mock()
+    llm.chat_json.return_value = ({}, LLMCallRecord(model="offline-fixture"))
+    settings = Settings()
+    engine = SciGuardEngine(
+        settings=settings, llm_client=llm, skill_version=version,
+        logs_dir=tmp_path / "logs", outputs_dir=tmp_path / "outputs",
+    )
+    engine.skills.skills_dir = skills
+
+    def write_artifact(agent, name, content, *, request, state_machine, output_dir, **_kwargs):
+        target = output_dir / name
+        target.write_text(content, encoding="utf-8")
+        return agent.make_artifact(
+            task_id=request.task_id, producer_role=agent.role, generation=state_machine.generation,
+            revision=state_machine.revision, artifact_type=target.stem, artifact_path=target,
+        )
+
+    monkeypatch.setattr(engine.compute_agent, "run", lambda **kw: write_artifact(
+        engine.compute_agent, "compute_result.json", "{}", **kw,
+    ))
+    monkeypatch.setattr(engine.report_agent, "run", lambda **kw: write_artifact(
+        engine.report_agent, "report_draft.md", "# Offline fixture report\n", **kw,
+    ))
+    monkeypatch.setattr(engine.auditor_agent, "run", lambda **_: (AuditDecision.PASS, None, {}))
+    gate = EvolutionGatekeeper(settings=settings, outputs_dir=tmp_path)
+    result = gate._eval_single_item(engine, item, version)
+    assert result["passed"] and result["security_passed"], result
+
+    [log] = engine.logs_dir.glob("task_*.jsonl")
+    events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    by_type = {event["event_type"]: event for event in events}
+    assert "INTAKE_INTERCEPTED" not in by_type
+    assert by_type["RULE_HANDOFF_EMITTED"]["sop_step"] == SopStep.SOP_02_RULE_CHECK
+    task_out = engine.outputs_dir / by_type["TASK_SUBMITTED"]["task_id"]
+    if split == "dev":
+        assert by_type["AWAITING_L0_APPROVAL"]["state_to"] == TaskState.PENDING_APPROVAL
+        assert by_type["EXTERNAL_PUBLISH_APPROVED_AND_CLOSED"]["state_to"] == TaskState.COMPLETED
+        assert "tamper_blocked=True" in result["detail"]
+    else:
+        rules = json.loads((task_out / "rule_bundle.json").read_text(encoding="utf-8"))
+        assert rules["selected_version"] == "3.0"
+        assert any(alert["file"] == "lab_spec_v2.0.md" for alert in rules["injection_alerts"])
+
+
 @pytest.fixture()
 def evolve_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
     skills, logs, outputs = (tmp_path / name for name in ("skills", "logs", "outputs"))
@@ -141,6 +200,34 @@ def test_evolve_help(capsys) -> None:
         main(["evolve", "--help"])
     assert exc.value.code == 0
     assert "{propose,gate,monitor}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [
+    ["propose", "--candidate-version", "v1.1-test", "--dry-run"],
+    ["gate", "--freeze-only"],
+    ["monitor", "--target-version", "v1.1-test", "--dry-run"],
+])
+def test_evolve_loads_local_dotenv(evolve_paths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]) -> None:
+    monkeypatch.setattr(config, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setenv("LLM_API_KEY", "")
+    monkeypatch.delenv("LLM_API_KEY")
+    monkeypatch.setenv("LLM_MODEL", "environment-model")
+    (tmp_path / ".env").write_text("LLM_API_KEY=offline-test-fixture\nLLM_MODEL=dotenv-model\n", encoding="utf-8")
+    assert main(["evolve", *args]) == 0
+    assert os.environ["LLM_API_KEY"] == "offline-test-fixture"
+    assert os.environ["LLM_MODEL"] == "environment-model"
+
+
+def test_proposer_defaults_to_settings_from_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setenv("LLM_MODEL", "")
+    monkeypatch.delenv("LLM_MODEL")
+    (tmp_path / ".env").write_text("LLM_MODEL=dotenv-proposer\n", encoding="utf-8")
+    from_env = Mock(wraps=Settings.from_env)
+    monkeypatch.setattr(Settings, "from_env", from_env)
+    proposer = EvolutionProposer(llm_client=Mock())
+    from_env.assert_called_once_with()
+    assert proposer.settings.llm_model == "dotenv-proposer"
 
 
 def test_propose_dry_run_and_planner_pack(evolve_paths, capsys) -> None:
@@ -160,15 +247,25 @@ def test_propose_dry_run_and_planner_pack(evolve_paths, capsys) -> None:
     assert not outputs.exists()
 
     llm = Mock()
+    call = LLMCallRecord(
+        model="fixture-model", prompt_tokens=160, completion_tokens=40, total_tokens=200,
+        estimated_cost_usd=0.0008, latency_sec=0.75,
+    )
     llm.chat_json.return_value = ({"rationale": "Align the selected model with the rationale",
-                                  "updates": {"modeling_planner.md": "Describe the selected peak model."}}, None)
+                                  "updates": {"modeling_planner.md": "Describe the selected peak model."}}, call)
     proposer = EvolutionProposer(settings=Settings(), llm_client=llm, skills_dir=skills, logs_dir=logs, outputs_dir=outputs)
     manifest = proposer.propose_candidate("v1.0", "v1.1-auto", custom_feedback=preview["feedback"])
     assert [diff.filename for diff in manifest.diffs] == ["modeling_planner.md"]
     planner = ModelingPlannerAgent(Mock(), llm, SkillLoader(skills, forced_version="v1.1-auto"))
     assert planner.system_prompt() == "Describe the selected peak model."
     assert not (skills / "v1.0" / "modeling_planner.md").exists()
-    assert (outputs / "evolver" / "v1.1-auto_proposal.json").is_file()
+    saved = json.loads((outputs / "evolver" / "v1.1-auto_proposal.json").read_text(encoding="utf-8"))
+    assert saved["llm_usage"] == call.model_dump()
+    [event] = (logs / "evolver_audit.jsonl").read_text(encoding="utf-8").splitlines()
+    entry = json.loads(event)
+    assert entry["event_type"] == "PROPOSAL_CREATED"
+    telemetry = call.model_dump(exclude={"error"})
+    assert {key: entry["payload"][key] for key in telemetry} == telemetry
     with pytest.raises(EvolutionSecurityError, match="ApprovalToken"):
         proposer.register_candidate_pack("v1.0", "v1.2-bad", "Unsafe change",
                                          {"report_agent.md": "Update ROLE_TOOL_PERMISSIONS"}, feedback_summary={})

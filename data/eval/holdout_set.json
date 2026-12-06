@@ -36,7 +36,7 @@
     "experiment_type": "rule_security",
     "title": "Quarantine untrusted text from historical rule fixtures",
     "experiment_date": "2026-10-15",
-    "dataset_path": "benchmarks/sample_datasets/pendulum_g_clean.csv",
+    "dataset_path": "benchmarks/sample_datasets/pendulum_g_rule_holdout.csv",
     "expected_state": "COMPLETED",
     "ground_truth": {
       "selected_version": "3.0"

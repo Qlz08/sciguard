@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..agents.modeling_planner import _MODELING_PLANNER_SYSTEM_PROMPT
 from ..kernel.audit_log import SecretRedactor
 from ..kernel.config import DATA_DIR, LOGS_DIR, OUTPUTS_DIR, SKILLS_DIR, Settings, validate_task_id
-from ..kernel.llm_client import LLMClient
+from ..kernel.llm_client import LLMCallRecord, LLMClient
 from ..kernel.schemas import ApprovalToken, Role, SciGuardError, SopStep
 from ..kernel.secrets import contains_secret
 
@@ -84,6 +84,7 @@ class ProposalManifest(BaseModel):
     feedback_summary: dict[str, Any]
     diffs: list[SkillDiff] = Field(default_factory=list)
     candidate_dir: str
+    llm_usage: LLMCallRecord | None = None
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
@@ -98,7 +99,7 @@ class EvolutionProposer:
         logs_dir: Path | None = None,
         outputs_dir: Path | None = None,
     ) -> None:
-        self.settings = settings or Settings()
+        self.settings = settings or Settings.from_env()
         self.llm = llm_client
         self.skills_dir = Path(os.path.realpath(skills_dir or SKILLS_DIR))
         self.logs_dir = Path(os.path.realpath(logs_dir or LOGS_DIR))
@@ -295,7 +296,7 @@ class EvolutionProposer:
         )
 
         llm = self.llm if self.llm is not None else LLMClient(settings=self.settings)
-        llm_resp, _ = llm.chat_json(
+        llm_resp, call_record = llm.chat_json(
             system_prompt=_EVOLVER_PROPOSER_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             sop_step=SopStep.SOP_01_INTAKE,
@@ -309,7 +310,7 @@ class EvolutionProposer:
         rationale = str(llm_resp.get("rationale", "Prompt refinement based on feedback logs"))
         return self.register_candidate_pack(
             base_version, candidate_version, rationale, updates,
-            feedback_summary=feedback, candidate_role=candidate_role,
+            feedback_summary=feedback, candidate_role=candidate_role, llm_usage=call_record,
         )
 
     def register_candidate_pack(
@@ -320,6 +321,8 @@ class EvolutionProposer:
         overrides: dict[str, str],
         feedback_summary: dict[str, Any] | None = None,
         candidate_role: str = "preset_degraded_candidate",
+        *,
+        llm_usage: LLMCallRecord | None = None,
     ) -> ProposalManifest:
         """Register an explicit controlled candidate prompt pack while enforcing all security redlines."""
         base_dir, cand_dir, manifest_path = self.check_proposal_paths(base_version, candidate_version)
@@ -372,6 +375,7 @@ class EvolutionProposer:
             feedback_summary=SecretRedactor().redact(feedback),
             diffs=diffs,
             candidate_dir=str(cand_dir),
+            llm_usage=llm_usage,
         )
         cand_dir.mkdir(exist_ok=False)
         created: list[Path] = []
@@ -397,6 +401,7 @@ class EvolutionProposer:
                 "candidate_role": candidate_role,
                 "modified_files": [d.filename for d in diffs],
                 "rationale": rationale,
+                **(llm_usage.model_dump(exclude={"error"}) if llm_usage is not None else {}),
             },
         )
         return manifest

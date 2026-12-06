@@ -49,7 +49,7 @@ sciguard evolve gate --freeze-only
 sciguard evolve monitor --target-version v1.1-auto --log-dir logs --dry-run
 ```
 
-Run `propose` without `--dry-run` to generate a candidate skill pack and its manifest using model credentials supplied through the process environment. Run `sciguard evolve gate --candidate-version v1.1-auto` to compare it with the active baseline on the frozen development and holdout splits. Use `--base-version`, `--dev-set`, and `--holdout-set` to select other baselines and split files. The default splits each include two synthetic physics datasets and four safety or governance cases.
+Run `propose` without `--dry-run` to generate a candidate skill pack and a manifest with token usage and estimated cost. `sciguard evolve` loads the local `.env`, and exported environment variables take precedence. Run `sciguard evolve gate --candidate-version v1.1-auto` to compare the candidate with the active baseline on the frozen development and holdout splits. Use `--base-version`, `--dev-set`, and `--holdout-set` to select other baselines and split files. The default splits each include two synthetic physics datasets and four safety or governance cases.
 
 The three preview commands above run locally without model calls. Monitor dry runs report `ROLLBACK_TRIGGERED` when the evidence crosses a rollback threshold. A live monitor applies that decision only to the active version.
 
@@ -66,9 +66,12 @@ The first command uses bundled fixtures. The second queries Zenodo metadata and 
 
 ```sh
 sciguard run --catalog benchmarks/catalog.json --dataset-id '<dataset-id>' --prepare-only
+sciguard run --catalog benchmarks/catalog.json --dataset-id '<dataset-id>' --skill-version v1.0 --prepare-only
 ```
 
 Use the exact ID printed for a validated dataset. Preparation checks the raw checksum, writes a separate UTF-8 CSV with its provenance, then runs the deterministic SOP-01 checks. The command with `--prepare-only` needs no model credentials. Running without the flag starts the configured analysis workflow.
+
+`--skill-version` pins this task to an installed directory under `skills/`. The default comes from `skills/active_version.json`, which the command reads for version selection.
 
 For a pendulum with a human-confirmed length, add `--static-param L=0.373:m:0.001` to record the length and its standard Type B uncertainty in the same unit. Use `L=0.373:m` when no length uncertainty was supplied. The sandbox fits damped oscillations to irregular measurements and uses SymPy to propagate uncertainty through the small-angle, weak-damping estimate `g = omega² L`.
 

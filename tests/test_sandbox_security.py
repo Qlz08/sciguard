@@ -7,6 +7,7 @@ import os
 import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock, call
 from uuid import uuid4
 
 import pytest
@@ -194,6 +195,34 @@ def test_sandbox_missing_image_raises_explicit_error(tmp_path: Path) -> None:
     sandbox.image = "sciguard-nonexistent-image:does-not-exist"
     with pytest.raises(SandboxUnavailableError, match="not found"):
         sandbox.run_python("print('should never run')", input_dir=tmp_path, output_dir=tmp_path)
+
+
+def test_docker_daemon_health_check_recovers_from_first_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    info = ["docker", "info", "--format", "{{.ServerVersion}}"]
+    sleep = Mock()
+    sandbox = DockerSandbox(settings=Settings(), sleep=sleep)
+    inspect_image = ["docker", "image", "inspect", sandbox.image, "--format", "{{.Id}}"]
+    docker = Mock(side_effect=[
+        subprocess.TimeoutExpired(info, 10),
+        subprocess.CompletedProcess(info, 0, stdout="29.10.1\n", stderr=""),
+        subprocess.CompletedProcess(inspect_image, 0, stdout="sha256:offline\n", stderr=""),
+    ])
+    monkeypatch.setattr(subprocess, "run", docker)
+    assert sandbox.ensure_docker_ready() == "29.10.1"
+    assert [entry.args[0] for entry in docker.call_args_list] == [info, info, inspect_image]
+    sleep.assert_called_once_with(0.2)
+
+
+def test_docker_daemon_health_check_stops_after_two_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    info = ["docker", "info", "--format", "{{.ServerVersion}}"]
+    docker = Mock(side_effect=subprocess.TimeoutExpired(info, 10))
+    monkeypatch.setattr(subprocess, "run", docker)
+    sleep = Mock()
+    sandbox = DockerSandbox(settings=Settings(), sleep=sleep)
+    with pytest.raises(SandboxUnavailableError, match="Docker daemon check timed out after 3 attempts"):
+        sandbox.ensure_docker_ready()
+    assert [entry.args[0] for entry in docker.call_args_list] == [info] * 3
+    assert sleep.call_args_list == [call(0.2), call(0.4)]
 
 
 def test_docker_sandbox_network_disabled_and_readonly_enforced(tmp_path: Path) -> None:

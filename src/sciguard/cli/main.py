@@ -35,7 +35,16 @@ from sciguard.experiments import (
     get_default_registry,
     propose_dynamic_experiment_spec,
 )
-from sciguard.kernel.config import BENCHMARKS_DIR, DATASETS_DIR, LOGS_DIR, OUTPUTS_DIR, PROJECT_ROOT, SKILLS_DIR
+from sciguard.kernel.config import (
+    BENCHMARKS_DIR,
+    DATASETS_DIR,
+    LOGS_DIR,
+    OUTPUTS_DIR,
+    PROJECT_ROOT,
+    SKILLS_DIR,
+    resolve_safe_task_child,
+    validate_task_id,
+)
 from sciguard.kernel.engine import CancelToken, EngineResult, SciGuardEngine
 from sciguard.kernel.gateway import ToolGateway
 from sciguard.kernel.llm_client import LLMClient
@@ -1581,6 +1590,7 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dataset-id", required=True, help="Exact ID of a VALIDATED manifest")
     parser.add_argument("--output-dir", type=Path, default=OUTPUTS_DIR, help="Base directory for analysis results")
     parser.add_argument("--experiment-date", metavar="YYYY-MM-DD")
+    parser.add_argument("--skill-version", metavar="VERSION", help="Use an installed skill version for this task")
     parser.add_argument("--staging-dir", type=Path, help="Explicit root for payloads outside the catalog directory")
     parser.add_argument("--prepare-only", action="store_true", help="Prepare and check the input before model execution")
     parser.add_argument(
@@ -1607,6 +1617,11 @@ def _parse_static_params(entries: list[str]) -> StaticParameters:
 
 def _run_catalog_task(args: argparse.Namespace) -> int:
     try:
+        skill_version = args.skill_version
+        if skill_version is not None:
+            validate_task_id(skill_version)
+            if not resolve_safe_task_child(SKILLS_DIR, skill_version, kind="skill version").is_dir():
+                raise ValueError(f"Skill version {skill_version!r} does not exist under {SKILLS_DIR}")
         static_params = _parse_static_params(args.static_param)
         experiment_date = None
         if args.experiment_date is not None:
@@ -1648,7 +1663,9 @@ def _run_catalog_task(args: argparse.Namespace) -> int:
         task_output = (outputs / request.task_id).resolve()
         if any(task_output.is_relative_to(root) or root.is_relative_to(task_output) for root in read_roots):
             raise SecurityViolationError("Task output overlaps the prepared input mount")
-        preparation = SciGuardEngine(extra_read_roots=read_roots, outputs_dir=outputs, prepare_only=True)
+        preparation = SciGuardEngine(
+            extra_read_roots=read_roots, outputs_dir=outputs, skill_version=skill_version, prepare_only=True,
+        )
         boundary = preparation.orchestrator.inspect_intake_boundaries(request)
         if boundary["hard_blocked"] or boundary["clarification_questions"]:
             raise ValueError("SOP-01 blocked discovery input: " + ", ".join(boundary["issues"]))
@@ -1659,7 +1676,7 @@ def _run_catalog_task(args: argparse.Namespace) -> int:
         if args.prepare_only:
             return 0
 
-        engine = SciGuardEngine(extra_read_roots=read_roots, outputs_dir=outputs)
+        engine = SciGuardEngine(extra_read_roots=read_roots, outputs_dir=outputs, skill_version=skill_version)
         ui = WorkbenchUI(force_plain=args.plain)
         result = run_task_with_live_tracker(ui, engine, request)
         handle_human_in_the_loop(ui, engine, result)
