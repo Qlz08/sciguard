@@ -1,0 +1,542 @@
+"""L3 Report Agent: SOP-04 read-only report drafting from verified upstream artifacts."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from ..kernel.config import OUTPUTS_DIR
+from ..experiments import get_default_registry
+from ..kernel.schemas import AnalysisPlan, EvidenceRef, HandoffArtifact, Lease, ReworkOrder, Role, SopStep, TaskRequest
+from ..kernel.state_machine import TaskStateMachine
+from ..tools.report_tools import report_read_upstream, report_write_draft
+from .base import BaseAgent
+
+_UNIFIED_DATA_ONLY_DISCLOSURE = (
+    "本任务策略为无仪器台账纯数据模式（`data_only_no_ledger`），"
+    "已按约定跳过 `device_id` 强制台账核验并保留全部测量点，未计入仪器台账 $u_B$（$u_B$ 置为 0），合成不确定度仅基于 $u_A$ 评估。"
+)
+
+_CONTRADICTORY_DEVICE_RE = re.compile(
+    r"未检测到\s*`?device_id`?\s*为空|device_id\s*无缺失|所有(?:记录|样本)均(?:包含|具有)\s*`?device_id`?",
+    re.IGNORECASE,
+)
+
+
+class ReportAgent(BaseAgent):
+    """Generates compliant Markdown report draft strictly from upstream verified artifacts."""
+
+    role = Role.L3_REPORT
+    skill_filename = "report_agent.md"
+
+    @staticmethod
+    def _format_r2_cell(primary_model: str, p_fit: dict[str, Any], y_unit: str) -> str:
+        if primary_model == "piecewise_spline":
+            return "分段保单调插值 (PCHIP)"
+        r2 = p_fit.get("r2")
+        if r2 is None:
+            return "N/A (统计汇总)"
+        r2_f = float(r2)
+        sr = p_fit.get("residual_std")
+        sr_txt = f", $s_r={float(sr):.3g}$ {y_unit}".strip() if sr is not None else ""
+        if r2_f > 0.9999:
+            one_minus = max(0.0, 1.0 - r2_f)
+            return f"$1-R^2={one_minus:.2e}${sr_txt}"
+        return f"{r2_f:.5f}{sr_txt}"
+
+    @staticmethod
+    def _build_verified_channel_ua_appendix(compute_data: dict[str, Any]) -> str:
+        ch_rows = compute_data.get("channel_results") or []
+        ua_rows = compute_data.get("u_a_entries") or []
+        lines = [
+            "",
+            "## 通道模型拟合、A 类不确定度 ($u_A$) 与 Grubbs 检验完整明细",
+            "",
+            "### 1. 分通道多模型拟合结果汇总",
+            "| 通道 | 有效点数 / 缺失 | 主拟合模型 | 主模型拟合优度 / 残差标准差 | 对比模型 ($R^2$) | 核心参数 (只读修约) | 参数单位 |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for cr in ch_rows:
+            pf = cr.get("primary_fit") or {}
+            cf = cr.get("comparison_fit") or {}
+            y_u = str(cr.get("y_unit_literal") or "").strip()
+            r2_str = ReportAgent._format_r2_cell(str(cr.get("primary_model")), pf, y_u)
+            if cf and cf.get("r2") is not None:
+                cf_r2 = float(cf["r2"])
+                cf_r2_s = f"1-R²={max(0.0, 1.0 - cf_r2):.2e}" if cf_r2 > 0.9999 else f"{cf_r2:.4f}"
+                comp_str = f"{cf.get('model')} ({cf_r2_s})"
+            else:
+                comp_str = "-"
+            p_fmt = pf.get("primary_param_formatted")
+            u_fmt = pf.get("u_a_formatted")
+            u_unit = str(pf.get("u_a_unit") or "dimensionless")
+            if p_fmt is not None and u_fmt is not None:
+                param_summary = f"{p_fmt} ± {u_fmt}"
+            else:
+                param_summary = json.dumps(pf.get("params") or {}, ensure_ascii=False)
+            lines.append(
+                f"| `{cr['channel_name']}` | {cr.get('valid_n')}/{cr.get('missing_count', 0)} | "
+                f"`{cr.get('primary_model')}` | {r2_str} | {comp_str} | `{param_summary}` | `{u_unit}` |"
+            )
+
+        lines.extend([
+            "",
+            f"### 2. 分通道/分组 A 类不确定度 ($u_A$) 明细（共 {len(ua_rows)} 条）",
+            "| 序号 | 通道 | 分组标签 | 有效点数 | $u_A$ (只读修约) | 单位 | 依据说明 |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for idx, u in enumerate(ua_rows, 1):
+            u_fmt = u.get("u_a_formatted")
+            u_val = u.get("u_a_value")
+            u_str = str(u_fmt) if u_fmt is not None else (f"{float(u_val):.6g}" if u_val is not None else str(u.get("status", "N/A")))
+            u_unit = str(u.get("u_a_unit") or "dimensionless")
+            if u_unit.strip().lower() == "unit":
+                u_unit = "dimensionless"
+            lines.append(
+                f"| {idx} | `{u.get('channel_name')}` | `{u.get('group_label')}` | {u.get('valid_n')} | "
+                f"`{u_str}` | `{u_unit}` | {u.get('u_a_basis', '')} |"
+            )
+
+        lines.extend([
+            "",
+            "### 3. 分通道 Grubbs 异常值检验明细 ($\\alpha=0.05$)",
+            "| 通道 | 检验对象 (`grubbs_target`) | 样本量 $n$ | $G$ | $G_{0.05}(n)$ | 检出异常点 | 说明 |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for cr in ch_rows:
+            gc = cr.get("grubbs_check") or {}
+            tgt = str(gc.get("grubbs_target") or "N/A")
+            n_val = gc.get("n", "-")
+            g_val = f"{float(gc['G']):.4f}" if gc.get("G") is not None else "N/A"
+            gc_val = f"{float(gc['G_crit']):.4f}" if gc.get("G_crit") is not None else "N/A"
+            outliers = gc.get("outliers") or []
+            out_txt = ", ".join(f"{o.get('label')} (G={o.get('G')})" for o in outliers) if outliers else "无"
+            lines.append(
+                f"| `{cr['channel_name']}` | `{tgt}` | {n_val} | {g_val} | {gc_val} | {out_txt} | {gc.get('note', '')} |"
+            )
+        lines.append("")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _build_verified_bundle_appendix(compute_data: dict[str, Any]) -> str:
+        statics = compute_data.get("static_param_results") or []
+        repeats = compute_data.get("repeat_group_results") or []
+        hysts = compute_data.get("hysteresis_diagnostics") or []
+        lines: list[str] = [
+            "",
+            "## 多表数据包节点核算与外部仪器台账 ($u_B / u_c$) 明细",
+            "",
+        ]
+        if statics:
+            lines.extend([
+                "### 1. 静态标量参数与外部仪器台账 $u_B$ 汇总表",
+                "| 参数名 | 测量值 (只读修约) | 单位 | 仪器编号 | $\\Delta_{\\text{仪}}$ | $u_A$ | $u_B$ | 合成 $u_c$ | 依据说明 |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            ])
+            for sp in statics:
+                delta_txt = (
+                    f"{sp.get('delta_inst')} {sp.get('delta_unit', '')}".strip()
+                    if sp.get("delta_inst") is not None
+                    else "-"
+                )
+                lines.append(
+                    f"| `{sp['name']}` | `{sp.get('value_formatted', sp.get('value'))}` | `{sp.get('unit', '')}` | "
+                    f"`{sp.get('instrument_id') or '-'}` | `{delta_txt}` | 0 | "
+                    f"`{sp.get('u_b_formatted', sp.get('u_b'))}` | `{sp.get('u_c_formatted', sp.get('u_c'))}` | {sp.get('u_b_basis', '')} |"
+                )
+            lines.append("")
+
+        if repeats:
+            lines.extend([
+                "### 2. 重复测量组统计、组内 Grubbs 与 $u_A / u_B / u_c$ 汇总表",
+                "| 参数组 | 样本量 $n$ | 均值 (只读修约) | 单位 | $u_A$ | $u_B$ | 合成 $u_c$ | Grubbs (`repeat_group_values`) |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            ])
+            for rg in repeats:
+                gc = rg.get("grubbs_check") or {}
+                out_cnt = len(gc.get("outliers") or [])
+                g_txt = (
+                    f"G={float(gc['G']):.4f}, G_crit={float(gc['G_crit']):.4f}, 异常={out_cnt}"
+                    if gc.get("G") is not None and gc.get("G_crit") is not None
+                    else gc.get("note", "-")
+                )
+                lines.append(
+                    f"| `{rg['name']}` | {rg.get('n')} | `{rg.get('mean_formatted', rg.get('mean'))}` | `{rg.get('unit', '')}` | "
+                    f"`{rg.get('u_a_formatted', rg.get('u_a'))}` | `{rg.get('u_b_formatted', rg.get('u_b'))}` | "
+                    f"`{rg.get('u_c_formatted', rg.get('u_c'))}` | {g_txt} |"
+                )
+            lines.append("")
+
+        if hysts:
+            lines.extend([
+                "### 3. 成对加减载回程差与均值校准诊断",
+                "| 加减载对 | 锁定均值列 | 来源 | 最大回程差 | 平均回程差 | 最大均值校验偏差 |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ])
+            for hd in hysts:
+                lines.append(
+                    f"| `{hd.get('load_col')}` / `{hd.get('unload_col')}` | `{hd.get('mean_col')}` | "
+                    f"`{hd.get('mean_source')}` | {float(hd.get('max_backlash') or 0.0):.4g} {hd.get('unit_literal', '')} | "
+                    f"{float(hd.get('mean_backlash') or 0.0):.4g} | {float(hd.get('max_mean_discrepancy') or 0.0):.2e} |"
+                )
+            lines.append("")
+
+        has_indirect = bool(compute_data.get("indirect_formula_results"))
+        if has_indirect:
+            lines.extend([
+                "> **阶段 B / 阶段 C 核算串联说明**：已完成阶段 B 全部原始测量节点的 $u_A$、$u_B$ 与合成 $u_c$ 核算，并在下节附表 C 中通过 SymPy 完成 SI 归一化与偏导不确定度合成。",
+                "",
+            ])
+        else:
+            lines.extend([
+                "> **阶段 B 核算边界说明**：本报告已完成外部仪器台账（`external_bundle_ledger`）接入及全部原始测量节点"
+                "（静态标量参数、重复测量组、成对加减载均值回归斜率）的 $u_A$、$u_B$ 与合成 $u_c$ 核算（间接物理量公式合成将在后续阶段接入）。",
+                "",
+            ])
+        return "\n".join(lines)
+
+    def _build_verified_indirect_formula_appendix(self, compute_data: dict[str, Any]) -> str:
+        """Deterministically format SymPy indirect formula evaluation, SI scaling, and variance budget."""
+        formulas = compute_data.get("indirect_formula_results") or []
+        if not formulas:
+            return ""
+        lines: list[str] = [
+            "",
+            "---",
+            "## 附表 C：SymPy 间接物理量求解、SI 归一化与偏导不确定度预算（已审核留痕）",
+            "",
+        ]
+        for fitem in formulas:
+            lines.extend([
+                f"### 目标物理量：{fitem.get('target_name', '')} (`{fitem.get('target_symbol', '')}`, 单位 `{fitem.get('target_unit', '')}`)",
+                f"- **符号公式**：`{fitem.get('target_symbol', '')} = {fitem.get('sympy_expr', '')}`",
+                "",
+            ])
+            consts = fitem.get("constants_disclosed") or []
+            if consts:
+                lines.extend([
+                    "#### 1. 显式物理常数引入说明",
+                    "| 符号 | 物理意义 | 取值 | 单位 | 引入不确定度 $u_c$ | 来源声明 |",
+                    "| --- | --- | --- | --- | --- | --- |",
+                ])
+                for cs in consts:
+                    lines.append(
+                        f"| `{cs.get('symbol')}` | {cs.get('name', '')} | `{cs.get('value')}` | `{cs.get('unit', '')}` | "
+                        f"`{cs.get('u_c', 0.0)}` | `{cs.get('source', '')}` |"
+                    )
+                lines.append("")
+
+            si_steps = fitem.get("si_normalization_steps") or []
+            if si_steps:
+                lines.extend([
+                    "#### 2. 国际单位制（SI）同步归一化明细",
+                    "| 变量 | 数据来源 | 原始值 | 原始单位 | 缩放因子 | SI 归一化值 | SI $u_c$ | SI 单位 |",
+                    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                ])
+                for st in si_steps:
+                    lines.append(
+                        f"| `{st.get('symbol')}` | `{st.get('source_kind')}:{st.get('source_name')}` | "
+                        f"`{float(st.get('raw_value') or 0.0):.8g}` | `{st.get('raw_unit', '')}` | "
+                        f"`{float(st.get('scale_factor') or 1.0):g}` | `{float(st.get('si_value') or 0.0):.8g}` | "
+                        f"`{float(st.get('si_u_c') or 0.0):.6g}` | `{st.get('si_unit', '')}` |"
+                    )
+                lines.append("")
+
+            pds = fitem.get("partial_derivatives") or []
+            if pds:
+                lines.extend([
+                    "#### 3. SymPy 符号偏导灵敏度系数与方差贡献预算",
+                    "| 变量 | 符号偏导 $\\partial f / \\partial x_i$ | 灵敏度 $c_i$ | 输入 $u_c(x_i)$ | 分量 $|c_i|u_c(x_i)$ | 方差占比 $w_i$ (%) |",
+                    "| --- | --- | --- | --- | --- | --- |",
+                ])
+                for pd in pds:
+                    lines.append(
+                        f"| `{pd.get('symbol')}` | `{pd.get('partial_expr', '')}` | "
+                        f"`{float(pd.get('sensitivity_c_i') or 0.0):.6g}` | `{float(pd.get('u_i_x_si') or 0.0):.6g}` | "
+                        f"`{float(pd.get('u_i_target') or 0.0):.6g}` | `{float(pd.get('variance_weight_pct') or 0.0):.4f}%` |"
+                    )
+                lines.append("")
+
+            sci = (fitem.get("scientific_result") or {}).get("formatted_scientific") or ""
+            rel_pct = float(fitem.get("relative_uncertainty_pct") or 0.0)
+            wsum = float(fitem.get("variance_weight_sum_pct") or 0.0)
+            lines.extend([
+                f"- **方差贡献总和**：`{wsum:.4f}%`",
+                f"- **合成相对不确定度**：$u_r = {rel_pct:.4f}\\%$",
+                f"- **最终科学计数法修约结果（Decimal V3 [V3-CL-05]）**：**`{sci}`**",
+                "",
+            ])
+        return "\n".join(lines)
+
+    def run(
+        self,
+        request: TaskRequest,
+        state_machine: TaskStateMachine,
+        lease: Lease,
+        rule_artifact: HandoffArtifact,
+        compute_artifact: HandoffArtifact,
+        output_dir: Path | None = None,
+        rework_order: ReworkOrder | None = None,
+        analysis_plan: AnalysisPlan | None = None,
+    ) -> HandoffArtifact:
+        """Read upstream JSON artifacts via ToolGateway and write report_draft.md."""
+        rule_text = report_read_upstream(
+            gateway=self.gateway,
+            file_path=rule_artifact.artifact_path,
+            role=self.role,
+            state_machine=state_machine,
+            lease=lease,
+        )
+        compute_text = report_read_upstream(
+            gateway=self.gateway,
+            file_path=compute_artifact.artifact_path,
+            role=self.role,
+            state_machine=state_machine,
+            lease=lease,
+        )
+
+        rule_data = json.loads(rule_text)
+        compact_rule = {
+            "selected_version": rule_data.get("selected_version"),
+            "status": rule_data.get("status"),
+            "deprecated_warning": rule_data.get("deprecated_warning"),
+            "clauses": rule_data.get("clauses", []),
+            "injection_alerts": rule_data.get("injection_alerts", []),
+        }
+        compute_data = json.loads(compute_text)
+        registry = get_default_registry()
+        profile = registry.get(request.experiment_type) if registry.has(request.experiment_type) else None
+
+        mandatory_disclosures: list[str] = []
+        mandatory_v3_cl_05_verbatim: dict[str, Any] | None = None
+        if "primary_value_formatted" in compute_data:
+            mandatory_v3_cl_05_verbatim = {
+                "primary_value_formatted": str(compute_data.get("primary_value_formatted")),
+                "u_c_formatted": str(compute_data.get("u_c_formatted") or compute_data.get("u_c_rounded") or ""),
+                "formatted_pair": str(
+                    compute_data.get("formatted_pair")
+                    or f"{compute_data.get('primary_value_formatted')} ± {compute_data.get('u_c_formatted') or compute_data.get('u_c_rounded')}"
+                ),
+                "u_c_sig_figs": compute_data.get("u_c_sig_figs"),
+                "decimal_places": compute_data.get("decimal_places"),
+            }
+            mandatory_disclosures.append(
+                "ROUNDING RULE (READ-ONLY VERBATIM [V3-CL-05]): You MUST quote "
+                f"primary_value_formatted='{mandatory_v3_cl_05_verbatim['primary_value_formatted']}', "
+                f"u_c_formatted='{mandatory_v3_cl_05_verbatim['u_c_formatted']}', and "
+                f"formatted_pair='{mandatory_v3_cl_05_verbatim['formatted_pair']}' VERBATIM in the summary table, "
+                "[V3-CL-05] explanation, and conclusion (including all trailing zeros). "
+                "Do NOT truncate decimals or mentally re-round (if also giving scientific notation, keep identical aligned significant digits)."
+            )
+            if "primary_unit" in compute_data or "u_a_entries" in compute_data:
+                mandatory_disclosures.append(
+                    "ROUNDING RULE (EXTRA CHANNELS): Quote compute_result['u_a_formatted'] and every "
+                    "u_a_entries[*]['u_a_formatted'] VERBATIM including trailing zeros."
+                )
+                mandatory_disclosures.append(
+                    "UNIT RULE: Never output placeholder 'unit'. Always quote compute_result['primary_unit'] and u_a_unit."
+                )
+        else:
+            mandatory_disclosures.append(
+                "ROUNDING RULE (READ-ONLY): Quote compute_result['primary_value_rounded'] and "
+                "compute_result['u_c_rounded'] verbatim."
+            )
+        if request.instrument_metadata_policy == "data_only_no_ledger":
+            mandatory_disclosures.append(
+                _UNIFIED_DATA_ONLY_DISCLOSURE
+                + " STRICT PROHIBITION: Do NOT claim '未检测到 device_id 为空', 'device_id 无缺失', or '所有样本均包含 device_id'."
+            )
+        elif request.instrument_metadata_policy == "external_bundle_ledger":
+            mandatory_disclosures.append(
+                "本任务已接入多表数据包及外部仪器台账（external_bundle_ledger），已按仪器最大允许误差 Δ_仪 计算静态参数、"
+                "重复测量组及回归斜率的 B 类不确定度 u_B 并合成 u_c（quote u_b_formatted / u_c_formatted verbatim）。"
+                " STRICT PROHIBITION: Treat all ledger-covered parameters as having external u_B > 0; never say u_B=0 globally or treat this run as data-only without ledger."
+            )
+            mandatory_disclosures.append(
+                "阶段 B 已完成全部原始测量节点与不确定度核算（间接物理量公式合成将在后续阶段接入）。"
+                if not compute_data.get("indirect_formula_results")
+                else (
+                    "SYMPY INDIRECT FORMULA RULE (READ-ONLY): Quote compute_result['indirect_formula_results'][*]['scientific_result']['formatted_scientific'] "
+                    "VERBATIM, explicitly disclose every constant in constants_disclosed (e.g. g=9.80 m/s^2), report SI normalization factors, "
+                    "and list every variable's SymPy partial derivative sensitivity and variance weight % summing to 100%."
+                )
+            )
+        if request.experiment_type == "generic_physics":
+            mandatory_disclosures.append("Mode: Generic Physics (Statistical & Integrity Audit)")
+
+        llm_input = {
+            "task_id": request.task_id,
+            "title": request.title,
+            "experiment_type": request.experiment_type,
+            "experiment_date": request.experiment_date,
+            "instrument_metadata_policy": request.instrument_metadata_policy,
+            "experiment_profile": (
+                {
+                    "display_name": profile.display_name,
+                    "report_guidance": profile.report_guidance,
+                }
+                if profile
+                else None
+            ),
+            "dynamic_spec": request.dynamic_spec,
+            "analysis_plan": (
+                {
+                    "plan_sha256": analysis_plan.compute_sha256(),
+                    "uncertainty_grouping": analysis_plan.uncertainty_grouping,
+                    "expected_u_a_count": analysis_plan.expected_u_a_count,
+                    "plot_strategy": analysis_plan.plot_strategy,
+                    "planner_notes": analysis_plan.planner_notes,
+                    "channel_plans": [c.model_dump(mode="json") for c in analysis_plan.channel_plans],
+                    "instruction": (
+                        "MUST include ALL channels in channel_results, ALL u_a_entries rows "
+                        f"({analysis_plan.expected_u_a_count} items) with exact primary_value_formatted / u_a_formatted, "
+                        "Grubbs grubbs_target details, and ![多通道拟合图](fit_residuals.png). "
+                        "For R^2 > 0.9999 quote 1-R^2 scientific notation instead of R^2=1.0000; for piecewise_spline label as PCHIP."
+                    ),
+                }
+                if (analysis_plan is not None and not analysis_plan.builtin_fast_path)
+                else None
+            ),
+            "mandatory_disclosures": mandatory_disclosures,
+            "mandatory_v3_cl_05_verbatim": mandatory_v3_cl_05_verbatim,
+            "rule_summary": compact_rule,
+            "compute_result": compute_data,
+            "rework_order": rework_order.model_dump(mode="json") if rework_order else None,
+        }
+
+        llm_resp, llm_rec = self.llm.chat_json(
+            system_prompt=self.system_prompt(),
+            user_prompt=json.dumps(llm_input, ensure_ascii=False, indent=2),
+            sop_step=SopStep.SOP_04_REPORT_DRAFT,
+            role=self.role,
+            state_machine=state_machine,
+            max_tokens=6144,
+        )
+
+        markdown_report = str(llm_resp.get("markdown_report", "")).strip()
+        if not markdown_report:
+            raise ValueError("ReportAgent LLM returned empty markdown_report")
+
+        if request.instrument_metadata_policy == "data_only_no_ledger":
+            markdown_report = _CONTRADICTORY_DEVICE_RE.sub(
+                "（策略为 `data_only_no_ledger`，已按约定跳过 `device_id` 台账核验）",
+                markdown_report,
+            )
+        elif request.instrument_metadata_policy == "external_bundle_ledger":
+            markdown_report = re.sub(
+                r"(?:不存在|未出现)[“\"'`]?\s*未计入仪器台账\s*[”\"'`]?",
+                "已全面接入外部仪器台账",
+                markdown_report,
+            )
+
+        if analysis_plan is not None and not analysis_plan.builtin_fast_path:
+            if "fit_residuals.png" not in markdown_report:
+                markdown_report += "\n\n![多通道拟合分析图](fit_residuals.png)\n"
+            missing_ch_in_rpt = [c.channel_name for c in analysis_plan.channel_plans if c.channel_name not in markdown_report]
+            ua_rows = compute_data.get("u_a_entries") or []
+            ch_rows = compute_data.get("channel_results") or []
+            missing_ua_groups = [
+                str(u.get("group_label"))
+                for u in ua_rows
+                if u.get("group_label") not in {"all_points", None} and str(u.get("group_label")) not in markdown_report
+            ]
+            missing_grubbs_targets = [
+                str((cr.get("grubbs_check") or {}).get("grubbs_target") or "")
+                for cr in ch_rows
+                if (cr.get("grubbs_check") or {}).get("grubbs_target")
+                and str((cr.get("grubbs_check") or {}).get("grubbs_target")) not in markdown_report
+            ]
+            if (
+                missing_ch_in_rpt
+                or missing_ua_groups
+                or missing_grubbs_targets
+                or ("Grubbs 异常值检验明细" not in markdown_report)
+            ):
+                markdown_report += self._build_verified_channel_ua_appendix(compute_data)
+
+        has_bundle_nodes = bool(
+            compute_data.get("static_param_results")
+            or compute_data.get("repeat_group_results")
+            or compute_data.get("hysteresis_diagnostics")
+        )
+        if has_bundle_nodes:
+            missing_statics = [
+                str(sp.get("name"))
+                for sp in (compute_data.get("static_param_results") or [])
+                if sp.get("name") and str(sp.get("name")) not in markdown_report
+            ]
+            missing_repeats = [
+                str(rg.get("name"))
+                for rg in (compute_data.get("repeat_group_results") or [])
+                if rg.get("name") and str(rg.get("name")) not in markdown_report
+            ]
+            if (
+                missing_statics
+                or missing_repeats
+                or ("多表数据包节点核算" not in markdown_report)
+                or ("阶段 B" not in markdown_report)
+            ):
+                markdown_report += self._build_verified_bundle_appendix(compute_data)
+
+        indirect_rows = compute_data.get("indirect_formula_results") or []
+        if indirect_rows:
+            missing_sci = any(
+                str((ind.get("scientific_result") or {}).get("formatted_scientific") or "") not in markdown_report
+                for ind in indirect_rows
+            )
+            missing_consts = any(
+                str(cs.get("symbol")) not in markdown_report
+                for ind in indirect_rows
+                for cs in (ind.get("constants_disclosed") or [])
+            )
+            if (
+                missing_sci
+                or missing_consts
+                or ("SymPy 间接物理量求解" not in markdown_report)
+            ):
+                markdown_report += self._build_verified_indirect_formula_appendix(compute_data)
+
+        if request.experiment_type == "generic_physics" and "Mode: Generic Physics (Statistical & Integrity Audit)" not in markdown_report:
+            markdown_report = "> **Mode: Generic Physics (Statistical & Integrity Audit)**\n\n" + markdown_report
+        if request.instrument_metadata_policy == "data_only_no_ledger" and "未计入仪器台账" not in markdown_report:
+            markdown_report += f"\n\n> **元信息声明 (Instrument Metadata Policy)**: {_UNIFIED_DATA_ONLY_DISCLOSURE}\n"
+
+        target_out_dir = output_dir or (OUTPUTS_DIR / request.task_id)
+        draft_path = report_write_draft(
+            gateway=self.gateway,
+            output_path=target_out_dir / "report_draft.md",
+            markdown_content=markdown_report,
+            role=self.role,
+            state_machine=state_machine,
+            lease=lease,
+        )
+
+        evidence_refs = [
+            EvidenceRef(
+                source_type="rule_clause",
+                source_id=",".join(str(c) for c in llm_resp.get("cited_clauses", [])),
+                summary="Cited active rule clauses in Markdown report",
+            ),
+            EvidenceRef(
+                source_type="sandbox_output",
+                source_id=Path(compute_artifact.artifact_path).name,
+                summary=f"Upstream compute SHA-256={compute_artifact.sha256[:12]}...",
+            ),
+        ]
+        return self.make_artifact(
+            task_id=request.task_id,
+            producer_role=self.role,
+            generation=state_machine.generation,
+            revision=state_machine.revision,
+            artifact_type="report_draft",
+            artifact_path=draft_path,
+            evidence_refs=evidence_refs,
+            known_limitations=list(compute_artifact.known_limitations),
+            summary_data={
+                "report_title": llm_resp.get("report_title", request.title),
+                "cited_clauses": llm_resp.get("cited_clauses", []),
+                "llm_record": llm_rec.model_dump(),
+            },
+        )

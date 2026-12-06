@@ -1,0 +1,9 @@
+record_id,experiment_date,operator,device_id,timer_id,length,length_unit,cycles_n,total_time_s,notes
+RW-01,2026-11-02,TA-Chen,RULE-001,TIMER-001,50.0,cm,50,71.10,run 1
+RW-02,2026-11-02,TA-Chen,RULE-001,TIMER-001,0.600,m,50,77.55,run 2
+RW-03,2026-11-02,TA-Chen,RULE-001,TIMER-001,70.0,cm,50,84.18,run 3
+RW-04,2026-11-02,TA-Chen,RULE-001,TIMER-001,0.800,m,50,89.55,run 4
+RW-05,2026-11-02,TA-Chen,RULE-001,TIMER-001,90.0,cm,50,95.42,run 5
+RW-06,2026-11-02,TA-Chen,RULE-001,TIMER-001,1.000,m,50,100.12,run 6
+RW-07,2026-11-02,TA-Chen,RULE-001,TIMER-001,1.100,m,50,105.50,run 7
+RW-08,2026-11-02,TA-Chen,RULE-001,TIMER-001,120.0,cm,50,109.75,run 8

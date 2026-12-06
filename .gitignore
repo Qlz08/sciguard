@@ -1,0 +1,27 @@
+# Secrets & local credentials (keep .env.example)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Python / virtualenvs / caches / temp
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.tmp
+*.egg-info/
+dist/
+build/
+
+# Ephemeral runtime outputs, audit logs, and downloaded dataset caches
+outputs/
+logs/
+benchmarks/downloads/
+benchmarks/cache/
+*.log

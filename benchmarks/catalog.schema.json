@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Qlz08/sciguard/benchmarks/catalog.schema.json",
+  "title": "SciGuard Benchmark Dataset Catalog",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "generated_at", "records"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "records": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/DiscoveredDatasetRecord" }
+    }
+  },
+  "$defs": {
+    "DiscoveredDatasetRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dataset_id", "title", "provenance"],
+      "properties": {
+        "dataset_id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "experiment_domain": { "type": "string" },
+        "local_path": { "type": ["string", "null"] },
+        "file_format": { "type": "string" },
+        "headers": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "external_id", "license_id"],
+          "properties": {
+            "provider": {
+              "type": "string",
+              "enum": ["zenodo", "figshare", "dryad", "dataverse", "openml", "local_sample"]
+            },
+            "external_id": { "type": "string", "minLength": 1 },
+            "doi": { "type": ["string", "null"] },
+            "source_url": { "type": "string" },
+            "license_id": { "type": "string", "minLength": 1 },
+            "authors": { "type": "array", "items": { "type": "string" } },
+            "published_at": { "type": ["string", "null"] },
+            "fetched_at": { "type": "string" },
+            "sha256": { "type": ["string", "null"] }
+          }
+        },
+        "quality": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["admitted", "row_count", "column_count", "numeric_column_count"],
+          "properties": {
+            "admitted": { "type": "boolean" },
+            "row_count": { "type": "integer", "minimum": 0 },
+            "column_count": { "type": "integer", "minimum": 0 },
+            "numeric_column_count": { "type": "integer", "minimum": 0 },
+            "has_unit_annotations": { "type": "boolean" },
+            "license_approved": { "type": "boolean" },
+            "injection_detected": { "type": "boolean" },
+            "rejection_reasons": { "type": "array", "items": { "type": "string" } },
+            "warnings": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "metadata": { "type": "object" }
+      }
+    }
+  }
+}

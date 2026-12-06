@@ -1,0 +1,34 @@
+# SciGuard Docker Sandbox Security Policy
+version: "1.0"
+image: "sciguard-sandbox:v1"
+
+# Mandatory Docker isolation flags enforced by src/sciguard/kernel/sandbox.py
+docker_flags:
+  rm: true
+  network: "none"
+  read_only: true
+  user: "1000:1000"
+  cap_drop:
+    - "ALL"
+  security_opt:
+    - "no-new-privileges:true"
+  cpus: "0.5"
+  memory: "256m"
+  memory_swap: "256m"
+  pids_limit: 64
+  tmpfs: "/tmp:rw,noexec,nosuid,size=64m"
+
+mounts:
+  input_dir: "/workspace/in"
+  input_mode: "ro"
+  output_dir: "/workspace/out"
+  output_mode: "rw"
+  script_path: "/workspace/run_script.py"
+  script_mode: "ro"
+
+limits:
+  default_timeout_sec: 30
+  max_timeout_sec: 120
+  max_stdout_bytes: 262144
+  max_stderr_bytes: 262144
+  max_script_bytes: 131072

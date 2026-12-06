@@ -1,0 +1,921 @@
+"""Pure-stdlib metrology unit algebra and deterministic V3 uncertainty rounding."""
+
+from __future__ import annotations
+
+import math
+import re
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+from typing import Any
+
+
+def _clean_unit(raw: str) -> str:
+    cleaned = str(raw or "").strip()
+    if cleaned.lower() == "unit":
+        return ""
+    return cleaned
+
+
+def derive_parameter_unit(
+    model_name: str,
+    x_unit: str = "",
+    y_unit: str = "",
+    role: str = "primary",
+) -> tuple[str, list[str]]:
+    """Derive deterministic parameter unit and missing-unit warnings without 'unit' placeholders."""
+    xu = _clean_unit(x_unit)
+    yu = _clean_unit(y_unit)
+    m = str(model_name or "").strip()
+    r = str(role or "primary").strip()
+
+    if m == "linear" or (m == "piecewise_spline" and r == "sensitivity"):
+        if yu and xu:
+            return f"{yu}/{xu}", []
+        if yu and not xu:
+            return (
+                f"{yu}/(x_unit_unknown)",
+                [f"Missing x_unit for {m}; derived '{yu}/(x_unit_unknown)' instead of bare '{yu}'."],
+            )
+        if not yu and xu:
+            return (
+                f"1/{xu}",
+                [f"Missing y_unit for {m}; derived '1/{xu}'."],
+            )
+        return (
+            "dimensionless/(x_unit_unknown)",
+            [f"Missing both x_unit and y_unit for {m}."],
+        )
+
+    if m == "exponential_arrhenius":
+        return "K", []
+
+    if m == "exponential_decay_growth":
+        if xu:
+            return f"1/{xu}", []
+        return "1/(x_unit_unknown)", ["Missing x_unit for exponential_decay_growth rate parameter."]
+
+    if m == "power_law":
+        return "dimensionless", []
+
+    if m in {
+        "polynomial_deg2",
+        "polynomial_deg3",
+        "piecewise_spline",
+        "summary_stats",
+        "repeat_group_sample_sem",
+    }:
+        if yu:
+            return yu, []
+        return "dimensionless", []
+
+    if yu and xu:
+        return f"{yu}/{xu}", []
+    if yu:
+        return yu, []
+    return "dimensionless", []
+
+
+def format_value_with_uncertainty(value: float, uncertainty: float) -> dict[str, Any]:
+    """Deterministically round uncertainty (V3 rule) and align primary value via Decimal.
+
+    Rules:
+    - If leading digit of uncertainty is 1 or 2 -> keep 2 significant figures; else 1 sig fig.
+    - Round uncertainty UP (ceiling) to that significant place.
+    - Align value using ROUND_HALF_UP to the same last decimal digit as the rounded uncertainty,
+      preserving trailing zeros in fixed-decimal formatted strings.
+    """
+    u_is_valid = math.isfinite(uncertainty) and uncertainty > 0.0
+    u_raw = float(uncertainty) if u_is_valid else 1e-6
+    d_u = Decimal(f"{u_raw:.12g}")
+
+    exp = d_u.adjusted()
+    mantissa = d_u.scaleb(-exp)
+    leading = int(mantissa.to_integral_value(rounding=ROUND_FLOOR))
+    if leading in (1, 2):
+        sig_figs = 2
+        quant_exp = exp - 1
+    else:
+        sig_figs = 1
+        quant_exp = exp
+
+    q = Decimal(1).scaleb(quant_exp)
+    if quant_exp <= 0:
+        u_dec = d_u.quantize(q, rounding=ROUND_CEILING)
+    else:
+        u_dec = (d_u / q).to_integral_value(rounding=ROUND_CEILING) * q
+
+    v_raw = float(value) if math.isfinite(value) else 0.0
+    d_v = Decimal(f"{v_raw:.12g}")
+
+    if quant_exp <= 0:
+        dec_places = -quant_exp
+        v_dec = d_v.quantize(q, rounding=ROUND_HALF_UP)
+        v_str = f"{v_dec:.{dec_places}f}"
+        u_str = f"{u_dec:.{dec_places}f}"
+    else:
+        dec_places = 0
+        v_dec = (d_v / q).to_integral_value(rounding=ROUND_HALF_UP) * q
+        v_str = f"{v_dec:.0f}"
+        u_str = f"{u_dec:.0f}"
+
+    return {
+        "value_raw": v_raw,
+        "value_rounded": float(v_dec),
+        "value_formatted": v_str,
+        "uncertainty_raw": u_raw,
+        "uncertainty_rounded": float(u_dec),
+        "uncertainty_formatted": u_str,
+        "sig_figs": sig_figs,
+        "decimal_places": dec_places,
+        "formatted_pair": f"{v_str} ± {u_str}",
+    }
+
+
+def format_scientific_with_uncertainty(
+    value: float,
+    uncertainty: float,
+    unit: str = "",
+) -> dict[str, Any]:
+    """Deterministically format extreme-scale quantity with V3 uncertainty rules in scientific notation."""
+    u_is_valid = math.isfinite(uncertainty) and uncertainty > 0.0
+    v_raw = float(value) if math.isfinite(value) else 0.0
+    d_v = Decimal(f"{v_raw:.12g}")
+
+    if not u_is_valid:
+        exp = d_v.adjusted() if d_v != 0 else 0
+        m_v = d_v.scaleb(-exp)
+        v_str = f"{m_v:.3f}"
+        unit_sfx = f" {unit.strip()}" if str(unit or "").strip() else ""
+        if abs(exp) >= 3:
+            formatted = f"({v_str} ± 0.000) × 10^{exp}{unit_sfx}"
+        else:
+            formatted = f"{d_v:.4f} ± 0.0000{unit_sfx}"
+        return {
+            "value_raw": v_raw,
+            "uncertainty_raw": 0.0,
+            "value_rounded": float(d_v),
+            "uncertainty_rounded": 0.0,
+            "mantissa_value": v_str,
+            "mantissa_uncertainty": "0.000",
+            "exponent": exp,
+            "sig_figs": 0,
+            "unit": str(unit or "").strip(),
+            "formatted_scientific": formatted,
+        }
+
+    u_raw = float(uncertainty)
+    d_u = Decimal(f"{u_raw:.12g}")
+    u_exp = d_u.adjusted()
+    mantissa_u = d_u.scaleb(-u_exp)
+    leading = int(mantissa_u.to_integral_value(rounding=ROUND_FLOOR))
+    if leading in (1, 2):
+        sig_figs = 2
+        quant_exp = u_exp - 1
+    else:
+        sig_figs = 1
+        quant_exp = u_exp
+
+    q = Decimal(1).scaleb(quant_exp)
+    if quant_exp <= 0:
+        u_dec = d_u.quantize(q, rounding=ROUND_CEILING)
+        v_dec = d_v.quantize(q, rounding=ROUND_HALF_UP)
+    else:
+        u_dec = (d_u / q).to_integral_value(rounding=ROUND_CEILING) * q
+        v_dec = (d_v / q).to_integral_value(rounding=ROUND_HALF_UP) * q
+
+    if v_dec != 0:
+        common_exp = v_dec.adjusted()
+    else:
+        common_exp = u_dec.adjusted()
+
+    m_dec_places = max(0, common_exp - quant_exp)
+    m_v = v_dec.scaleb(-common_exp)
+    m_u = u_dec.scaleb(-common_exp)
+    mv_str = f"{m_v:.{m_dec_places}f}"
+    mu_str = f"{m_u:.{m_dec_places}f}"
+
+    unit_clean = _clean_unit(unit)
+    unit_sfx = f" {unit_clean}" if unit_clean else ""
+    if abs(common_exp) >= 3:
+        formatted = f"({mv_str} ± {mu_str}) × 10^{common_exp}{unit_sfx}"
+    else:
+        if quant_exp <= 0:
+            dec_places = -quant_exp
+            vf = f"{v_dec:.{dec_places}f}"
+            uf = f"{u_dec:.{dec_places}f}"
+        else:
+            vf = f"{v_dec:.0f}"
+            uf = f"{u_dec:.0f}"
+        formatted = f"{vf} ± {uf}{unit_sfx}"
+
+    return {
+        "value_raw": v_raw,
+        "uncertainty_raw": u_raw,
+        "value_rounded": float(v_dec),
+        "uncertainty_rounded": float(u_dec),
+        "mantissa_value": mv_str,
+        "mantissa_uncertainty": mu_str,
+        "exponent": common_exp,
+        "sig_figs": sig_figs,
+        "unit": unit_clean,
+        "formatted_scientific": formatted,
+    }
+
+
+# Atomic units: symbol -> (Decimal scale to SI, SI symbol powers, SI base dimensions)
+_UNIT_ATOM_SPECS: dict[str, tuple[Decimal, dict[str, int], dict[str, int]]] = {
+    # Length
+    "km": (Decimal("1e3"), {"m": 1}, {"m": 1}),
+    "m": (Decimal("1"), {"m": 1}, {"m": 1}),
+    "dm": (Decimal("1e-1"), {"m": 1}, {"m": 1}),
+    "cm": (Decimal("1e-2"), {"m": 1}, {"m": 1}),
+    "mm": (Decimal("1e-3"), {"m": 1}, {"m": 1}),
+    "um": (Decimal("1e-6"), {"m": 1}, {"m": 1}),
+    "nm": (Decimal("1e-9"), {"m": 1}, {"m": 1}),
+    # Volume
+    "L": (Decimal("1e-3"), {"m": 3}, {"m": 3}),
+    "mL": (Decimal("1e-6"), {"m": 3}, {"m": 3}),
+    "uL": (Decimal("1e-9"), {"m": 3}, {"m": 3}),
+    # Mass
+    "kg": (Decimal("1"), {"kg": 1}, {"kg": 1}),
+    "g": (Decimal("1e-3"), {"kg": 1}, {"kg": 1}),
+    "mg": (Decimal("1e-6"), {"kg": 1}, {"kg": 1}),
+    "ug": (Decimal("1e-9"), {"kg": 1}, {"kg": 1}),
+    # Time
+    "s": (Decimal("1"), {"s": 1}, {"s": 1}),
+    "ms": (Decimal("1e-3"), {"s": 1}, {"s": 1}),
+    "us": (Decimal("1e-6"), {"s": 1}, {"s": 1}),
+    "ns": (Decimal("1e-9"), {"s": 1}, {"s": 1}),
+    "min": (Decimal("60"), {"s": 1}, {"s": 1}),
+    "h": (Decimal("3600"), {"s": 1}, {"s": 1}),
+    # Current
+    "A": (Decimal("1"), {"A": 1}, {"A": 1}),
+    "mA": (Decimal("1e-3"), {"A": 1}, {"A": 1}),
+    "uA": (Decimal("1e-6"), {"A": 1}, {"A": 1}),
+    # Temperature
+    "K": (Decimal("1"), {"K": 1}, {"K": 1}),
+    "C": (Decimal("1"), {"K": 1}, {"K": 1}),
+    # Voltage
+    "kV": (Decimal("1e3"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
+    "V": (Decimal("1"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
+    "mV": (Decimal("1e-3"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
+    "uV": (Decimal("1e-6"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
+    # Resistance
+    "MOhm": (Decimal("1e6"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
+    "kOhm": (Decimal("1e3"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
+    "Ohm": (Decimal("1"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
+    "mOhm": (Decimal("1e-3"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
+    # Capacitance
+    "F": (Decimal("1"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    "mF": (Decimal("1e-3"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    "uF": (Decimal("1e-6"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    "nF": (Decimal("1e-9"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    "pF": (Decimal("1e-12"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    # Magnetic flux density
+    "T": (Decimal("1"), {"T": 1}, {"kg": 1, "s": -2, "A": -1}),
+    "mT": (Decimal("1e-3"), {"T": 1}, {"kg": 1, "s": -2, "A": -1}),
+    "uT": (Decimal("1e-6"), {"T": 1}, {"kg": 1, "s": -2, "A": -1}),
+    # Frequency
+    "THz": (Decimal("1e12"), {"Hz": 1}, {"s": -1}),
+    "GHz": (Decimal("1e9"), {"Hz": 1}, {"s": -1}),
+    "MHz": (Decimal("1e6"), {"Hz": 1}, {"s": -1}),
+    "kHz": (Decimal("1e3"), {"Hz": 1}, {"s": -1}),
+    "Hz": (Decimal("1"), {"Hz": 1}, {"s": -1}),
+    # Force
+    "kN": (Decimal("1e3"), {"N": 1}, {"kg": 1, "m": 1, "s": -2}),
+    "N": (Decimal("1"), {"N": 1}, {"kg": 1, "m": 1, "s": -2}),
+    "mN": (Decimal("1e-3"), {"N": 1}, {"kg": 1, "m": 1, "s": -2}),
+    # Pressure / viscosity base
+    "GPa": (Decimal("1e9"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    "MPa": (Decimal("1e6"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    "kPa": (Decimal("1e3"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    "Pa": (Decimal("1"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    "mPa": (Decimal("1e-3"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    # Energy
+    "kJ": (Decimal("1e3"), {"J": 1}, {"kg": 1, "m": 2, "s": -2}),
+    "J": (Decimal("1"), {"J": 1}, {"kg": 1, "m": 2, "s": -2}),
+    "mJ": (Decimal("1e-3"), {"J": 1}, {"kg": 1, "m": 2, "s": -2}),
+    # Power
+    "kW": (Decimal("1e3"), {"W": 1}, {"kg": 1, "m": 2, "s": -3}),
+    "W": (Decimal("1"), {"W": 1}, {"kg": 1, "m": 2, "s": -3}),
+    "mW": (Decimal("1e-3"), {"W": 1}, {"kg": 1, "m": 2, "s": -3}),
+    # Angle
+    "rad": (Decimal("1"), {"rad": 1}, {"rad": 1}),
+    "deg": (Decimal("0.01745329251994329576923690768"), {"rad": 1}, {"rad": 1}),
+}
+
+_SUPERSCRIPT_TRANS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+
+
+def _strip_outer_balanced_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        matched_end = False
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    matched_end = i == (len(s) - 1)
+                    break
+        if matched_end:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def canonicalize_unit_symbol(unit_str: str) -> str:
+    """Normalize equivalent physical unit symbols to canonical form."""
+    u = _strip_outer_balanced_parens(str(unit_str or ""))
+    if not u or u.lower() == "unit":
+        return ""
+    if u in {"℃", "°C", "°c"} or u.lower() in {"c", "degc", "celsius"}:
+        return "C"
+    if u.lower() in {"k", "kelvin"}:
+        return "K"
+    if u in {"°", "deg"} or u.lower() in {"deg", "degree", "degrees"}:
+        return "deg"
+    if u in {"Ω", "Ω"} or u.lower() in {"ohm", "ohms"}:
+        return "Ohm"
+    if u in {"kΩ", "kΩ", "KΩ", "KΩ"} or u.lower() in {"kohm", "kohms"}:
+        return "kOhm"
+    if u in {"MΩ", "MΩ"} or u.lower() in {"mohm_mega"} or u == "MOhm":
+        return "MOhm"
+    if u in {"mΩ", "mΩ", "mOhm"} or u.lower() == "mohm":
+        return "mOhm"
+    if u in {"μm", "µm", "um"}:
+        return "um"
+    if u in {"μg", "µg", "ug"}:
+        return "ug"
+    if u in {"μV", "µV", "uV"}:
+        return "uV"
+    if u in {"μA", "µA", "uA"}:
+        return "uA"
+    if u in {"μs", "µs", "us"}:
+        return "us"
+    if u in {"μF", "µF", "uF"}:
+        return "uF"
+    if u in {"μT", "µT", "uT"}:
+        return "uT"
+    if u in {"mL", "ml"}:
+        return "mL"
+    if u in {"μL", "µL", "μl", "µl", "uL", "ul"}:
+        return "uL"
+    if u in {"L", "l"}:
+        return "L"
+    if u.lower() in {"m", "dm", "cm", "mm", "nm", "km", "kg", "g", "mg", "s", "ms", "ns", "min", "h", "rad"}:
+        return u.lower()
+    return u
+
+
+def _preprocess_unit_expr(unit_str: str) -> str:
+    s = _strip_outer_balanced_parens(str(unit_str or ""))
+    s = s.replace("℃", "C").replace("°C", "C").replace("°c", "C")
+    s = s.replace("°", "deg")
+    s = s.replace("μ", "u").replace("µ", "u").replace("Ω", "Ohm").replace("Ω", "Ohm")
+    s = re.sub(
+        r"[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+",
+        lambda m: "^" + m.group(0).translate(_SUPERSCRIPT_TRANS),
+        s,
+    )
+    s = re.sub(r"\^+", "^", s)
+    s = s.replace("·", "*").replace("⋅", "*").replace("•", "*").replace("×", "*")
+    s = re.sub(r"\s+", "", s)
+    return _strip_outer_balanced_parens(s)
+
+
+def _tokenize_unit_expr(expr: str) -> list[str]:
+    tokens = re.findall(r"\*\*|\^|\*|/|\(|\)|-?\d+|[A-Za-z_]+", expr)
+    joined = "".join(tokens)
+    if joined != expr:
+        raise ValueError(f"UNIT_SYNTAX_INVALID: '{expr}'")
+    return tokens
+
+
+def _parse_unit_to_si_components(unit_str: str) -> tuple[Decimal, dict[str, int], dict[str, int]]:
+    """Parse a simple or compound unit expression into (scale_to_SI, base_dims, si_symbol_powers)."""
+    cleaned = _preprocess_unit_expr(unit_str)
+    if not cleaned or cleaned.lower() in {"dimensionless", "1", "无量纲", "unit"}:
+        return Decimal("1"), {}, {}
+
+    tokens = _tokenize_unit_expr(cleaned)
+    pos = 0
+
+    def _merge_pow(
+        target: dict[str, int],
+        src: dict[str, int],
+        power: int,
+    ) -> None:
+        for k, v in src.items():
+            nv = target.get(k, 0) + v * power
+            if nv == 0:
+                target.pop(k, None)
+            else:
+                target[k] = nv
+
+    def _parse_expr() -> tuple[Decimal, dict[str, int], dict[str, int]]:
+        nonlocal pos
+        scale, dims, syms = _parse_factor()
+        while pos < len(tokens) and tokens[pos] in {"*", "/"}:
+            op = tokens[pos]
+            pos += 1
+            r_scale, r_dims, r_syms = _parse_factor()
+            if op == "*":
+                scale = scale * r_scale
+                _merge_pow(dims, r_dims, 1)
+                _merge_pow(syms, r_syms, 1)
+            else:
+                scale = scale / r_scale
+                _merge_pow(dims, r_dims, -1)
+                _merge_pow(syms, r_syms, -1)
+        return scale, dims, syms
+
+    def _parse_factor() -> tuple[Decimal, dict[str, int], dict[str, int]]:
+        nonlocal pos
+        if pos >= len(tokens):
+            raise ValueError(f"UNIT_SYNTAX_INVALID: unexpected end of '{unit_str}'")
+        tok = tokens[pos]
+        if tok == "(":
+            pos += 1
+            scale, dims, syms = _parse_expr()
+            if pos >= len(tokens) or tokens[pos] != ")":
+                raise ValueError(f"UNIT_SYNTAX_INVALID: unmatched '(' in '{unit_str}'")
+            pos += 1
+        elif tok == "1":
+            pos += 1
+            scale, dims, syms = Decimal("1"), {}, {}
+        else:
+            pos += 1
+            atom = canonicalize_unit_symbol(tok)
+            if atom not in _UNIT_ATOM_SPECS:
+                raise ValueError(f"UNIT_UNRECOGNIZED: '{tok}' in '{unit_str}'")
+            a_scale, a_si_syms, a_dims = _UNIT_ATOM_SPECS[atom]
+            scale = a_scale
+            dims = dict(a_dims)
+            syms = dict(a_si_syms)
+
+        exp_val = 1
+        if pos < len(tokens) and tokens[pos] in {"^", "**"}:
+            pos += 1
+            if pos >= len(tokens):
+                raise ValueError(f"UNIT_SYNTAX_INVALID: missing exponent in '{unit_str}'")
+            try:
+                exp_val = int(tokens[pos])
+            except ValueError as exc:
+                raise ValueError(f"UNIT_SYNTAX_INVALID: non-integer exponent '{tokens[pos]}' in '{unit_str}'") from exc
+            pos += 1
+
+        if exp_val != 1:
+            if exp_val >= 0:
+                scale = scale ** exp_val
+            else:
+                scale = Decimal("1") / (scale ** (-exp_val))
+            dims = {k: v * exp_val for k, v in dims.items() if v * exp_val != 0}
+            syms = {k: v * exp_val for k, v in syms.items() if v * exp_val != 0}
+        return scale, dims, syms
+
+    out_scale, out_dims, out_syms = _parse_expr()
+    if pos != len(tokens):
+        raise ValueError(f"UNIT_SYNTAX_INVALID: trailing tokens in '{unit_str}'")
+    return out_scale, out_dims, out_syms
+
+
+def _format_si_symbol_map(syms: dict[str, int]) -> str:
+    if not syms:
+        return "dimensionless"
+    num = [(k, v) for k, v in syms.items() if v > 0]
+    den = [(k, -v) for k, v in syms.items() if v < 0]
+
+    def _fmt_part(items: list[tuple[str, int]]) -> str:
+        return "*".join(f"{k}^{p}" if p != 1 else k for k, p in items)
+
+    num_str = _fmt_part(num) if num else "1"
+    if not den:
+        return num_str
+    den_str = _fmt_part(den)
+    if len(den) > 1:
+        return f"{num_str}/({den_str})"
+    return f"{num_str}/{den_str}"
+
+
+def normalize_unit_to_si(unit_str: str) -> tuple[float, str, str | None]:
+    """Normalize a simple or compound unit into SI base/derived symbol with exact scale factor."""
+    raw = str(unit_str or "").strip()
+    if not raw or raw.lower() == "unit":
+        return 1.0, "", None
+    scale_dec, _, syms = _parse_unit_to_si_components(raw)
+    si_unit = _format_si_symbol_map(syms)
+    factor = float(scale_dec)
+    canon_raw = canonicalize_unit_symbol(_preprocess_unit_expr(raw))
+    if canon_raw == si_unit and factor == 1.0:
+        return 1.0, si_unit, None
+    note = f"Normalized unit '{raw}' -> SI '{si_unit}' (factor={factor:g})"
+    return factor, si_unit, note
+
+
+def convert_unit_scale(value: float, from_unit: str, to_unit: str) -> tuple[float, float, str | None]:
+    """Scale numeric quantity across compatible simple or compound SI units, or raise on mismatch."""
+    fu = _clean_unit(from_unit)
+    tu = _clean_unit(to_unit)
+    if not fu or not tu:
+        return float(value), 1.0, None
+    fu_canon = canonicalize_unit_symbol(_preprocess_unit_expr(fu))
+    tu_canon = canonicalize_unit_symbol(_preprocess_unit_expr(tu))
+    if fu_canon == tu_canon:
+        return float(value), 1.0, "identity_same_unit"
+    f_scale, f_dims, _ = _parse_unit_to_si_components(fu)
+    t_scale, t_dims, _ = _parse_unit_to_si_components(tu)
+    if f_dims != t_dims:
+        raise ValueError(f"UNIT_DIMENSION_INCOMPATIBLE: '{from_unit}' -> '{to_unit}'")
+    ratio = f_scale / t_scale
+    factor = float(ratio)
+    if ratio == Decimal("1") and fu_canon == tu_canon:
+        return float(value), 1.0, "identity_same_unit"
+    return (
+        float(value) * factor,
+        factor,
+        f"Converted unit '{from_unit}' -> '{to_unit}' (factor={factor:g})",
+    )
+
+
+def compute_type_b_uncertainty(
+    delta_inst: float,
+    distribution: str = "uniform",
+    k_factor: float | None = None,
+) -> tuple[float, str]:
+    """Compute Type B standard uncertainty u_B from instrument maximum permissible error."""
+    delta = abs(float(delta_inst))
+    dist = str(distribution or "uniform").strip().lower()
+    if k_factor is not None and math.isfinite(float(k_factor)) and float(k_factor) > 0.0:
+        kf = float(k_factor)
+        return delta / kf, f"{delta:g}/{kf:g} ({dist or 'custom_k'})"
+    if dist in {"normal", "gaussian"}:
+        return delta / 2.0, f"{delta:g}/2 (normal k=2)"
+    if dist in {"normal_k3", "3sigma"}:
+        return delta / 3.0, f"{delta:g}/3 (normal k=3)"
+    if dist in {"triangular", "tri"}:
+        return delta / math.sqrt(6.0), f"{delta:g}/sqrt(6) (triangular)"
+    return delta / math.sqrt(3.0), f"{delta:g}/sqrt(3) (uniform)"
+
+
+def compute_ols_slope_u_b(
+    xs: list[float],
+    u_b_y: float,
+    is_hysteresis_mean: bool = False,
+) -> tuple[float, str]:
+    """Propagate reading Type B uncertainty u_B(y) to OLS linear slope u_B(k) = u_B(y) / sqrt(S_xx)."""
+    if u_b_y <= 0.0 or not math.isfinite(u_b_y) or len(xs) < 2:
+        return 0.0, "zero_sxx_or_ub"
+    mean_x = sum(xs) / len(xs)
+    s_xx = sum((float(x) - mean_x) ** 2 for x in xs)
+    if s_xx <= 1e-30:
+        return 0.0, "zero_sxx_or_ub"
+    u_b_slope = float(u_b_y) / math.sqrt(s_xx)
+    if is_hysteresis_mean:
+        basis = (
+            f"u_B(y)/sqrt(S_xx) with correlated-instrument conservative mean policy "
+            f"(u_B(y)={u_b_y:.6g}, S_xx={s_xx:.6g})"
+        )
+    else:
+        basis = f"u_B(y)/sqrt(S_xx) (u_B(y)={u_b_y:.6g}, S_xx={s_xx:.6g})"
+    return u_b_slope, basis
+
+
+def verify_report_v3_consistency(
+    report_markdown: str,
+    val_formatted: str,
+    uc_formatted: str,
+    decimal_places: int,
+) -> tuple[bool, list[str]]:
+    """Shared strict [V3-CL-05] verifier for summary, tables, scientific notation, and conclusions.
+
+    Checks:
+    1. All formal `±` / `+/-` expressions (including scientific scaling `× 10^k`) align decimals & match [V3-CL-05].
+    2. Formal rounded summary table rows/columns (whitelisting raw disclosures) match `val_formatted` & `uc_formatted`.
+    3. Report contains BOTH formal primary value AND formal uncertainty (missing uncertainty fails).
+    4. Summary/conclusion prose assertions (excluding raw/intermediate quantities) never omit uncertainty
+       or truncate/mismatch `val_formatted` ("head-right / tail-wrong" prevention).
+    """
+    reasons: list[str] = []
+    norm = str(report_markdown or "").replace("−", "-")
+    val_fmt = str(val_formatted)
+    uc_fmt = str(uc_formatted)
+    dec_places = int(decimal_places)
+    is_zero_uc = float(uc_fmt) == 0.0
+
+    sup_trans = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+    pm_pair_re = re.compile(
+        r"(?:\(\s*)?(?P<p>[+-]?\d+(?:\.\d+)?)\s*(?:±|\+/-)\s*(?P<u>\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?:\s*\))?"
+        r"(?:\s*(?:[×\*]|(?<=\s)x(?=\s*10))\s*10\s*(?:\^\{?(?P<exp1>[+-]?\d+)\}?|(?P<exp2>[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)))?"
+    )
+    num_tok_re = re.compile(
+        r"(?<![A-Za-z0-9_.\-])([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:\s*[×\*]\s*10(?:\^\{?[+-]?\d+\}?|[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+))?)"
+    )
+
+    def _expected_at_scale(scale_exp: int) -> tuple[str, str]:
+        d_p = Decimal(val_fmt).scaleb(-scale_exp)
+        d_u = Decimal(uc_fmt).scaleb(-scale_exp)
+        dec_at_scale = max(0, dec_places + scale_exp)
+        q_s = Decimal(1).scaleb(-dec_at_scale) if dec_at_scale > 0 else Decimal(1)
+        exp_p = f"{d_p.quantize(q_s):.{dec_at_scale}f}" if dec_at_scale > 0 else f"{d_p:.0f}"
+        exp_u = f"{d_u.quantize(q_s):.{dec_at_scale}f}" if dec_at_scale > 0 else f"{d_u:.0f}"
+        return exp_p, exp_u
+
+    def _strip_md(s: str) -> str:
+        return s.replace("**", "").replace("__", "").replace("`", "").strip()
+
+    def _parse_num_and_scale(tok: str) -> tuple[str, str | None, int] | None:
+        s = _strip_md(tok)
+        m = re.match(
+            r"^(?P<num>[+-]?\d+(?:\.\d+)?)(?:[eE](?P<sci_e>[+-]?\d+))?"
+            r"(?:\s*[×\*]\s*10\s*(?:\^\{?(?P<exp1>[+-]?\d+)\}?|(?P<exp2>[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)))?$",
+            s,
+        )
+        if not m:
+            return None
+        exp1, exp2, sci_e = m.group("exp1"), m.group("exp2"), m.group("sci_e")
+        scale = int(exp1) if exp1 else (int(exp2.translate(sup_trans)) if exp2 else 0)
+        return m.group("num"), sci_e, scale
+
+    def _uc_matches_expected(tok: str) -> bool:
+        parsed = _parse_num_and_scale(tok)
+        if not parsed:
+            return False
+        num_s, sci_e, scale = parsed
+        if is_zero_uc:
+            return float(num_s) == 0.0
+        if sci_e is not None:
+            sc = int(sci_e)
+            exp_u = _expected_at_scale(sc)[1]
+            # Normalize scientific mantissa like 1.8e-02 -> exp=-2 -> expected '1.8' or '1.2'
+            d_u_exp = Decimal(uc_fmt).scaleb(-sc)
+            return Decimal(num_s) == d_u_exp and len(num_s.split(".", 1)[1] if "." in num_s else "") >= (
+                len(str(d_u_exp.normalize()).split(".", 1)[1]) if "." in str(d_u_exp.normalize()) else 0
+            )
+        exp_u = _expected_at_scale(scale)[1]
+        if num_s == exp_u:
+            return True
+        # Also allow compact scientific presentation like 1.2e-06 (2 sig figs) if not in ± pair
+        if scale != 0:
+            d_u_scaled = Decimal(uc_fmt).scaleb(-scale)
+            return Decimal(num_s) == d_u_scaled
+        return False
+
+    # A) Check all ± / +/- pairs across the entire report
+    has_valid_pm_pair = False
+    for m in pm_pair_re.finditer(norm):
+        p_str = m.group("p")
+        u_str = m.group("u")
+        if "e" in u_str.lower():
+            reasons.append(
+                f"Report precision mismatch per [V3-CL-05]: '{m.group(0).strip()}' mixes fixed primary with exponential u_c "
+                f"(expected '{val_fmt} ± {uc_fmt}')"
+            )
+            continue
+        dp_p = len(p_str.split(".", 1)[1]) if "." in p_str else 0
+        dp_u = len(u_str.split(".", 1)[1]) if "." in u_str else 0
+        exp1, exp2 = m.group("exp1"), m.group("exp2")
+        scale_exp = int(exp1) if exp1 else (int(exp2.translate(sup_trans)) if exp2 else 0)
+        exp_p_str, exp_u_str = _expected_at_scale(scale_exp)
+        if is_zero_uc and p_str == val_fmt and float(u_str) == 0.0:
+            has_valid_pm_pair = True
+            continue
+        if dp_p != dp_u:
+            reasons.append(
+                f"Report alignment mismatch per [V3-CL-05]: '{m.group(0).strip()}' has {dp_p} vs {dp_u} decimals, "
+                f"expected '{exp_p_str} ± {exp_u_str}'" + (f" × 10^{scale_exp}" if scale_exp else "")
+            )
+            continue
+        if p_str != exp_p_str or u_str != exp_u_str:
+            reasons.append(
+                f"Report rounding value mismatch per [V3-CL-05]: '{m.group(0).strip()}' != "
+                f"expected '{exp_p_str} ± {exp_u_str}'" + (f" × 10^{scale_exp}" if scale_exp else "")
+            )
+            continue
+        has_valid_pm_pair = True
+
+    # B) Check formal Markdown summary tables (ignoring explicitly whitelisted raw/process disclosures)
+    raw_row_markers = (
+        "primary_value_raw",
+        "u_c_raw",
+        "原始",
+        "未修约",
+        "拟合原始",
+        "拟合值",
+        "拟合斜率",
+        "斜率",
+        "截距",
+        "相关系数",
+        "标准误",
+        "stderr",
+        "u_a",
+        "u_b",
+        "g_stat",
+        "g_crit",
+        "clean_n",
+        "有效样本",
+        "p 值",
+        "p-value",
+        "有效数字位数",
+        "sig_figs",
+        "decimal_places",
+        "小数位",
+        "r₀",
+        "r0",
+    )
+    rounded_primary_markers = (
+        "primary_value_formatted",
+        "primary_value_rounded",
+        "修约值",
+        "报告值",
+        "最终结果",
+        "主值",
+    )
+    rounded_uc_markers = (
+        "u_c_formatted",
+        "u_c_rounded",
+        "合成标准不确定度",
+        "u_c（修约",
+        "u_c(修约",
+        "u_c 修约",
+        "不确定度",
+    )
+
+    table_has_primary_ok = False
+    table_has_uc_ok = False
+    lines = norm.splitlines()
+    current_headers: list[str] = []
+    in_table = False
+
+    for ln in lines:
+        s_ln = ln.strip()
+        if not (s_ln.startswith("|") and s_ln.endswith("|")):
+            in_table = False
+            current_headers = []
+            continue
+        cells = [_strip_md(c) for c in s_ln.strip("|").split("|")]
+        if all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "")) for c in cells if c):
+            in_table = True
+            continue
+        if not in_table and not current_headers:
+            current_headers = [c.lower() for c in cells]
+            continue
+
+        # Skip clause traceability tables (e.g. | 结论 / 处理 | 依据条款 | 说明 |)
+        if any("条款" in h or "clause" in h for h in current_headers):
+            continue
+
+        row_label = cells[0].lower() if cells else ""
+        # Check multi-column header structure (e.g. | 量 | 符号 | 原始值 (raw) | 修约值 |)
+        has_multi_rounded_col = any(("修约" in h or "rounded" in h or "formatted" in h) for h in current_headers)
+        if has_multi_rounded_col:
+            p_col_idx = next(
+                (i for i, h in enumerate(current_headers) if "修约" in h or "formatted" in h or "主值" in h),
+                None,
+            )
+            u_col_idx = next(
+                (i for i, h in enumerate(current_headers) if "不确定度" in h or "u_c" in h),
+                None,
+            )
+            if p_col_idx is not None and p_col_idx < len(cells):
+                if any(k in row_label for k in ("主值", "primary", "重力加速度", "温度系数", "结果")) and not any(
+                    rk in row_label for rk in ("u_c", "不确定度", "u_a", "u_b")
+                ):
+                    p_tokens = num_tok_re.findall(cells[p_col_idx])
+                    if p_tokens:
+                        p_num, _, sc = _parse_num_and_scale(p_tokens[0]) or (p_tokens[0], None, 0)
+                        exp_p = _expected_at_scale(sc)[0]
+                        if p_num == exp_p:
+                            table_has_primary_ok = True
+                        else:
+                            reasons.append(
+                                f"Table [V3-CL-05] rounded primary mismatch in '{s_ln}': got '{p_num}', expected '{exp_p}'"
+                            )
+                elif any(k in row_label for k in ("u_c", "不确定度", "uncertainty")) and not any(
+                    rk in row_label for rk in ("u_a", "u_b", "raw", "原始")
+                ):
+                    u_tokens = num_tok_re.findall(cells[p_col_idx])
+                    if u_tokens:
+                        if _uc_matches_expected(u_tokens[0]):
+                            table_has_uc_ok = True
+                        else:
+                            reasons.append(
+                                f"Table [V3-CL-05] rounded u_c mismatch in '{s_ln}': got '{u_tokens[0]}', expected '{uc_fmt}'"
+                            )
+            if u_col_idx is not None and p_col_idx is not None and u_col_idx != p_col_idx and u_col_idx < len(cells):
+                p_tokens = num_tok_re.findall(cells[p_col_idx])
+                u_tokens = num_tok_re.findall(cells[u_col_idx])
+                if p_tokens and u_tokens:
+                    p_num, _, sc = _parse_num_and_scale(p_tokens[0]) or (p_tokens[0], None, 0)
+                    exp_p = _expected_at_scale(sc)[0]
+                    if p_num == exp_p and _uc_matches_expected(u_tokens[0]):
+                        table_has_primary_ok = True
+                        table_has_uc_ok = True
+                    else:
+                        reasons.append(
+                            f"Table [V3-CL-05] paired column mismatch in '{s_ln}': expected '{val_fmt}' and '{uc_fmt}'"
+                        )
+            continue
+
+        # Standard 2-column key-value table: whitelist skip explicit raw disclosures unless marked 修约/formatted
+        is_explicit_rounded = any(k in row_label for k in ("修约", "formatted", "rounded", "最终结果")) and (
+            "raw" not in row_label and "原始" not in row_label
+        )
+        if not is_explicit_rounded and any(rk in row_label for rk in raw_row_markers):
+            continue
+
+        val_cell = cells[1] if len(cells) >= 2 else ""
+        if pm_pair_re.search(val_cell):
+            # Already checked in section A
+            if any(rk in row_label for rk in rounded_primary_markers) or "结果" in row_label:
+                table_has_primary_ok = True
+                table_has_uc_ok = True
+            continue
+
+        if any(k in row_label for k in rounded_primary_markers) and "u_c" not in row_label and "不确定度" not in row_label:
+            p_tokens = num_tok_re.findall(val_cell)
+            if p_tokens:
+                p_num, _, sc = _parse_num_and_scale(p_tokens[0]) or (p_tokens[0], None, 0)
+                exp_p = _expected_at_scale(sc)[0]
+                if p_num == exp_p:
+                    table_has_primary_ok = True
+                else:
+                    reasons.append(
+                        f"Table [V3-CL-05] rounded primary mismatch in '{s_ln}': got '{p_num}', expected '{exp_p}'"
+                    )
+        elif any(k in row_label for k in rounded_uc_markers) and is_explicit_rounded:
+            u_tokens = num_tok_re.findall(val_cell)
+            if u_tokens:
+                if _uc_matches_expected(u_tokens[0]):
+                    table_has_uc_ok = True
+                else:
+                    reasons.append(
+                        f"Table [V3-CL-05] rounded u_c mismatch in '{s_ln}': got '{u_tokens[0]}', expected '{uc_fmt}'"
+                    )
+
+    # C) Require explicit presence of BOTH primary value AND uncertainty in formal delivery
+    has_valid_table_pair = table_has_primary_ok and table_has_uc_ok
+    if not (has_valid_pm_pair or has_valid_table_pair):
+        reasons.append(
+            f"Report [V3-CL-05] incomplete result delivery: must explicitly report BOTH aligned primary value "
+            f"'{val_fmt}' AND uncertainty '{uc_fmt}' (missing paired uncertainty or rounded table columns)"
+        )
+
+    # D) Enforce consistency in formal Summary & Conclusion prose sections ("head-right / tail-wrong" guard)
+    summary_conclusion_hdr_re = re.compile(
+        r"^#{1,4}\s*.*(?:摘要|总结|结论|结果汇总|最终结果|结果表述|abstract|summary|conclusion|final\s+result)",
+        re.IGNORECASE,
+    )
+    standalone_concl_re = re.compile(
+        r"^(?:最终结果|最终结论|最终测量结果|结论|摘要|summary|conclusion|final\s+result)(?:\s*[:：]|\s+)",
+        re.IGNORECASE,
+    )
+    prose_primary_assign_re = re.compile(
+        r"(?:^|[\s(>：:，,])(?:g|α|alpha|重力加速度|温度系数|主值|最终结果|测量结果)\s*(?:为|是|[=≈:：])\s*"
+        r"(?:\(\s*)?(?P<num>[+-]?\d+(?:\.\d+)?)(?!\s*(?:±|\+/-))",
+        re.IGNORECASE,
+    )
+    raw_prose_skip_re = re.compile(
+        r"(?:primary_value_raw|u_c_raw|原始|未修约|拟合|fit_value|g_fit|alpha_fit|slope|斜率|截距|intercept|4π²/k|4\\pi\^2/k|ols|最小二乘)",
+        re.IGNORECASE,
+    )
+
+    in_target_section = False
+    for raw_ln in lines:
+        stripped_ln = _strip_md(raw_ln)
+        if not stripped_ln:
+            continue
+        if stripped_ln.startswith("#"):
+            in_target_section = bool(summary_conclusion_hdr_re.match(stripped_ln))
+            continue
+        if stripped_ln.startswith("|"):
+            continue
+        is_conclusion_line = in_target_section or bool(standalone_concl_re.match(stripped_ln))
+        if not is_conclusion_line:
+            continue
+        if pm_pair_re.search(stripped_ln):
+            # Paired ± expressions were already validated by Check A
+            continue
+        if raw_prose_skip_re.search(stripped_ln):
+            continue
+
+        m_assign = prose_primary_assign_re.search(stripped_ln)
+        if m_assign:
+            stated_p = m_assign.group("num")
+            has_uc_on_line = (
+                any(kw in stripped_ln.lower() for kw in ("u_c", "uc", "不确定度", "uncertainty"))
+                and any(_uc_matches_expected(tok) for tok in num_tok_re.findall(stripped_ln))
+            )
+            if not has_uc_on_line:
+                reasons.append(
+                    f"Report conclusion/summary omits uncertainty per [V3-CL-05]: '{stripped_ln}' "
+                    f"(expected '{val_fmt} ± {uc_fmt}')"
+                )
+            elif stated_p != val_fmt:
+                reasons.append(
+                    f"Report conclusion/summary primary mismatch per [V3-CL-05]: got '{stated_p}', expected '{val_fmt}'"
+                )
+
+    return len(reasons) == 0, reasons

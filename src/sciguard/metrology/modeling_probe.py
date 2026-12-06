@@ -1,0 +1,432 @@
+"""Pure-Python deterministic data morphology & nonlinearity probe tool via ToolGateway."""
+
+from __future__ import annotations
+
+import csv
+import io
+import math
+import re
+from pathlib import Path
+from typing import Any
+
+from ..kernel.gateway import ToolGateway
+from ..kernel.schemas import Lease, Role, SopStep
+from ..kernel.state_machine import TaskStateMachine
+from .bundle_tools import detect_hysteresis_pairs, validate_numeric_column_values
+
+DEFAULT_MISSING_TOKENS: set[str] = {
+    "",
+    "未记录",
+    "缺失",
+    "无",
+    "N/A",
+    "NA",
+    "n/a",
+    "null",
+    "NULL",
+    "None",
+    "NaN",
+    "nan",
+    "--",
+    "-",
+}
+
+_METADATA_COLUMNS: set[str] = {
+    "record_id",
+    "id",
+    "index",
+    "idx",
+    "trial",
+    "次数",
+    "序号",
+    "experiment_date",
+    "date",
+    "日期",
+    "device_id",
+    "timer_id",
+    "therm_id",
+    "operator",
+    "实验者",
+    "notes",
+    "remark",
+    "备注",
+    "length_unit",
+    "temp_unit",
+    "voltage_unit",
+    "current_unit",
+    "x_unit",
+    "y_unit",
+    "unit",
+    "units",
+    "instrument_id",
+    "delta_inst",
+    "delta_instr",
+    "max_error",
+    "tolerance",
+    "uncertainty_b",
+    "accuracy",
+    "delta_unit",
+    "distribution",
+    "k_factor",
+}
+
+_TEMP_COL_RE = re.compile(r"(?:^|[^a-z])(temp|temperature|t_c|t/℃|t/c|t/k)(?:$|[^a-z])|温度|℃", re.IGNORECASE)
+
+
+def _decode_bytes(raw_bytes: bytes) -> tuple[str, str]:
+    for enc in ("utf-8-sig", "utf-8", "gb18030"):
+        try:
+            return raw_bytes.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace"), "utf-8-replace"
+
+
+def _detect_delimiter(sample_text: str) -> str:
+    first_lines = [ln for ln in sample_text.splitlines() if ln.strip()][:5]
+    for delim in ("\t", ";", "|", ","):
+        counts = [ln.count(delim) for ln in first_lines]
+        if counts and min(counts) >= 1:
+            return delim
+    return ","
+
+
+def _extract_unit_literal(header: str) -> str:
+    h = header.strip()
+    if "/" in h:
+        return h.split("/")[-1].strip()
+    m = re.search(r"[\(\[]([^\)\]]+)[\)\]]$", h)
+    if m:
+        return m.group(1).strip()
+    m_under = re.search(r"_(cm|mm|m|C|K|mV|uV|V|mA|uA|A|kΩ|Ω|ohm|THz|Hz|nm|N|kg|g|s)$", h, re.IGNORECASE)
+    if m_under:
+        return m_under.group(1)
+    return ""
+
+
+def _parse_float(raw: Any, missing_set: set[str]) -> float | None:
+    s = str(raw if raw is not None else "").strip()
+    if s in missing_set:
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float] | None:
+    """Solve square linear system Ax = b via Gaussian elimination with partial pivoting."""
+    n = len(b)
+    mat = [list(a[i]) + [b[i]] for i in range(n)]
+    for col in range(n):
+        pivot_row = max(range(col, n), key=lambda r: abs(mat[r][col]))
+        if abs(mat[pivot_row][col]) < 1e-18:
+            return None
+        if pivot_row != col:
+            mat[col], mat[pivot_row] = mat[pivot_row], mat[col]
+        pivot = mat[col][col]
+        for j in range(col, n + 1):
+            mat[col][j] /= pivot
+        for r in range(n):
+            if r == col:
+                continue
+            factor = mat[r][col]
+            if factor != 0.0:
+                for j in range(col, n + 1):
+                    mat[r][j] -= factor * mat[col][j]
+    return [mat[i][n] for i in range(n)]
+
+
+def _polyfit_r2(xs: list[float], ys: list[float], degree: int) -> float | None:
+    """Fit polynomial of given degree in standardized coordinates and return clipped R^2."""
+    n = len(xs)
+    if n != len(ys) or n < degree + 1:
+        return None
+    y_mean = sum(ys) / n
+    ss_tot = sum((y - y_mean) ** 2 for y in ys)
+    if ss_tot <= 1e-30:
+        return None
+    x_mean = sum(xs) / n
+    x_var = sum((x - x_mean) ** 2 for x in xs) / n
+    x_std = math.sqrt(x_var)
+    if x_std <= 1e-30:
+        return None
+    us = [(x - x_mean) / x_std for x in xs]
+
+    m = degree + 1
+    pows = [[u ** k for k in range(2 * m)] for u in us]
+    a = [[sum(pows[idx][i + j] for idx in range(n)) for j in range(m)] for i in range(m)]
+    b = [sum(pows[idx][i] * ys[idx] for idx in range(n)) for i in range(m)]
+    coeffs = _solve_linear_system(a, b)
+    if coeffs is None:
+        return None
+
+    ss_res = 0.0
+    for idx in range(n):
+        pred = sum(coeffs[k] * pows[idx][k] for k in range(m))
+        diff = ys[idx] - pred
+        ss_res += diff * diff
+    r2 = 1.0 - (ss_res / ss_tot)
+    if not math.isfinite(r2):
+        return None
+    return round(max(0.0, min(1.0, r2)), 6)
+
+
+def _compute_monotonicity(xs: list[float], ys: list[float]) -> str:
+    """Assess monotonicity across unique x values (averaging repeated x replicates)."""
+    by_x: dict[float, list[float]] = {}
+    for x, y in zip(xs, ys):
+        by_x.setdefault(round(x, 9), []).append(y)
+    ordered_x = sorted(by_x.keys())
+    if len(ordered_x) < 2:
+        return "non_monotonic"
+    agg_y = [sum(by_x[k]) / len(by_x[k]) for k in ordered_x]
+    inc = False
+    dec = False
+    for i in range(len(agg_y) - 1):
+        delta = agg_y[i + 1] - agg_y[i]
+        if delta > 1e-12:
+            inc = True
+        elif delta < -1e-12:
+            dec = True
+        if inc and dec:
+            return "non_monotonic"
+    if inc:
+        return "increasing"
+    if dec:
+        return "decreasing"
+    return "non_monotonic"
+
+
+def probe_dataset_modeling_features(
+    gateway: ToolGateway,
+    role: Role,
+    dataset_path: str | Path,
+    x_column: str | None = None,
+    missing_tokens: set[str] | list[str] | None = None,
+    line_range: tuple[int, int] | None = None,
+    state_machine: TaskStateMachine | None = None,
+    lease: Lease | None = None,
+) -> dict[str, Any]:
+    """Compute pure-Python sanitized data morphology & nonlinearity features via ToolGateway."""
+    with gateway.track_tool_call(
+        role=role,
+        tool_name="probe_dataset_modeling_features",
+        sop_step=SopStep.SOP_01_INTAKE,
+        state_machine=state_machine,
+        lease=lease,
+        args_summary=f"dataset={Path(str(dataset_path)).name} x={x_column or 'auto'} line_range={line_range}",
+    ) as trace:
+        res = _probe_dataset_modeling_features_impl(
+            gateway=gateway,
+            role=role,
+            dataset_path=dataset_path,
+            x_column=x_column,
+            missing_tokens=missing_tokens,
+            line_range=line_range,
+            state_machine=state_machine,
+        )
+        trace.result_summary = (
+            f"rows={res['total_rows']} channels={len(res['channels'])} "
+            f"repeat_groups={res['repeat_group_count']}"
+        )
+        return res
+
+
+def _probe_dataset_modeling_features_impl(
+    gateway: ToolGateway,
+    role: Role,
+    dataset_path: str | Path,
+    x_column: str | None = None,
+    missing_tokens: set[str] | list[str] | None = None,
+    line_range: tuple[int, int] | None = None,
+    state_machine: TaskStateMachine | None = None,
+) -> dict[str, Any]:
+    safe_path = gateway.resolve_safe_path(
+        candidate_path=dataset_path,
+        mode="read",
+        role=role,
+        sop_step=SopStep.SOP_01_INTAKE,
+        state_machine=state_machine,
+    )
+    if not safe_path.exists() or not safe_path.is_file():
+        raise FileNotFoundError(f"Dataset not found for probe: {safe_path}")
+
+    raw_text, encoding = _decode_bytes(safe_path.read_bytes())
+    if line_range is not None:
+        s_line, e_line = int(line_range[0]), int(line_range[1])
+        all_lines = raw_text.splitlines()
+        raw_text = "\n".join(all_lines[s_line - 1 : e_line])
+    delim = _detect_delimiter(raw_text)
+    rows = [dict(r) for r in csv.DictReader(io.StringIO(raw_text), delimiter=delim)]
+    headers = list(rows[0].keys()) if rows else [h.strip() for h in (raw_text.splitlines()[0].split(delim) if raw_text.splitlines() else [])]
+    miss_set = set(missing_tokens) if missing_tokens is not None else set(DEFAULT_MISSING_TOKENS)
+
+    # Detect hysteresis load/unload pairs before finalizing channels
+    hysteresis_pairs = detect_hysteresis_pairs(headers, rows)
+    hyst_unit_by_mean = {hp.mean_col: hp.unit_literal for hp in hysteresis_pairs}
+    excluded_single_pass = {c for hp in hysteresis_pairs for c in (hp.load_col, hp.unload_col)}
+
+    # Identify numeric columns (excluding metadata/unit/remark/ledger columns)
+    numeric_cols: list[str] = []
+    parsed_col_vals: dict[str, list[float | None]] = {}
+    for h in headers:
+        if h.strip().lower() in _METADATA_COLUMNS:
+            continue
+        vals = [_parse_float(r.get(h), miss_set) for r in rows]
+        has_num = sum(1 for v in vals if v is not None) >= 1
+        if has_num or (x_column and h == x_column):
+            # Strict guard: raise NON_NUMERIC_ROW_LOSS_BLOCKED if column mixes dirty text
+            strict_vals = validate_numeric_column_values(rows, h, allow_all_missing=True)
+            parsed_col_vals[h] = strict_vals
+            if has_num:
+                numeric_cols.append(h)
+
+    # Ensure derived hysteresis mean columns exist in numeric_cols & parsed_col_vals
+    for hp in hysteresis_pairs:
+        if hp.mean_col not in parsed_col_vals:
+            l_vals = validate_numeric_column_values(rows, hp.load_col, allow_all_missing=True)
+            u_vals = validate_numeric_column_values(rows, hp.unload_col, allow_all_missing=True)
+            parsed_col_vals[hp.mean_col] = [
+                ((lv + uv) / 2.0) if (lv is not None and uv is not None) else None
+                for lv, uv in zip(l_vals, u_vals)
+            ]
+        if hp.mean_col not in numeric_cols:
+            numeric_cols.append(hp.mean_col)
+
+    if not numeric_cols:
+        raise ValueError(f"No numeric measurement columns found in {safe_path.name}")
+
+    # Pick x_column: explicit -> temperature-like header -> first non-hysteresis numeric column
+    if x_column and x_column in parsed_col_vals:
+        chosen_x = x_column
+    else:
+        non_hyst_numeric = [h for h in numeric_cols if h not in excluded_single_pass and h not in hyst_unit_by_mean]
+        chosen_x = next(
+            (h for h in (non_hyst_numeric or numeric_cols) if _TEMP_COL_RE.search(h)),
+            (non_hyst_numeric or numeric_cols)[0],
+        )
+
+    x_unit_literal = _extract_unit_literal(chosen_x)
+    if not x_unit_literal and "temp_unit" in headers:
+        tu_vals = [str(r.get("temp_unit", "")).strip() for r in rows if str(r.get("temp_unit", "")).strip()]
+        if tu_vals:
+            x_unit_literal = tu_vals[0]
+    x_is_temp = bool(_TEMP_COL_RE.search(chosen_x))
+    x_vals = parsed_col_vals[chosen_x]
+
+    # Analyze repeat groups along x_column
+    x_groups: dict[float, list[int]] = {}
+    for idx, xv in enumerate(x_vals):
+        if xv is not None:
+            x_groups.setdefault(round(xv, 9), []).append(idx)
+    unique_x_count = len(x_groups)
+    repeat_group_sizes = [len(x_groups[k]) for k in sorted(x_groups.keys())]
+    has_repeat_groups = any(sz >= 2 for sz in repeat_group_sizes)
+    repeat_group_count = unique_x_count if has_repeat_groups else 0
+
+    # Analyze dependent numeric channels (single-pass load/unload excluded; mean column retained)
+    y_cols = [h for h in numeric_cols if h != chosen_x and h not in excluded_single_pass]
+    channels: list[dict[str, Any]] = []
+    for ch in y_cols:
+        y_vals = parsed_col_vals[ch]
+        paired_x: list[float] = []
+        paired_y: list[float] = []
+        missing_count = 0
+        for xv, yv in zip(x_vals, y_vals):
+            if xv is None or yv is None:
+                missing_count += 1
+            else:
+                paired_x.append(xv)
+                paired_y.append(yv)
+
+        valid_n = len(paired_y)
+        if valid_n == 0:
+            continue
+
+        min_v = min(paired_y)
+        max_v = max(paired_y)
+        dyn_ratio = round(max_v / min_v, 4) if min_v > 0.0 else None
+        mono = _compute_monotonicity(paired_x, paired_y)
+        lin_r2 = _polyfit_r2(paired_x, paired_y, 1) if valid_n >= 3 else None
+        poly2_r2 = _polyfit_r2(paired_x, paired_y, 2) if valid_n >= 4 else None
+        poly3_r2 = _polyfit_r2(paired_x, paired_y, 3) if valid_n >= 4 else None
+
+        pos_pairs = [(xv, yv) for xv, yv in zip(paired_x, paired_y) if yv > 0.0]
+        exp_log_r2 = (
+            _polyfit_r2([p[0] for p in pos_pairs], [math.log(p[1]) for p in pos_pairs], 1)
+            if len(pos_pairs) >= 4
+            else None
+        )
+
+        arrhenius_r2: float | None = None
+        if x_is_temp and len(pos_pairs) >= 4:
+            x_is_kelvin = x_unit_literal.lower() in {"k", "kelvin"} and min(p[0] for p in pos_pairs) > 150.0
+            kelvin_pairs = [
+                (1.0 / (xv if x_is_kelvin else (xv + 273.15)), math.log(yv))
+                for xv, yv in pos_pairs
+                if (xv if x_is_kelvin else (xv + 273.15)) > 0.0
+            ]
+            if len(kelvin_pairs) >= 4:
+                arrhenius_r2 = _polyfit_r2(
+                    [k[0] for k in kelvin_pairs],
+                    [k[1] for k in kelvin_pairs],
+                    1,
+                )
+
+        poly_candidates = [v for v in (poly2_r2, poly3_r2) if v is not None]
+        curv_gain_poly2 = (
+            round(poly2_r2 - lin_r2, 6)
+            if (poly2_r2 is not None and lin_r2 is not None)
+            else None
+        )
+        curv_gain_max = (
+            round(max(poly_candidates) - lin_r2, 6)
+            if (poly_candidates and lin_r2 is not None)
+            else None
+        )
+        best_poly_degree = (
+            3
+            if (poly3_r2 is not None and (poly2_r2 is None or poly3_r2 > poly2_r2))
+            else (2 if poly2_r2 is not None else None)
+        )
+
+        channels.append(
+            {
+                "channel_name": ch,
+                "y_unit_literal": _extract_unit_literal(ch) or hyst_unit_by_mean.get(ch, ""),
+                "valid_n": valid_n,
+                "missing_count": missing_count,
+                "min_val": round(min_v, 6),
+                "max_val": round(max_v, 6),
+                "dynamic_range_ratio": dyn_ratio,
+                "monotonicity": mono,
+                "linear_r2": lin_r2,
+                "poly2_r2": poly2_r2,
+                "poly3_r2": poly3_r2,
+                "arrhenius_log_r2": arrhenius_r2,
+                "exp_log_r2": exp_log_r2,
+                "curvature_gain_poly2": curv_gain_poly2,
+                "curvature_gain_max": curv_gain_max,
+                "best_poly_degree": best_poly_degree,
+                "curvature_gain": curv_gain_max,
+            }
+        )
+
+    return {
+        "dataset_path": str(safe_path),
+        "dataset_filename": safe_path.name,
+        "detected_encoding": encoding,
+        "detected_delimiter": delim,
+        "total_rows": len(rows),
+        "x_column": chosen_x,
+        "x_unit_literal": x_unit_literal,
+        "x_is_temperature": x_is_temp,
+        "unique_x_count": unique_x_count,
+        "has_repeat_groups": has_repeat_groups,
+        "repeat_group_count": repeat_group_count,
+        "repeat_group_sizes": repeat_group_sizes,
+        "hysteresis_pairs": [hp.model_dump(mode="json") for hp in hysteresis_pairs],
+        "channels": channels,
+    }

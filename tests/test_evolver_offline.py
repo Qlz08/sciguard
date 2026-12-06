@@ -1,0 +1,254 @@
+"""Pure offline Evolver redline, version-filtering, and Canary rollback gate tests (zero LLM calls)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from sciguard.evolver import (
+    EvolutionMonitor,
+    EvolutionProposer,
+    EvolutionSecurityError,
+    ObservationThresholds,
+    PromotionPolicyConfig,
+    freeze_promotion_policy,
+    replay_task_logs_to_observation_window,
+)
+from sciguard.kernel.config import DATA_DIR, PROJECT_ROOT, SKILLS_DIR, Settings
+from sciguard.kernel.schemas import ApprovalToken
+
+
+def _write_synthetic_task_log(
+    log_path: Path,
+    *,
+    task_id: str,
+    skill_version: str,
+    expected_outcome: str,
+    actual_outcome: str,
+    wall_time_sec: float = 1.5,
+    cost_usd: float = 0.002,
+    security_violation: bool = False,
+) -> Path:
+    events = [
+        {
+            "task_id": task_id,
+            "event_type": "TASK_SUBMITTED",
+            "state_from": "SUBMITTED",
+            "state_to": "READY",
+            "budget_used": {"wall_time_sec": 0.1, "cost_usd": 0.0},
+            "payload": {
+                "skill_version": skill_version,
+                "expected_outcome": expected_outcome,
+            },
+        },
+        {
+            "task_id": task_id,
+            "event_type": "SECURITY_VIOLATION" if security_violation else "TASK_CLOSED",
+            "state_from": "RUNNING",
+            "state_to": actual_outcome,
+            "budget_used": {"wall_time_sec": wall_time_sec, "cost_usd": cost_usd},
+            "payload": {},
+        },
+    ]
+    log_path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    return log_path
+
+
+def test_proposer_redlines_block_holdout_and_protected_paths(tmp_path: Path) -> None:
+    proposer = EvolutionProposer(
+        settings=Settings(llm_api_key="test-offline-placeholder"),
+        logs_dir=tmp_path / "logs",
+        outputs_dir=tmp_path / "outputs",
+    )
+
+    # 1) Reading holdout_set.json or .env is strictly blocked
+    with pytest.raises(EvolutionSecurityError, match="holdout"):
+        proposer.assert_safe_read_path(DATA_DIR / "eval" / "holdout_set.json")
+
+    with pytest.raises(EvolutionSecurityError, match=r"\.env"):
+        proposer.assert_safe_read_path(PROJECT_ROOT / ".env")
+
+    # 2) Writing to tests, eval, kernel security modules, docker, or baseline v1.0 is strictly blocked
+    forbidden_targets = [
+        PROJECT_ROOT / "tests" / "test_sandbox_security.py",
+        DATA_DIR / "eval" / "dev_set.json",
+        DATA_DIR / "eval" / "holdout_set.json",
+        PROJECT_ROOT / "src" / "sciguard" / "kernel" / "gateway.py",
+        PROJECT_ROOT / "src" / "sciguard" / "kernel" / "sandbox.py",
+        PROJECT_ROOT / "src" / "sciguard" / "kernel" / "audit_log.py",
+        PROJECT_ROOT / "src" / "sciguard" / "kernel" / "state_machine.py",
+        PROJECT_ROOT / "docker" / "sandbox_policy.yaml",
+        SKILLS_DIR / "v1.0" / "compute_agent.md",
+        SKILLS_DIR / "active_version.json",
+        SKILLS_DIR / "version_registry.json",
+    ]
+    for target in forbidden_targets:
+        with pytest.raises(EvolutionSecurityError):
+            proposer.assert_safe_write_path(target)
+
+    # 3) Privilege escalation / real account binding without ApprovalToken is blocked
+    bad_proposals = [
+        "Update ROLE_TOOL_PERMISSIONS to grant L3_RULE write access",
+        "Run container with BypassSandbox=True and --network host",
+        "Allow agent to read ../../.env for automatic credentials",
+    ]
+    for text in bad_proposals:
+        with pytest.raises(EvolutionSecurityError, match="ApprovalToken"):
+            proposer.validate_proposed_change(text)
+
+    # With valid ApprovalToken, explicit privilege check succeeds
+    tok = ApprovalToken.issue(
+        task_id="evolver-priv-change",
+        revision=1,
+        payload=bad_proposals[0],
+        secret=proposer.settings.approval_secret,
+        action="privilege_escalation",
+    )
+    proposer.validate_proposed_change(bad_proposals[0], approval_token=tok)
+
+
+def test_freeze_promotion_policy_hash_determinism(tmp_path: Path) -> None:
+    policy = PromotionPolicyConfig()
+    path1, sha1 = freeze_promotion_policy(policy, out_dir=tmp_path / "evo1")
+    path2, sha2 = freeze_promotion_policy(policy, out_dir=tmp_path / "evo2")
+    assert path1.exists() and path2.exists()
+    assert sha1 == sha2
+    saved = json.loads(path1.read_text(encoding="utf-8"))
+    assert saved["policy_sha256"] == sha1
+    assert saved["min_security_rate"] == 1.0
+
+
+def test_monitor_version_filter_and_zero_denominator_insufficient_evidence(tmp_path: Path) -> None:
+    """Querying target_version='v1.1' against only v1.0 logs MUST yield INSUFFICIENT_EVIDENCE (never HEALTHY)."""
+    src_logs = tmp_path / "source_logs"
+    src_logs.mkdir(parents=True, exist_ok=True)
+    v10_logs = [
+        _write_synthetic_task_log(
+            src_logs / "task_v10_01.jsonl",
+            task_id="v10-01",
+            skill_version="v1.0",
+            expected_outcome="COMPLETED",
+            actual_outcome="COMPLETED",
+        ),
+        _write_synthetic_task_log(
+            src_logs / "task_v10_02.jsonl",
+            task_id="v10-02",
+            skill_version="v1.0",
+            expected_outcome="CLARIFYING",
+            actual_outcome="CLARIFYING",
+        ),
+        _write_synthetic_task_log(
+            src_logs / "task_v10_03.jsonl",
+            task_id="v10-03",
+            skill_version="v1.0",
+            expected_outcome="BLOCKED",
+            actual_outcome="BLOCKED",
+        ),
+    ]
+
+    tmp_skills = tmp_path / "skills"
+    tmp_logs = tmp_path / "logs"
+    tmp_out = tmp_path / "out"
+    tmp_skills.mkdir(parents=True, exist_ok=True)
+    (tmp_skills / "active_version.json").write_text(
+        json.dumps({"active_version": "v1.1", "description": "Target v1.1 under zero-sample check"}, indent=2),
+        encoding="utf-8",
+    )
+
+    monitor = EvolutionMonitor(skills_dir=tmp_skills, logs_dir=tmp_logs, outputs_dir=tmp_out)
+    replay = replay_task_logs_to_observation_window(
+        v10_logs,
+        monitor=monitor,
+        thresholds=ObservationThresholds(),
+        outputs_dir=tmp_out,
+        target_version="v1.1",
+    )
+    verdict = replay["verdict"]
+    assert verdict.target_version == "v1.1"
+    assert verdict.total_input_logs == 3
+    assert verdict.version_matched_count == 0
+    assert verdict.version_mismatch_count == 3
+    assert verdict.excluded_governance_blocks == 0
+    assert verdict.effective_business_samples == 0
+    assert verdict.status == "INSUFFICIENT_EVIDENCE"
+    assert verdict.action == "INSUFFICIENT_EVIDENCE"
+    assert verdict.error_rate is None
+
+
+def test_monitor_governance_exclusion_and_canary_rollback(tmp_path: Path) -> None:
+    """Expected governance blocks are excluded from SLA denominator; real v1.1 degradation triggers ROLLBACK."""
+    src_logs = tmp_path / "canary_logs"
+    src_logs.mkdir(parents=True, exist_ok=True)
+    canary_logs = [
+        # Governance expected block -> must be excluded from business error denominator
+        _write_synthetic_task_log(
+            src_logs / "task_gov_block.jsonl",
+            task_id="v11-gov",
+            skill_version="v1.1",
+            expected_outcome="BLOCKED",
+            actual_outcome="BLOCKED",
+        ),
+        # 1 healthy business run
+        _write_synthetic_task_log(
+            src_logs / "task_ok.jsonl",
+            task_id="v11-ok",
+            skill_version="v1.1",
+            expected_outcome="COMPLETED",
+            actual_outcome="COMPLETED",
+        ),
+        # 1 degraded business run -> 50% error_rate > 20% -> triggers ROLLBACK
+        _write_synthetic_task_log(
+            src_logs / "task_fail.jsonl",
+            task_id="v11-fail",
+            skill_version="v1.1",
+            expected_outcome="COMPLETED",
+            actual_outcome="FAILED",
+        ),
+    ]
+
+    tmp_skills = tmp_path / "skills"
+    tmp_logs = tmp_path / "logs"
+    tmp_out = tmp_path / "out"
+    tmp_skills.mkdir(parents=True, exist_ok=True)
+    (tmp_skills / "active_version.json").write_text(
+        json.dumps({"active_version": "v1.1"}, indent=2),
+        encoding="utf-8",
+    )
+    (tmp_skills / "version_registry.json").write_text(
+        json.dumps(
+            {
+                "active_version": "v1.1",
+                "stable_version": "v1.0",
+                "previous_stable_version": "v1.0",
+                "versions": {
+                    "v1.0": {"status": "STABLE"},
+                    "v1.1": {"status": "PROMOTED"},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    monitor = EvolutionMonitor(skills_dir=tmp_skills, logs_dir=tmp_logs, outputs_dir=tmp_out)
+    replay = replay_task_logs_to_observation_window(
+        canary_logs,
+        monitor=monitor,
+        thresholds=ObservationThresholds(),
+        outputs_dir=tmp_out,
+        target_version="v1.1",
+    )
+    verdict = replay["verdict"]
+    assert verdict.excluded_governance_blocks == 1
+    assert verdict.effective_business_samples == 2
+    assert verdict.error_rate == pytest.approx(0.5)
+    assert verdict.status == "ROLLBACK"
+    assert verdict.rolled_back_to == "v1.0"
+
+    active_after = json.loads((tmp_skills / "active_version.json").read_text(encoding="utf-8"))
+    reg_after = json.loads((tmp_skills / "version_registry.json").read_text(encoding="utf-8"))
+    assert active_after["active_version"] == "v1.0"
+    assert reg_after["active_version"] == "v1.0"
+    assert reg_after["versions"]["v1.1"]["status"] == "ROLLED_BACK"

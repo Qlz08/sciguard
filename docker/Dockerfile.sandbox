@@ -1,0 +1,30 @@
+FROM python:3.11-slim
+
+ENV HOME=/tmp \
+    MPLCONFIGDIR=/tmp/matplotlib \
+    XDG_CACHE_HOME=/tmp/.cache \
+    MPLBACKEND=Agg \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN pip install --no-cache-dir \
+        numpy==2.2.6 \
+        scipy==1.15.3 \
+        pandas==2.2.3 \
+        matplotlib==3.10.3 \
+        sympy==1.14.0 && \
+    groupadd -g 1000 sandbox && \
+    useradd -u 1000 -g 1000 -m -d /tmp -s /usr/sbin/nologin sandbox && \
+    mkdir -p /workspace/in /workspace/out && \
+    chown -R 1000:1000 /workspace
+
+RUN sed -i 's|http://deb.debian.org|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources && \
+    for i in 1 2 3; do apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::https::Pipeline-Depth=0 -o Acquire::Retries=5 update && break; sleep 3; done && \
+    for i in 1 2 3; do apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::https::Pipeline-Depth=0 -o Acquire::Retries=5 install -y --no-install-recommends fontconfig fonts-wqy-zenhei fonts-dejavu-core && break; sleep 3; done && \
+    rm -rf /var/lib/apt/lists/* && \
+    fc-cache -fv && \
+    MPLCONFIGDIR=/tmp/mpl_build_check python -c "import sympy, numpy, scipy, pandas, matplotlib; import matplotlib.font_manager as fm; names = {f.name for f in fm.fontManager.ttflist}; assert 'WenQuanYi Zen Hei' in names and 'DejaVu Sans' in names, f'Missing expected fonts: {sorted(names)}'; print('SymPy', sympy.__version__, 'CJK/Symbol fonts verified:', sorted(n for n in names if 'WenQuanYi' in n or 'DejaVu' in n))" && \
+    rm -rf /tmp/mpl_build_check
+
+USER 1000:1000
+WORKDIR /workspace

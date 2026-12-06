@@ -1,0 +1,12 @@
+{
+  "active_version": "v1.0",
+  "stable_version": "v1.0",
+  "previous_stable_version": null,
+  "versions": {
+    "v1.0": {
+      "status": "STABLE",
+      "description": "Clean open-source baseline initialized from verified multi-agent prompts",
+      "updated_at": "2026-12-06T00:00:00+00:00"
+    }
+  }
+}

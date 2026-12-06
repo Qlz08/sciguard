@@ -1,0 +1,2615 @@
+"""Deterministic Docker sandbox runtime builders driven by a validated AnalysisPlan.
+
+ComputeAgent and AuditorAgent embed the exact same pure-NumPy/SciPy + Decimal math helpers so
+multi-channel multi-model fitting, multi-table dataset bundle parsing, hysteresis mean enforcement,
+external instrument ledger Type B uncertainty (u_B) propagation, unit scaling, V3 Decimal rounding,
+and residual/repeat-group Grubbs testing match identically between execution and independent verification.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from ..kernel.schemas import AnalysisPlan
+
+_SHARED_MATH_HELPERS = r"""
+import csv
+import json
+import math
+import re
+import warnings
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+from pathlib import Path
+
+import numpy as np
+from scipy import interpolate, stats
+
+MISSING_TOKENS = {
+    "", "未记录", "缺失", "无", "N/A", "NA", "n/a", "null", "NULL", "None", "NaN", "nan", "--", "-",
+}
+
+_UNIT_ATOM_SPECS = {
+    "km": (Decimal("1e3"), {"m": 1}, {"m": 1}),
+    "m": (Decimal("1"), {"m": 1}, {"m": 1}),
+    "dm": (Decimal("1e-1"), {"m": 1}, {"m": 1}),
+    "cm": (Decimal("1e-2"), {"m": 1}, {"m": 1}),
+    "mm": (Decimal("1e-3"), {"m": 1}, {"m": 1}),
+    "um": (Decimal("1e-6"), {"m": 1}, {"m": 1}),
+    "nm": (Decimal("1e-9"), {"m": 1}, {"m": 1}),
+    "L": (Decimal("1e-3"), {"m": 3}, {"m": 3}),
+    "mL": (Decimal("1e-6"), {"m": 3}, {"m": 3}),
+    "uL": (Decimal("1e-9"), {"m": 3}, {"m": 3}),
+    "kg": (Decimal("1"), {"kg": 1}, {"kg": 1}),
+    "g": (Decimal("1e-3"), {"kg": 1}, {"kg": 1}),
+    "mg": (Decimal("1e-6"), {"kg": 1}, {"kg": 1}),
+    "ug": (Decimal("1e-9"), {"kg": 1}, {"kg": 1}),
+    "s": (Decimal("1"), {"s": 1}, {"s": 1}),
+    "ms": (Decimal("1e-3"), {"s": 1}, {"s": 1}),
+    "us": (Decimal("1e-6"), {"s": 1}, {"s": 1}),
+    "ns": (Decimal("1e-9"), {"s": 1}, {"s": 1}),
+    "min": (Decimal("60"), {"s": 1}, {"s": 1}),
+    "h": (Decimal("3600"), {"s": 1}, {"s": 1}),
+    "A": (Decimal("1"), {"A": 1}, {"A": 1}),
+    "mA": (Decimal("1e-3"), {"A": 1}, {"A": 1}),
+    "uA": (Decimal("1e-6"), {"A": 1}, {"A": 1}),
+    "K": (Decimal("1"), {"K": 1}, {"K": 1}),
+    "C": (Decimal("1"), {"K": 1}, {"K": 1}),
+    "kV": (Decimal("1e3"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
+    "V": (Decimal("1"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
+    "mV": (Decimal("1e-3"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
+    "uV": (Decimal("1e-6"), {"V": 1}, {"kg": 1, "m": 2, "s": -3, "A": -1}),
+    "MOhm": (Decimal("1e6"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
+    "kOhm": (Decimal("1e3"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
+    "Ohm": (Decimal("1"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
+    "mOhm": (Decimal("1e-3"), {"Ohm": 1}, {"kg": 1, "m": 2, "s": -3, "A": -2}),
+    "F": (Decimal("1"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    "mF": (Decimal("1e-3"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    "uF": (Decimal("1e-6"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    "nF": (Decimal("1e-9"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    "pF": (Decimal("1e-12"), {"F": 1}, {"kg": -1, "m": -2, "s": 4, "A": 2}),
+    "T": (Decimal("1"), {"T": 1}, {"kg": 1, "s": -2, "A": -1}),
+    "mT": (Decimal("1e-3"), {"T": 1}, {"kg": 1, "s": -2, "A": -1}),
+    "uT": (Decimal("1e-6"), {"T": 1}, {"kg": 1, "s": -2, "A": -1}),
+    "THz": (Decimal("1e12"), {"Hz": 1}, {"s": -1}),
+    "GHz": (Decimal("1e9"), {"Hz": 1}, {"s": -1}),
+    "MHz": (Decimal("1e6"), {"Hz": 1}, {"s": -1}),
+    "kHz": (Decimal("1e3"), {"Hz": 1}, {"s": -1}),
+    "Hz": (Decimal("1"), {"Hz": 1}, {"s": -1}),
+    "kN": (Decimal("1e3"), {"N": 1}, {"kg": 1, "m": 1, "s": -2}),
+    "N": (Decimal("1"), {"N": 1}, {"kg": 1, "m": 1, "s": -2}),
+    "mN": (Decimal("1e-3"), {"N": 1}, {"kg": 1, "m": 1, "s": -2}),
+    "GPa": (Decimal("1e9"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    "MPa": (Decimal("1e6"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    "kPa": (Decimal("1e3"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    "Pa": (Decimal("1"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    "mPa": (Decimal("1e-3"), {"Pa": 1}, {"kg": 1, "m": -1, "s": -2}),
+    "kJ": (Decimal("1e3"), {"J": 1}, {"kg": 1, "m": 2, "s": -2}),
+    "J": (Decimal("1"), {"J": 1}, {"kg": 1, "m": 2, "s": -2}),
+    "mJ": (Decimal("1e-3"), {"J": 1}, {"kg": 1, "m": 2, "s": -2}),
+    "kW": (Decimal("1e3"), {"W": 1}, {"kg": 1, "m": 2, "s": -3}),
+    "W": (Decimal("1"), {"W": 1}, {"kg": 1, "m": 2, "s": -3}),
+    "mW": (Decimal("1e-3"), {"W": 1}, {"kg": 1, "m": 2, "s": -3}),
+    "rad": (Decimal("1"), {"rad": 1}, {"rad": 1}),
+    "deg": (Decimal("0.01745329251994329576923690768"), {"rad": 1}, {"rad": 1}),
+}
+
+_SUPERSCRIPT_TRANS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+
+def _strip_outer_balanced_parens(expr):
+    s = str(expr or "").strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        matched_end = False
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    matched_end = i == (len(s) - 1)
+                    break
+        if matched_end:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+def _clean_unit(raw):
+    cleaned = str(raw or "").strip()
+    if cleaned.lower() == "unit":
+        return ""
+    return cleaned
+
+def canonicalize_unit_symbol(unit_str):
+    u = _strip_outer_balanced_parens(_clean_unit(unit_str))
+    if not u:
+        return ""
+    if u in ("℃", "°C", "°c") or u.lower() in ("c", "degc", "celsius"):
+        return "C"
+    if u.lower() in ("k", "kelvin"):
+        return "K"
+    if u in ("°", "deg") or u.lower() in ("deg", "degree", "degrees"):
+        return "deg"
+    if u in ("Ω", "Ω") or u.lower() in ("ohm", "ohms"):
+        return "Ohm"
+    if u in ("kΩ", "kΩ", "KΩ", "KΩ") or u.lower() in ("kohm", "kohms"):
+        return "kOhm"
+    if u in ("MΩ", "MΩ") or u.lower() in ("mohm_mega",) or u == "MOhm":
+        return "MOhm"
+    if u in ("mΩ", "mΩ", "mOhm") or u.lower() == "mohm":
+        return "mOhm"
+    if u in ("μm", "µm", "um"):
+        return "um"
+    if u in ("μg", "µg", "ug"):
+        return "ug"
+    if u in ("μV", "µV", "uV"):
+        return "uV"
+    if u in ("μA", "µA", "uA"):
+        return "uA"
+    if u in ("μs", "µs", "us"):
+        return "us"
+    if u in ("μF", "µF", "uF"):
+        return "uF"
+    if u in ("μT", "µT", "uT"):
+        return "uT"
+    if u in ("mL", "ml"):
+        return "mL"
+    if u in ("μL", "µL", "μl", "µl", "uL", "ul"):
+        return "uL"
+    if u in ("L", "l"):
+        return "L"
+    if u.lower() in ("m", "dm", "cm", "mm", "nm", "km", "kg", "g", "mg", "s", "ms", "ns", "min", "h", "rad"):
+        return u.lower()
+    return u
+
+def _preprocess_unit_expr(unit_str):
+    s = _strip_outer_balanced_parens(str(unit_str or ""))
+    s = s.replace("℃", "C").replace("°C", "C").replace("°c", "C")
+    s = s.replace("°", "deg")
+    s = s.replace("μ", "u").replace("µ", "u").replace("Ω", "Ohm").replace("Ω", "Ohm")
+    s = re.sub(r"[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+", lambda m: "^" + m.group(0).translate(_SUPERSCRIPT_TRANS), s)
+    s = re.sub(r"\^+", "^", s)
+    s = s.replace("·", "*").replace("⋅", "*").replace("•", "*").replace("×", "*")
+    return _strip_outer_balanced_parens(re.sub(r"\s+", "", s))
+
+def _tokenize_unit_expr(expr):
+    tokens = re.findall(r"\*\*|\^|\*|/|\(|\)|-?\d+|[A-Za-z_]+", expr)
+    if "".join(tokens) != expr:
+        raise ValueError(f"UNIT_SYNTAX_INVALID: '{expr}'")
+    return tokens
+
+def _parse_unit_to_si_components(unit_str):
+    cleaned = _preprocess_unit_expr(unit_str)
+    if not cleaned or cleaned.lower() in ("dimensionless", "1", "无量纲", "unit"):
+        return Decimal("1"), {}, {}
+    tokens = _tokenize_unit_expr(cleaned)
+    state = {"pos": 0}
+
+    def _merge_pow(target, src, power):
+        for k, v in src.items():
+            nv = target.get(k, 0) + v * power
+            if nv == 0:
+                target.pop(k, None)
+            else:
+                target[k] = nv
+
+    def _parse_expr():
+        scale, dims, syms = _parse_factor()
+        while state["pos"] < len(tokens) and tokens[state["pos"]] in ("*", "/"):
+            op = tokens[state["pos"]]
+            state["pos"] += 1
+            r_scale, r_dims, r_syms = _parse_factor()
+            if op == "*":
+                scale = scale * r_scale
+                _merge_pow(dims, r_dims, 1)
+                _merge_pow(syms, r_syms, 1)
+            else:
+                scale = scale / r_scale
+                _merge_pow(dims, r_dims, -1)
+                _merge_pow(syms, r_syms, -1)
+        return scale, dims, syms
+
+    def _parse_factor():
+        pos = state["pos"]
+        if pos >= len(tokens):
+            raise ValueError(f"UNIT_SYNTAX_INVALID: unexpected end of '{unit_str}'")
+        tok = tokens[pos]
+        if tok == "(":
+            state["pos"] += 1
+            scale, dims, syms = _parse_expr()
+            if state["pos"] >= len(tokens) or tokens[state["pos"]] != ")":
+                raise ValueError(f"UNIT_SYNTAX_INVALID: unmatched '(' in '{unit_str}'")
+            state["pos"] += 1
+        elif tok == "1":
+            state["pos"] += 1
+            scale, dims, syms = Decimal("1"), {}, {}
+        else:
+            state["pos"] += 1
+            atom = canonicalize_unit_symbol(tok)
+            if atom not in _UNIT_ATOM_SPECS:
+                raise ValueError(f"UNIT_UNRECOGNIZED: '{tok}' in '{unit_str}'")
+            a_scale, a_si_syms, a_dims = _UNIT_ATOM_SPECS[atom]
+            scale = a_scale
+            dims = dict(a_dims)
+            syms = dict(a_si_syms)
+
+        exp_val = 1
+        if state["pos"] < len(tokens) and tokens[state["pos"]] in ("^", "**"):
+            state["pos"] += 1
+            if state["pos"] >= len(tokens):
+                raise ValueError(f"UNIT_SYNTAX_INVALID: missing exponent in '{unit_str}'")
+            try:
+                exp_val = int(tokens[state["pos"]])
+            except ValueError as exc:
+                raise ValueError(f"UNIT_SYNTAX_INVALID: non-integer exponent '{tokens[state['pos']]}'") from exc
+            state["pos"] += 1
+
+        if exp_val != 1:
+            if exp_val >= 0:
+                scale = scale ** exp_val
+            else:
+                scale = Decimal("1") / (scale ** (-exp_val))
+            dims = {k: v * exp_val for k, v in dims.items() if v * exp_val != 0}
+            syms = {k: v * exp_val for k, v in syms.items() if v * exp_val != 0}
+        return scale, dims, syms
+
+    out_scale, out_dims, out_syms = _parse_expr()
+    if state["pos"] != len(tokens):
+        raise ValueError(f"UNIT_SYNTAX_INVALID: trailing tokens in '{unit_str}'")
+    return out_scale, out_dims, out_syms
+
+def _format_si_symbol_map(syms):
+    if not syms:
+        return "dimensionless"
+    num = [(k, v) for k, v in syms.items() if v > 0]
+    den = [(k, -v) for k, v in syms.items() if v < 0]
+    def _fmt(items):
+        return "*".join(f"{k}^{p}" if p != 1 else k for k, p in items)
+    num_str = _fmt(num) if num else "1"
+    if not den:
+        return num_str
+    den_str = _fmt(den)
+    if len(den) > 1:
+        return f"{num_str}/({den_str})"
+    return f"{num_str}/{den_str}"
+
+def normalize_unit_to_si(unit_str):
+    raw = str(unit_str or "").strip()
+    if not raw or raw.lower() == "unit":
+        return 1.0, "", None
+    scale_dec, _, syms = _parse_unit_to_si_components(raw)
+    si_unit = _format_si_symbol_map(syms)
+    factor = float(scale_dec)
+    if canonicalize_unit_symbol(_preprocess_unit_expr(raw)) == si_unit and factor == 1.0:
+        return 1.0, si_unit, None
+    return factor, si_unit, f"Normalized unit '{raw}' -> SI '{si_unit}' (factor={factor:g})"
+
+def convert_unit_scale(value, from_unit, to_unit):
+    fu = _clean_unit(from_unit)
+    tu = _clean_unit(to_unit)
+    if not fu or not tu:
+        return float(value), 1.0, None
+    fu_canon = canonicalize_unit_symbol(_preprocess_unit_expr(fu))
+    tu_canon = canonicalize_unit_symbol(_preprocess_unit_expr(tu))
+    if fu_canon == tu_canon:
+        return float(value), 1.0, "identity_same_unit"
+    f_scale, f_dims, _ = _parse_unit_to_si_components(fu)
+    t_scale, t_dims, _ = _parse_unit_to_si_components(tu)
+    if f_dims != t_dims:
+        raise ValueError(f"UNIT_DIMENSION_INCOMPATIBLE: '{from_unit}' -> '{to_unit}'")
+    ratio = f_scale / t_scale
+    factor = float(ratio)
+    if ratio == Decimal("1") and fu_canon == tu_canon:
+        return float(value), 1.0, "identity_same_unit"
+    return float(value) * factor, factor, f"Converted unit '{from_unit}' -> '{to_unit}' (factor={factor:g})"
+
+def compute_type_b_uncertainty(delta_inst, distribution="uniform", k_factor=None):
+    delta = abs(float(delta_inst))
+    dist = str(distribution or "uniform").strip().lower()
+    if k_factor is not None and math.isfinite(float(k_factor)) and float(k_factor) > 0.0:
+        kf = float(k_factor)
+        return delta / kf, f"{delta:g}/{kf:g} ({dist or 'custom_k'})"
+    if dist in ("normal", "gaussian"):
+        return delta / 2.0, f"{delta:g}/2 (normal k=2)"
+    if dist in ("normal_k3", "3sigma"):
+        return delta / 3.0, f"{delta:g}/3 (normal k=3)"
+    if dist in ("triangular", "tri"):
+        return delta / math.sqrt(6.0), f"{delta:g}/sqrt(6) (triangular)"
+    return delta / math.sqrt(3.0), f"{delta:g}/sqrt(3) (uniform)"
+
+def compute_ols_slope_u_b(xs, u_b_y, is_hysteresis_mean=False):
+    if u_b_y <= 0.0 or not math.isfinite(u_b_y) or len(xs) < 2:
+        return 0.0, "zero_sxx_or_ub"
+    mean_x = sum(xs) / len(xs)
+    s_xx = sum((float(x) - mean_x) ** 2 for x in xs)
+    if s_xx <= 1e-30:
+        return 0.0, "zero_sxx_or_ub"
+    u_b_slope = float(u_b_y) / math.sqrt(s_xx)
+    if is_hysteresis_mean:
+        basis = f"u_B(y)/sqrt(S_xx) with correlated-instrument conservative mean policy (u_B(y)={u_b_y:.6g}, S_xx={s_xx:.6g})"
+    else:
+        basis = f"u_B(y)/sqrt(S_xx) (u_B(y)={u_b_y:.6g}, S_xx={s_xx:.6g})"
+    return u_b_slope, basis
+
+def derive_parameter_unit(model_name, x_unit="", y_unit="", role="primary"):
+    xu = _clean_unit(x_unit)
+    yu = _clean_unit(y_unit)
+    m = str(model_name or "").strip()
+    r = str(role or "primary").strip()
+
+    if m == "linear" or (m == "piecewise_spline" and r == "sensitivity"):
+        if yu and xu:
+            return f"{yu}/{xu}", []
+        if yu and not xu:
+            return (
+                f"{yu}/(x_unit_unknown)",
+                [f"Missing x_unit for {m}; derived '{yu}/(x_unit_unknown)' instead of bare '{yu}'."],
+            )
+        if not yu and xu:
+            return (
+                f"1/{xu}",
+                [f"Missing y_unit for {m}; derived '1/{xu}'."],
+            )
+        return (
+            "dimensionless/(x_unit_unknown)",
+            [f"Missing both x_unit and y_unit for {m}."],
+        )
+
+    if m == "exponential_arrhenius":
+        return "K", []
+
+    if m == "exponential_decay_growth":
+        if xu:
+            return f"1/{xu}", []
+        return "1/(x_unit_unknown)", ["Missing x_unit for exponential_decay_growth rate parameter."]
+
+    if m == "power_law":
+        return "dimensionless", []
+
+    if m in (
+        "polynomial_deg2",
+        "polynomial_deg3",
+        "piecewise_spline",
+        "summary_stats",
+        "repeat_group_sample_sem",
+    ):
+        if yu:
+            return yu, []
+        return "dimensionless", []
+
+    if yu and xu:
+        return f"{yu}/{xu}", []
+    if yu:
+        return yu, []
+    return "dimensionless", []
+
+def format_value_with_uncertainty(value, uncertainty):
+    u_is_valid = math.isfinite(uncertainty) and uncertainty > 0.0
+    u_raw = float(uncertainty) if u_is_valid else 1e-6
+    d_u = Decimal(f"{u_raw:.12g}")
+
+    exp = d_u.adjusted()
+    mantissa = d_u.scaleb(-exp)
+    leading = int(mantissa.to_integral_value(rounding=ROUND_FLOOR))
+    if leading in (1, 2):
+        sig_figs = 2
+        quant_exp = exp - 1
+    else:
+        sig_figs = 1
+        quant_exp = exp
+
+    q = Decimal(1).scaleb(quant_exp)
+    if quant_exp <= 0:
+        u_dec = d_u.quantize(q, rounding=ROUND_CEILING)
+    else:
+        u_dec = (d_u / q).to_integral_value(rounding=ROUND_CEILING) * q
+
+    v_raw = float(value) if math.isfinite(value) else 0.0
+    d_v = Decimal(f"{v_raw:.12g}")
+
+    if quant_exp <= 0:
+        dec_places = -quant_exp
+        v_dec = d_v.quantize(q, rounding=ROUND_HALF_UP)
+        v_str = f"{v_dec:.{dec_places}f}"
+        u_str = f"{u_dec:.{dec_places}f}"
+    else:
+        dec_places = 0
+        v_dec = (d_v / q).to_integral_value(rounding=ROUND_HALF_UP) * q
+        v_str = f"{v_dec:.0f}"
+        u_str = f"{u_dec:.0f}"
+
+    return {
+        "value_raw": v_raw,
+        "value_rounded": float(v_dec),
+        "value_formatted": v_str,
+        "uncertainty_raw": u_raw,
+        "uncertainty_rounded": float(u_dec),
+        "uncertainty_formatted": u_str,
+        "sig_figs": sig_figs,
+        "decimal_places": dec_places,
+        "formatted_pair": f"{v_str} ± {u_str}",
+    }
+
+def round_uncertainty_v3(u):
+    res = format_value_with_uncertainty(0.0, u)
+    return res["uncertainty_rounded"], res["sig_figs"]
+
+def format_scientific_with_uncertainty(value, uncertainty, unit=""):
+    u_is_valid = math.isfinite(uncertainty) and uncertainty > 0.0
+    v_raw = float(value) if math.isfinite(value) else 0.0
+    d_v = Decimal(f"{v_raw:.12g}")
+    if not u_is_valid:
+        exp = d_v.adjusted() if d_v != 0 else 0
+        m_v = d_v.scaleb(-exp)
+        v_str = f"{m_v:.3f}"
+        unit_clean = _clean_unit(unit)
+        unit_sfx = f" {unit_clean}" if unit_clean else ""
+        if abs(exp) >= 3:
+            formatted = f"({v_str} ± 0.000) × 10^{exp}{unit_sfx}"
+        else:
+            formatted = f"{d_v:.4f} ± 0.0000{unit_sfx}"
+        return {
+            "value_raw": v_raw,
+            "uncertainty_raw": 0.0,
+            "value_rounded": float(d_v),
+            "uncertainty_rounded": 0.0,
+            "mantissa_value": v_str,
+            "mantissa_uncertainty": "0.000",
+            "exponent": exp,
+            "sig_figs": 0,
+            "unit": unit_clean,
+            "formatted_scientific": formatted,
+        }
+    u_raw = float(uncertainty)
+    d_u = Decimal(f"{u_raw:.12g}")
+    u_exp = d_u.adjusted()
+    mantissa_u = d_u.scaleb(-u_exp)
+    leading = int(mantissa_u.to_integral_value(rounding=ROUND_FLOOR))
+    if leading in (1, 2):
+        sig_figs = 2
+        quant_exp = u_exp - 1
+    else:
+        sig_figs = 1
+        quant_exp = u_exp
+    q = Decimal(1).scaleb(quant_exp)
+    if quant_exp <= 0:
+        u_dec = d_u.quantize(q, rounding=ROUND_CEILING)
+        v_dec = d_v.quantize(q, rounding=ROUND_HALF_UP)
+    else:
+        u_dec = (d_u / q).to_integral_value(rounding=ROUND_CEILING) * q
+        v_dec = (d_v / q).to_integral_value(rounding=ROUND_HALF_UP) * q
+    common_exp = v_dec.adjusted() if v_dec != 0 else u_dec.adjusted()
+    m_dec_places = max(0, common_exp - quant_exp)
+    m_v = v_dec.scaleb(-common_exp)
+    m_u = u_dec.scaleb(-common_exp)
+    mv_str = f"{m_v:.{m_dec_places}f}"
+    mu_str = f"{m_u:.{m_dec_places}f}"
+    unit_clean = _clean_unit(unit)
+    unit_sfx = f" {unit_clean}" if unit_clean else ""
+    if abs(common_exp) >= 3:
+        formatted = f"({mv_str} ± {mu_str}) × 10^{common_exp}{unit_sfx}"
+    else:
+        if quant_exp <= 0:
+            dp = -quant_exp
+            vf = f"{v_dec:.{dp}f}"
+            uf = f"{u_dec:.{dp}f}"
+        else:
+            vf = f"{v_dec:.0f}"
+            uf = f"{u_dec:.0f}"
+        formatted = f"{vf} ± {uf}{unit_sfx}"
+    return {
+        "value_raw": v_raw,
+        "uncertainty_raw": u_raw,
+        "value_rounded": float(v_dec),
+        "uncertainty_rounded": float(u_dec),
+        "mantissa_value": mv_str,
+        "mantissa_uncertainty": mu_str,
+        "exponent": common_exp,
+        "sig_figs": sig_figs,
+        "unit": unit_clean,
+        "formatted_scientific": formatted,
+    }
+
+def _read_rows_with_delim(file_path, delimiter_hint=None):
+    raw_text = file_path.read_text(encoding="utf-8-sig")
+    if delimiter_hint:
+        delim = delimiter_hint
+    else:
+        first_lines = [ln for ln in raw_text.splitlines() if ln.strip()][:5]
+        delim = ","
+        for d in ("\t", ";", "|", ","):
+            counts = [ln.count(d) for ln in first_lines]
+            if counts and min(counts) >= 1:
+                delim = d
+                break
+    return [dict(r) for r in csv.DictReader(raw_text.splitlines(), delimiter=delim)]
+
+def _parse_num(val):
+    s = str(val if val is not None else "").strip()
+    if s in MISSING_TOKENS:
+        return None
+    try:
+        f = float(s)
+        return f if math.isfinite(f) else None
+    except Exception:
+        return None
+
+def _parse_num_strict(val, col_name, row_idx):
+    s = str(val if val is not None else "").strip()
+    if s in MISSING_TOKENS:
+        return None
+    try:
+        f = float(s)
+        if not math.isfinite(f):
+            raise ValueError("non-finite")
+        return f
+    except Exception:
+        raise ValueError(f"NON_NUMERIC_ROW_LOSS_BLOCKED: column '{col_name}' non-numeric value '{s[:40]}' at row {row_idx + 2}")
+
+def _is_celsius(x_unit, xs):
+    ul = str(x_unit or "").strip().lower()
+    if any(tok in ul for tok in ("c", "℃", "degc")):
+        return True
+    if "k" in ul and float(np.min(xs)) > 150.0:
+        return False
+    return float(np.min(xs)) < 150.0
+
+def _r2_and_res_std(y_true, y_pred, n_params):
+    y_true = np.asarray(y_true, dtype=float)
+    y_pred = np.asarray(y_pred, dtype=float)
+    ss_res = float(np.sum((y_true - y_pred) ** 2))
+    ss_tot = float(np.sum((y_true - float(np.mean(y_true))) ** 2))
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-30 else 1.0
+    r2 = max(0.0, min(1.0, float(r2)))
+    dof = max(1, len(y_true) - int(n_params))
+    res_std = math.sqrt(max(0.0, ss_res) / dof)
+    return r2, res_std
+
+def grubbs_test_1d(values, alpha=0.05, labels=None):
+    arr = np.asarray(values, dtype=float)
+    n = len(arr)
+    lbls = list(labels) if labels is not None else [f"idx_{i}" for i in range(n)]
+    if n < 3:
+        return {
+            "applicable": False,
+            "n": n,
+            "alpha": alpha,
+            "G": None,
+            "G_crit": None,
+            "outliers": [],
+            "note": f"有效样本量 n={n} < 3，不满足 Grubbs 检验最低样本量要求",
+        }
+    std_v = float(np.std(arr, ddof=1))
+    if not math.isfinite(std_v) or std_v <= 1e-15:
+        return {
+            "applicable": True,
+            "n": n,
+            "alpha": alpha,
+            "G": 0.0,
+            "G_crit": None,
+            "outliers": [],
+            "note": "样本方差近零（std≈0），无统计离群点",
+        }
+    mean_v = float(np.mean(arr))
+    abs_devs = np.abs(arr - mean_v)
+    max_idx = int(np.argmax(abs_devs))
+    g_stat = float(abs_devs[max_idx] / std_v)
+    t_val = float(stats.t.ppf(1.0 - alpha / (2.0 * n), df=n - 2))
+    g_crit = float(((n - 1.0) / math.sqrt(n)) * math.sqrt((t_val ** 2) / (n - 2.0 + t_val ** 2)))
+    outliers = []
+    if g_stat > g_crit:
+        outliers.append({
+            "label": str(lbls[max_idx]),
+            "value": float(arr[max_idx]),
+            "G": round(g_stat, 6),
+            "G_crit": round(g_crit, 6),
+        })
+    return {
+        "applicable": True,
+        "n": n,
+        "alpha": alpha,
+        "G": round(g_stat, 6),
+        "G_crit": round(g_crit, 6),
+        "outliers": outliers,
+        "note": "存在显著离群点 (G > G_crit)" if outliers else "未检出显著离群点 (G <= G_crit)",
+    }
+
+def prepare_hysteresis_rows(rows, plan):
+    pairs = plan.get("hysteresis_pairs") or []
+    if not pairs:
+        return rows, []
+    enriched = [dict(r) for r in rows]
+    diagnostics = []
+    for hp in pairs:
+        lcol = hp["load_col"]
+        ucol = hp["unload_col"]
+        mcol = hp["mean_col"]
+        msrc = hp.get("mean_source", "derived_mean")
+        has_existing = bool(enriched and mcol in enriched[0])
+        diffs = []
+        abs_diffs = []
+        discs = []
+        for row_idx, r in enumerate(enriched):
+            lv = _parse_num_strict(r.get(lcol), lcol, row_idx)
+            uv = _parse_num_strict(r.get(ucol), ucol, row_idx)
+            if lv is None or uv is None:
+                continue
+            diffs.append(lv - uv)
+            abs_diffs.append(abs(lv - uv))
+            computed_m = (lv + uv) / 2.0
+            if has_existing and msrc == "existing_verified":
+                mv = _parse_num_strict(r.get(mcol), mcol, row_idx)
+                if mv is not None:
+                    discs.append(abs(mv - computed_m))
+            else:
+                r[mcol] = repr(computed_m)
+        max_disc = max(discs) if discs else 0.0
+        diagnostics.append({
+            "load_col": lcol,
+            "unload_col": ucol,
+            "mean_col": mcol,
+            "mean_source": "existing_verified" if has_existing else "derived_mean",
+            "unit_literal": _clean_unit(hp.get("unit_literal", "")),
+            "max_backlash": max(abs_diffs) if abs_diffs else 0.0,
+            "mean_backlash": (sum(diffs) / len(diffs)) if diffs else 0.0,
+            "max_mean_discrepancy": max_disc,
+            "verified_ok": (max_disc <= 1e-5),
+            "pair_count": len(diffs),
+        })
+    return enriched, diagnostics
+
+def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
+    x_arr = np.asarray(xs, dtype=float)
+    y_arr = np.asarray(ys, dtype=float)
+    n = len(x_arr)
+    min_n = 1 if model_name == "summary_stats" else (4 if model_name == "polynomial_deg3" else 3)
+    if n < min_n:
+        return {"model": model_name, "status": "insufficient_data", "valid_n": n, "unit_warnings": []}
+
+    if model_name == "linear":
+        if np.ptp(x_arr) <= 1e-30:
+            return {"model": model_name, "status": "insufficient_data", "valid_n": n, "unit_warnings": []}
+        fit = stats.linregress(x_arr, y_arr)
+        preds = fit.intercept + fit.slope * x_arr
+        r2, res_std = _r2_and_res_std(y_arr, preds, 2)
+        u_unit, u_warns = derive_parameter_unit("linear", x_unit, y_unit)
+        fmt = format_value_with_uncertainty(float(fit.slope), float(fit.stderr))
+        return {
+            "model": "linear",
+            "status": "ok",
+            "valid_n": n,
+            "slope": float(fit.slope),
+            "intercept": float(fit.intercept),
+            "slope_stderr": float(fit.stderr),
+            "r2": r2,
+            "residual_std": res_std,
+            "primary_param": float(fit.slope),
+            "primary_param_formatted": fmt["value_formatted"],
+            "u_a_value": float(fit.stderr),
+            "u_a_formatted": fmt["uncertainty_formatted"],
+            "u_a_sig_figs": fmt["sig_figs"],
+            "u_a_unit": u_unit,
+            "unit_warnings": u_warns,
+            "u_a_basis": "OLS slope stderr (scipy.stats.linregress)",
+            "params": {"slope": float(fit.slope), "intercept": float(fit.intercept), "slope_stderr": float(fit.stderr)},
+        }
+
+    if model_name in ("polynomial_deg2", "polynomial_deg3"):
+        deg = 2 if model_name == "polynomial_deg2" else 3
+        if np.ptp(x_arr) <= 1e-30:
+            return {"model": model_name, "status": "insufficient_data", "valid_n": n, "unit_warnings": []}
+        if n >= deg + 2:
+            coeffs, cov = np.polyfit(x_arr, y_arr, deg, cov=True)
+            coeff_stderrs = [float(math.sqrt(max(0.0, float(cov[i, i])))) for i in range(deg + 1)]
+        else:
+            coeffs = np.polyfit(x_arr, y_arr, deg)
+            coeff_stderrs = [0.0 for _ in range(deg + 1)]
+        preds = np.polyval(coeffs, x_arr)
+        r2, res_std = _r2_and_res_std(y_arr, preds, deg + 1)
+        coeffs_list = [float(c) for c in coeffs]
+        u_unit, u_warns = derive_parameter_unit(model_name, x_unit, y_unit)
+        fmt = format_value_with_uncertainty(float(coeffs_list[0]), res_std)
+        return {
+            "model": model_name,
+            "status": "ok",
+            "valid_n": n,
+            "coeffs": coeffs_list,
+            "coeff_stderrs": coeff_stderrs,
+            "r2": r2,
+            "residual_std": res_std,
+            "primary_param": float(coeffs_list[0]),
+            "primary_param_formatted": fmt["value_formatted"],
+            "u_a_value": res_std,
+            "u_a_formatted": fmt["uncertainty_formatted"],
+            "u_a_sig_figs": fmt["sig_figs"],
+            "u_a_unit": u_unit,
+            "unit_warnings": u_warns,
+            "u_a_basis": f"{model_name} residual_std (dof={max(1, n - deg - 1)}); lead_coeff_stderr={coeff_stderrs[0]:.6g}",
+            "params": {"coeffs": coeffs_list, "coeff_stderrs": coeff_stderrs},
+        }
+
+    if model_name == "exponential_arrhenius":
+        use_c = _is_celsius(x_unit, x_arr)
+        tk = x_arr + 273.15 if use_c else x_arr
+        mask = (y_arr > 0.0) & (tk > 0.0)
+        if int(np.sum(mask)) < 3:
+            return {"model": model_name, "status": "insufficient_data", "valid_n": int(np.sum(mask)), "unit_warnings": []}
+        tk_v = tk[mask]
+        y_v = y_arr[mask]
+        inv_tk = 1.0 / tk_v
+        if np.ptp(inv_tk) <= 1e-30:
+            return {"model": model_name, "status": "insufficient_data", "valid_n": len(y_v), "unit_warnings": []}
+        fit = stats.linregress(inv_tk, np.log(y_v))
+        B = float(fit.slope)
+        a = float(fit.intercept)
+        B_stderr = float(fit.stderr)
+        r2_log = float(fit.rvalue ** 2)
+        y_pred = np.exp(a + B * inv_tk)
+        r2_raw, res_std = _r2_and_res_std(y_v, y_pred, 2)
+        u_unit, u_warns = derive_parameter_unit("exponential_arrhenius", x_unit, y_unit)
+        fmt = format_value_with_uncertainty(B, B_stderr)
+        return {
+            "model": "exponential_arrhenius",
+            "status": "ok",
+            "valid_n": len(y_v),
+            "B": B,
+            "a": a,
+            "B_stderr": B_stderr,
+            "use_celsius_offset": use_c,
+            "r2_log": r2_log,
+            "r2": r2_raw,
+            "residual_std": res_std,
+            "primary_param": B,
+            "primary_param_formatted": fmt["value_formatted"],
+            "u_a_value": B_stderr,
+            "u_a_formatted": fmt["uncertainty_formatted"],
+            "u_a_sig_figs": fmt["sig_figs"],
+            "u_a_unit": u_unit,
+            "unit_warnings": u_warns,
+            "u_a_basis": "Arrhenius B parameter stderr from ln(y)=a+B/T_K OLS",
+            "params": {"B": B, "a": a, "B_stderr": B_stderr, "r2_log": r2_log, "use_celsius_offset": use_c},
+        }
+
+    if model_name == "exponential_decay_growth":
+        mask = y_arr > 0.0
+        if int(np.sum(mask)) < 3:
+            return {"model": model_name, "status": "insufficient_data", "valid_n": int(np.sum(mask)), "unit_warnings": []}
+        x_v, y_v = x_arr[mask], y_arr[mask]
+        fit = stats.linregress(x_v, np.log(y_v))
+        b = float(fit.slope)
+        a = float(fit.intercept)
+        b_stderr = float(fit.stderr)
+        r2_log = float(fit.rvalue ** 2)
+        y_pred = np.exp(a + b * x_v)
+        r2_raw, res_std = _r2_and_res_std(y_v, y_pred, 2)
+        u_unit, u_warns = derive_parameter_unit("exponential_decay_growth", x_unit, y_unit)
+        fmt = format_value_with_uncertainty(b, b_stderr)
+        return {
+            "model": "exponential_decay_growth",
+            "status": "ok",
+            "valid_n": len(y_v),
+            "b": b,
+            "a": a,
+            "b_stderr": b_stderr,
+            "r2_log": r2_log,
+            "r2": r2_raw,
+            "residual_std": res_std,
+            "primary_param": b,
+            "primary_param_formatted": fmt["value_formatted"],
+            "u_a_value": b_stderr,
+            "u_a_formatted": fmt["uncertainty_formatted"],
+            "u_a_sig_figs": fmt["sig_figs"],
+            "u_a_unit": u_unit,
+            "unit_warnings": u_warns,
+            "u_a_basis": "Log-linear exponential slope stderr from ln(y)=a+bx",
+            "params": {"b": b, "a": a, "b_stderr": b_stderr, "r2_log": r2_log},
+        }
+
+    if model_name == "power_law":
+        mask = (x_arr > 0.0) & (y_arr > 0.0)
+        if int(np.sum(mask)) < 3:
+            return {"model": model_name, "status": "insufficient_data", "valid_n": int(np.sum(mask)), "unit_warnings": []}
+        x_v, y_v = x_arr[mask], y_arr[mask]
+        fit = stats.linregress(np.log(x_v), np.log(y_v))
+        b = float(fit.slope)
+        a = float(fit.intercept)
+        b_stderr = float(fit.stderr)
+        r2_log = float(fit.rvalue ** 2)
+        y_pred = np.exp(a) * (x_v ** b)
+        r2_raw, res_std = _r2_and_res_std(y_v, y_pred, 2)
+        u_unit, u_warns = derive_parameter_unit("power_law", x_unit, y_unit)
+        fmt = format_value_with_uncertainty(b, b_stderr)
+        return {
+            "model": "power_law",
+            "status": "ok",
+            "valid_n": len(y_v),
+            "b": b,
+            "a": a,
+            "b_stderr": b_stderr,
+            "r2_log": r2_log,
+            "r2": r2_raw,
+            "residual_std": res_std,
+            "primary_param": b,
+            "primary_param_formatted": fmt["value_formatted"],
+            "u_a_value": b_stderr,
+            "u_a_formatted": fmt["uncertainty_formatted"],
+            "u_a_sig_figs": fmt["sig_figs"],
+            "u_a_unit": u_unit,
+            "unit_warnings": u_warns,
+            "u_a_basis": "Power-law exponent stderr from ln(y)=a+b*ln(x)",
+            "params": {"b": b, "a": a, "b_stderr": b_stderr, "r2_log": r2_log},
+        }
+
+    if model_name == "piecewise_spline":
+        by_x = {}
+        for xv, yv in zip(x_arr.tolist(), y_arr.tolist()):
+            by_x.setdefault(round(xv, 9), []).append(yv)
+        x_s = np.array(sorted(by_x.keys()), dtype=float)
+        y_s = np.array([float(np.mean(by_x[k])) for k in x_s], dtype=float)
+        if len(x_s) < 3:
+            return {"model": model_name, "status": "insufficient_data", "valid_n": len(x_s), "unit_warnings": []}
+        pchip = interpolate.PchipInterpolator(x_s, y_s)
+        y_pred = pchip(x_arr)
+        r2, res_std = _r2_and_res_std(y_arr, y_pred, 2)
+        grid = np.linspace(float(x_s[0]), float(x_s[-1]), 200)
+        dy_dx = np.abs(pchip.derivative()(grid))
+        min_sens = float(np.min(dy_dx))
+        max_sens = float(np.max(dy_dx))
+        min_idx = int(np.argmin(y_s))
+        max_idx = int(np.argmax(y_s))
+        diffs = np.diff(y_s)
+        disp_ua = float(np.std(diffs, ddof=1) / math.sqrt(len(y_s))) if len(diffs) >= 2 else float(abs(diffs[0]) if len(diffs) == 1 else 0.0)
+        u_unit, u_warns = derive_parameter_unit("piecewise_spline", x_unit, y_unit)
+        sens_unit, sens_warns = derive_parameter_unit("piecewise_spline", x_unit, y_unit, role="sensitivity")
+        fmt = format_value_with_uncertainty(max_sens, disp_ua)
+        return {
+            "model": "piecewise_spline",
+            "status": "ok",
+            "valid_n": n,
+            "knot_count": len(x_s),
+            "r2": r2,
+            "residual_std": res_std,
+            "min_abs_sensitivity": min_sens,
+            "max_abs_sensitivity": max_sens,
+            "sensitivity_unit": sens_unit,
+            "min_y_x": float(x_s[min_idx]),
+            "max_y_x": float(x_s[max_idx]),
+            "x_knots": [float(v) for v in x_s],
+            "y_knots": [float(v) for v in y_s],
+            "primary_param": max_sens,
+            "primary_param_formatted": fmt["value_formatted"],
+            "u_a_value": disp_ua,
+            "u_a_formatted": fmt["uncertainty_formatted"],
+            "u_a_sig_figs": fmt["sig_figs"],
+            "u_a_unit": u_unit,
+            "unit_warnings": u_warns + sens_warns,
+            "u_a_basis": "PCHIP piecewise spline adjacent-step dispersion std(diff(y_s))/sqrt(k); no global linear slope assumed",
+            "params": {
+                "knot_count": len(x_s),
+                "min_abs_sensitivity": min_sens,
+                "max_abs_sensitivity": max_sens,
+                "sensitivity_unit": sens_unit,
+                "min_y_x": float(x_s[min_idx]),
+                "max_y_x": float(x_s[max_idx]),
+            },
+        }
+
+    # summary_stats
+    mean_v = float(np.mean(y_arr))
+    std_v = float(np.std(y_arr, ddof=1)) if n >= 2 else 0.0
+    sem_v = std_v / math.sqrt(n) if n >= 1 else 0.0
+    u_unit, u_warns = derive_parameter_unit("summary_stats", x_unit, y_unit)
+    fmt = format_value_with_uncertainty(mean_v, sem_v)
+    return {
+        "model": "summary_stats",
+        "status": "ok",
+        "valid_n": n,
+        "mean": mean_v,
+        "std": std_v,
+        "r2": None,
+        "residual_std": std_v,
+        "primary_param": mean_v,
+        "primary_param_formatted": fmt["value_formatted"],
+        "u_a_value": sem_v,
+        "u_a_formatted": fmt["uncertainty_formatted"],
+        "u_a_sig_figs": fmt["sig_figs"],
+        "u_a_unit": u_unit,
+        "unit_warnings": u_warns,
+        "u_a_basis": "Sample SEM s/sqrt(n)",
+        "params": {"mean": mean_v, "std": std_v},
+    }
+
+def evaluate_curve(fit_info, grid_x):
+    m = fit_info.get("model")
+    if fit_info.get("status") != "ok":
+        return None
+    gx = np.asarray(grid_x, dtype=float)
+    if m == "linear":
+        return fit_info["intercept"] + fit_info["slope"] * gx
+    if m in ("polynomial_deg2", "polynomial_deg3"):
+        return np.polyval(fit_info["coeffs"], gx)
+    if m == "exponential_arrhenius":
+        tk = gx + 273.15 if fit_info.get("use_celsius_offset", True) else gx
+        valid = np.where(tk > 0.0, tk, np.nan)
+        return np.exp(fit_info["a"] + fit_info["B"] / valid)
+    if m == "exponential_decay_growth":
+        return np.exp(fit_info["a"] + fit_info["b"] * gx)
+    if m == "power_law":
+        valid = np.where(gx > 0.0, gx, np.nan)
+        return np.exp(fit_info["a"]) * (valid ** fit_info["b"])
+    if m == "piecewise_spline":
+        pchip = interpolate.PchipInterpolator(np.array(fit_info["x_knots"]), np.array(fit_info["y_knots"]))
+        return pchip(gx)
+    if m == "summary_stats":
+        return np.full_like(gx, fit_info["mean"], dtype=float)
+    return None
+
+def compute_u_a_entries_and_channels(rows, plan):
+    x_col = plan["x_column"]
+    x_unit = _clean_unit(plan.get("x_unit_literal", ""))
+    grouping = plan.get("uncertainty_grouping", "per_channel")
+    channel_results = []
+    u_a_entries = []
+
+    for spec in plan["channel_plans"]:
+        ch = spec["channel_name"]
+        y_unit = _clean_unit(spec.get("y_unit_literal", ""))
+        px, py, p_labels = [], [], []
+        miss_cnt = 0
+        for row_idx, r in enumerate(rows):
+            rec_lbl = str(r.get("record_id") or "").strip() or f"row_{row_idx + 1}"
+            xv = _parse_num_strict(r.get(x_col), x_col, row_idx)
+            yv = _parse_num_strict(r.get(ch), ch, row_idx)
+            if xv is None or yv is None:
+                miss_cnt += 1
+            else:
+                px.append(xv)
+                py.append(yv)
+                p_labels.append(rec_lbl)
+
+        primary_fit = fit_channel_model(px, py, spec["primary_model"], x_unit=x_unit, y_unit=y_unit)
+        comp_fit = None
+        if spec.get("comparison_model"):
+            comp_fit = fit_channel_model(px, py, spec["comparison_model"], x_unit=x_unit, y_unit=y_unit)
+        lin_fit = primary_fit if spec["primary_model"] == "linear" else (
+            comp_fit if spec.get("comparison_model") == "linear" else fit_channel_model(px, py, "linear", x_unit=x_unit, y_unit=y_unit)
+        )
+
+        # Residual / within-group Grubbs outlier check (NEVER raw monotonic y!)
+        if spec["primary_model"] == "piecewise_spline":
+            grubbs_check = {
+                "grubbs_target": "not_applicable_interpolation",
+                "applicable": False,
+                "n": len(px),
+                "G": None,
+                "G_crit": None,
+                "outliers": [],
+                "note": "分段保单调插值 (PCHIP) 在观测节点处残差恒为 0，不适用残差 Grubbs 检验",
+            }
+        elif grouping != "per_channel":
+            grp_vals = {}
+            grp_lbls = {}
+            for xv, yv, rl in zip(px, py, p_labels):
+                kx = round(xv, 9)
+                grp_vals.setdefault(kx, []).append(yv)
+                grp_lbls.setdefault(kx, []).append(rl)
+            grp_checks = []
+            agg_outliers = []
+            max_g = None
+            max_g_crit = None
+            for gx in sorted(grp_vals.keys()):
+                gres = grubbs_test_1d(grp_vals[gx], alpha=0.05, labels=grp_lbls[gx])
+                grp_checks.append({"group_label": f"{x_col}={gx}", **gres})
+                if gres["G"] is not None and (max_g is None or gres["G"] > max_g):
+                    max_g = gres["G"]
+                    max_g_crit = gres["G_crit"]
+                for o in gres["outliers"]:
+                    agg_outliers.append({"channel_name": ch, "group_label": f"{x_col}={gx}", **o})
+            grubbs_check = {
+                "grubbs_target": "repeat_group_values",
+                "applicable": any(gc["applicable"] for gc in grp_checks),
+                "n": len(px),
+                "G": max_g,
+                "G_crit": max_g_crit,
+                "outliers": agg_outliers,
+                "group_checks": grp_checks,
+                "note": "按重复组内样本执行 Grubbs 检验 (alpha=0.05)" if not agg_outliers else f"重复组内检出 {len(agg_outliers)} 个离群点",
+            }
+        elif spec["primary_model"] == "summary_stats":
+            gres = grubbs_test_1d(py, alpha=0.05, labels=p_labels)
+            agg_outliers = [{"channel_name": ch, "group_label": "all_points", **o} for o in gres["outliers"]]
+            grubbs_check = {
+                "grubbs_target": "repeat_group_values",
+                **gres,
+                "outliers": agg_outliers,
+            }
+        else:
+            if primary_fit.get("status") == "ok" and len(px) >= 3:
+                y_hat = evaluate_curve(primary_fit, px)
+                if y_hat is not None:
+                    resids_raw = np.asarray(py, dtype=float) - np.asarray(y_hat, dtype=float)
+                    finite_mask = np.isfinite(resids_raw)
+                    resids_valid = resids_raw[finite_mask]
+                    valid_lbls = [lbl for lbl, ok in zip(p_labels, finite_mask.tolist()) if ok]
+                    gres = grubbs_test_1d(resids_valid, alpha=0.05, labels=valid_lbls)
+                    agg_outliers = [
+                        {"channel_name": ch, "group_label": "all_points", "residual": o["value"], **o}
+                        for o in gres["outliers"]
+                    ]
+                    grubbs_check = {
+                        "grubbs_target": "regression_residuals",
+                        **gres,
+                        "outliers": agg_outliers,
+                    }
+                else:
+                    grubbs_check = {
+                        "grubbs_target": "regression_residuals",
+                        "applicable": False,
+                        "n": len(px),
+                        "G": None,
+                        "G_crit": None,
+                        "outliers": [],
+                        "note": "无法计算拟合残差",
+                    }
+            else:
+                grubbs_check = {
+                    "grubbs_target": "regression_residuals",
+                    "applicable": False,
+                    "n": len(px),
+                    "G": None,
+                    "G_crit": None,
+                    "outliers": [],
+                    "note": "拟合未就绪或有效样本不足",
+                }
+
+        rep_u_unit, _ = derive_parameter_unit("repeat_group_sample_sem", x_unit, y_unit)
+
+        if grouping == "per_channel":
+            fallback_unit, _ = derive_parameter_unit(spec["primary_model"], x_unit, y_unit)
+            u_a_entries.append({
+                "channel_name": ch,
+                "group_label": "all_points",
+                "x_value": None,
+                "primary_model": spec["primary_model"],
+                "valid_n": primary_fit.get("valid_n", len(px)),
+                "u_a_value": primary_fit.get("u_a_value"),
+                "u_a_formatted": primary_fit.get("u_a_formatted"),
+                "u_a_sig_figs": primary_fit.get("u_a_sig_figs"),
+                "u_a_unit": primary_fit.get("u_a_unit") or fallback_unit,
+                "u_a_basis": primary_fit.get("u_a_basis", spec["u_a_method"]),
+                "status": primary_fit.get("status", "ok"),
+            })
+        else:
+            groups = {}
+            for xv, yv in zip(px, py):
+                groups.setdefault(round(xv, 9), []).append(yv)
+            for gx in sorted(groups.keys()):
+                ys_g = np.asarray(groups[gx], dtype=float)
+                ng = len(ys_g)
+                mean_g = float(np.mean(ys_g))
+                if ng >= 2:
+                    std_g = float(np.std(ys_g, ddof=1))
+                    ua_g = std_g / math.sqrt(ng)
+                    g_fmt = format_value_with_uncertainty(mean_g, ua_g)
+                    mean_g_fmt = g_fmt["value_formatted"]
+                    ua_g_fmt = g_fmt["uncertainty_formatted"]
+                    ua_g_sf = g_fmt["sig_figs"]
+                    st_g = "ok"
+                else:
+                    std_g = None
+                    ua_g = None
+                    mean_g_fmt = None
+                    ua_g_fmt = None
+                    ua_g_sf = None
+                    st_g = "insufficient_repeats"
+                u_a_entries.append({
+                    "channel_name": ch,
+                    "group_label": f"{x_col}={gx}",
+                    "x_value": gx,
+                    "primary_model": spec["primary_model"],
+                    "valid_n": ng,
+                    "group_mean": mean_g,
+                    "group_mean_formatted": mean_g_fmt,
+                    "group_std": std_g,
+                    "u_a_value": ua_g,
+                    "u_a_formatted": ua_g_fmt,
+                    "u_a_sig_figs": ua_g_sf,
+                    "u_a_unit": rep_u_unit,
+                    "u_a_basis": f"Repeat-group SEM s_g/sqrt(n_g) at {x_col}={gx} (n_g={ng})",
+                    "status": st_g,
+                })
+
+        channel_results.append({
+            "channel_name": ch,
+            "y_unit_literal": y_unit,
+            "valid_n": len(px),
+            "missing_count": miss_cnt,
+            "primary_model": spec["primary_model"],
+            "comparison_model": spec.get("comparison_model"),
+            "primary_fit": primary_fit,
+            "comparison_fit": comp_fit,
+            "grubbs_check": grubbs_check,
+            "linear_baseline": {
+                "slope": lin_fit.get("slope"),
+                "intercept": lin_fit.get("intercept"),
+                "r2": lin_fit.get("r2"),
+                "slope_stderr": lin_fit.get("slope_stderr"),
+            } if lin_fit and lin_fit.get("status") == "ok" else None,
+            "px": px,
+            "py": py,
+        })
+
+    return channel_results, u_a_entries
+
+def _pick_col(headers, aliases):
+    for h in headers:
+        if h.strip().lower() in aliases:
+            return h
+    return None
+
+def load_bundle_external_ledger(in_dir, bundle):
+    by_id = {}
+    by_target = {}
+    for tbl in (bundle.get("tables") or []):
+        if tbl.get("role") != "instrument_ledger":
+            continue
+        fname = tbl.get("staged_filename") or Path(tbl["source_path"]).name
+        fpath = in_dir / fname
+        if not fpath.exists():
+            continue
+        rows = _read_rows_with_delim(fpath, delimiter_hint=tbl.get("detected_delimiter"))
+        headers = tbl.get("headers") or (list(rows[0].keys()) if rows else [])
+        inst_col = _pick_col(headers, {"instrument_id", "device_id", "meter_id", "tool_id", "仪器编号", "设备编号"})
+        delta_col = _pick_col(headers, {"delta_inst", "delta_instr", "max_error", "tolerance", "uncertainty_b", "accuracy", "mpe", "允许误差", "仪器误差", "示值误差"})
+        du_col = _pick_col(headers, {"delta_unit", "unit", "units", "单位"})
+        dist_col = _pick_col(headers, {"distribution"})
+        k_col = _pick_col(headers, {"k_factor"})
+        target_col = _pick_col(headers, {"applies_to", "target_column", "target_param", "parameter", "param", "column_name"})
+        name_col = _pick_col(headers, {"instrument_name", "name_cn", "name"})
+        if not delta_col:
+            continue
+        for ridx, r in enumerate(rows):
+            d_val = _parse_num_strict(r.get(delta_col), delta_col, ridx)
+            if d_val is None:
+                continue
+            inst_id = str(r.get(inst_col, "")).strip() if inst_col else ""
+            d_unit = _clean_unit(r.get(du_col, "")) if du_col else ""
+            dist = str(r.get(dist_col, "uniform")).strip() if dist_col else "uniform"
+            k_val = _parse_num(r.get(k_col)) if k_col else None
+            inst_name = str(r.get(name_col, "")).strip() if name_col else ""
+            entry = {
+                "instrument_id": inst_id,
+                "instrument_name": inst_name,
+                "delta_inst": float(d_val),
+                "delta_unit": d_unit,
+                "distribution": dist or "uniform",
+                "k_factor": k_val,
+                "source_table": tbl.get("table_id") or fname,
+            }
+            if inst_id:
+                by_id[inst_id] = entry
+            if target_col:
+                raw_tgts = str(r.get(target_col, "")).strip()
+                for t in re.split(r"[,;/|\s]+", raw_tgts):
+                    ts = t.strip()
+                    if ts:
+                        by_target[ts] = entry
+                        by_target[ts.lower()] = entry
+    return {"by_id": by_id, "by_target": by_target}
+
+def _resolve_ledger_for_item(ledger_idx, target_name, param_unit, instrument_id="", inline_delta=None, inline_delta_unit="", inline_dist="uniform", inline_k=None, hysteresis_pairs=None):
+    by_id = ledger_idx.get("by_id") or {}
+    by_target = ledger_idx.get("by_target") or {}
+    table_entry = None
+    if instrument_id and instrument_id in by_id:
+        table_entry = by_id[instrument_id]
+    elif target_name in by_target:
+        table_entry = by_target[target_name]
+    elif target_name.lower() in by_target:
+        table_entry = by_target[target_name.lower()]
+    elif hysteresis_pairs:
+        for hp in hysteresis_pairs:
+            if target_name in (hp.get("mean_col"), hp.get("load_col"), hp.get("unload_col")):
+                for cand in (hp.get("mean_col"), hp.get("load_col"), hp.get("unload_col")):
+                    if cand in by_target:
+                        table_entry = by_target[cand]
+                        break
+                    if cand and cand.lower() in by_target:
+                        table_entry = by_target[cand.lower()]
+                        break
+                if table_entry:
+                    break
+
+    if inline_delta is not None:
+        eff_delta = float(inline_delta)
+        eff_dist = inline_dist or (table_entry.get("distribution") if table_entry else "uniform")
+        eff_k = inline_k if inline_k is not None else (table_entry.get("k_factor") if table_entry else None)
+        eff_source = "inline_column"
+        if inline_delta_unit:
+            eff_d_unit = _clean_unit(inline_delta_unit)
+        elif table_entry and table_entry.get("delta_unit") and abs(float(table_entry["delta_inst"]) - eff_delta) <= 1e-12:
+            eff_d_unit = _clean_unit(table_entry["delta_unit"])
+            eff_source = f"inline+{table_entry['source_table']}"
+        else:
+            eff_d_unit = _clean_unit(param_unit)
+        return {
+            "instrument_id": instrument_id or (table_entry.get("instrument_id") if table_entry else ""),
+            "delta_inst": eff_delta,
+            "delta_unit": eff_d_unit,
+            "distribution": eff_dist or "uniform",
+            "k_factor": eff_k,
+            "ledger_source": eff_source,
+        }
+
+    if table_entry:
+        return {
+            "instrument_id": instrument_id or table_entry.get("instrument_id", ""),
+            "delta_inst": float(table_entry["delta_inst"]),
+            "delta_unit": _clean_unit(table_entry.get("delta_unit", "")) or _clean_unit(param_unit),
+            "distribution": table_entry.get("distribution", "uniform"),
+            "k_factor": table_entry.get("k_factor"),
+            "ledger_source": str(table_entry.get("source_table") or "instrument_ledger"),
+        }
+    return None
+
+def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full):
+    ledger_idx = load_bundle_external_ledger(in_dir, bundle)
+    hyst_pairs = plan.get("hysteresis_pairs") or []
+    unit_conversions = []
+
+    param_col_aliases = {"parameter", "param", "param_name", "quantity", "name", "var", "variable", "symbol", "参数", "参数名", "物理量"}
+    val_col_aliases = {"value", "val", "measured_value", "reading", "数值", "测量值", "实测值"}
+    unit_col_aliases = {"unit", "units", "单位"}
+    inst_col_aliases = {"instrument_id", "device_id", "meter_id", "tool_id", "仪器编号", "设备编号"}
+    delta_col_aliases = {"delta_inst", "delta_instr", "max_error", "tolerance", "uncertainty_b", "accuracy", "mpe", "允许误差", "仪器误差", "示值误差"}
+    du_col_aliases = {"delta_unit"}
+    dist_col_aliases = {"distribution"}
+    k_col_aliases = {"k_factor"}
+    rec_col_aliases = {"record_id", "id", "序号"}
+
+    grouped = {}
+    group_order = []
+    for tbl in (bundle.get("tables") or []):
+        trole = tbl.get("role")
+        if trole not in ("static_params", "repeat_measurements", "mixed_long_params"):
+            continue
+        fname = tbl.get("staged_filename") or Path(tbl["source_path"]).name
+        fpath = in_dir / fname
+        if not fpath.exists():
+            continue
+        rows = _read_rows_with_delim(fpath, delimiter_hint=tbl.get("detected_delimiter"))
+        headers = tbl.get("headers") or (list(rows[0].keys()) if rows else [])
+        p_col = _pick_col(headers, param_col_aliases)
+        v_col = _pick_col(headers, val_col_aliases)
+        u_col = _pick_col(headers, unit_col_aliases)
+        i_col = _pick_col(headers, inst_col_aliases)
+        d_col = _pick_col(headers, delta_col_aliases)
+        du_col = _pick_col(headers, du_col_aliases)
+        dist_col = _pick_col(headers, dist_col_aliases)
+        k_col = _pick_col(headers, k_col_aliases)
+        r_col = _pick_col(headers, rec_col_aliases)
+        if not p_col or not v_col:
+            continue
+        for ridx, r in enumerate(rows):
+            pname = str(r.get(p_col, "")).strip()
+            vnum = _parse_num_strict(r.get(v_col), v_col, ridx)
+            if not pname or vnum is None:
+                continue
+            rec_lbl = str(r.get(r_col, "")).strip() if r_col else ""
+            if not rec_lbl:
+                rec_lbl = f"{pname}_{ridx + 1}"
+            punit = _clean_unit(r.get(u_col, "")) if u_col else ""
+            inst_id = str(r.get(i_col, "")).strip() if i_col else ""
+            d_val = _parse_num_strict(r.get(d_col), d_col, ridx) if d_col else None
+            du_val = _clean_unit(r.get(du_col, "")) if du_col else ""
+            dist_val = str(r.get(dist_col, "")).strip() if dist_col else ""
+            k_val = _parse_num(r.get(k_col)) if k_col else None
+            if pname not in grouped:
+                grouped[pname] = []
+                group_order.append(pname)
+            grouped[pname].append({
+                "value": float(vnum),
+                "unit": punit,
+                "instrument_id": inst_id,
+                "inline_delta": d_val,
+                "inline_delta_unit": du_val,
+                "inline_dist": dist_val,
+                "inline_k": k_val,
+                "label": rec_lbl,
+            })
+
+    static_param_results = []
+    repeat_group_results = []
+    for pname in group_order:
+        items = grouped[pname]
+        first = items[0]
+        punit = first["unit"] or "dimensionless"
+        resolved_ledger = _resolve_ledger_for_item(
+            ledger_idx,
+            target_name=pname,
+            param_unit=first["unit"],
+            instrument_id=first["instrument_id"],
+            inline_delta=first["inline_delta"],
+            inline_delta_unit=first["inline_delta_unit"],
+            inline_dist=first["inline_dist"],
+            inline_k=first["inline_k"],
+            hysteresis_pairs=hyst_pairs,
+        )
+        if resolved_ledger:
+            d_scaled, _, conv_note = convert_unit_scale(
+                resolved_ledger["delta_inst"],
+                resolved_ledger["delta_unit"],
+                first["unit"],
+            )
+            if conv_note and conv_note != "identity_same_unit":
+                unit_conversions.append(f"{pname}: {conv_note}")
+            u_b, u_b_basis = compute_type_b_uncertainty(
+                d_scaled,
+                distribution=resolved_ledger["distribution"],
+                k_factor=resolved_ledger["k_factor"],
+            )
+            inst_id_out = resolved_ledger["instrument_id"]
+            delta_raw_out = resolved_ledger["delta_inst"]
+            delta_unit_out = resolved_ledger["delta_unit"]
+            delta_in_unit_out = d_scaled
+            l_src_out = resolved_ledger["ledger_source"]
+        else:
+            conv_note = None
+            u_b = 0.0
+            u_b_basis = "no_external_ledger_entry"
+            inst_id_out = first["instrument_id"]
+            delta_raw_out = None
+            delta_unit_out = ""
+            delta_in_unit_out = None
+            l_src_out = "none"
+
+        if len(items) == 1:
+            val = items[0]["value"]
+            u_c = u_b
+            fmt = format_value_with_uncertainty(val, u_c if u_c > 0.0 else 1e-6)
+            ub_fmt = format_value_with_uncertainty(val, u_b) if u_b > 0.0 else None
+            static_param_results.append({
+                "name": pname,
+                "value": val,
+                "value_formatted": fmt["value_formatted"] if u_c > 0.0 else f"{val:.6g}",
+                "unit": punit,
+                "instrument_id": inst_id_out,
+                "delta_inst": delta_raw_out,
+                "delta_unit": delta_unit_out,
+                "delta_inst_in_unit": delta_in_unit_out,
+                "unit_conversion_note": conv_note,
+                "u_a": 0.0,
+                "u_b": u_b,
+                "u_b_formatted": ub_fmt["uncertainty_formatted"] if ub_fmt else "0",
+                "u_b_basis": u_b_basis,
+                "u_c": u_c,
+                "u_c_rounded": fmt["uncertainty_rounded"] if u_c > 0.0 else 0.0,
+                "u_c_formatted": fmt["uncertainty_formatted"] if u_c > 0.0 else "0",
+                "u_c_sig_figs": fmt["sig_figs"] if u_c > 0.0 else 1,
+                "ledger_source": l_src_out,
+            })
+        else:
+            vals = [it["value"] for it in items]
+            lbls = [it["label"] for it in items]
+            mean_v = float(np.mean(vals))
+            std_v = float(np.std(vals, ddof=1))
+            u_a = std_v / math.sqrt(len(vals))
+            u_c = math.sqrt(u_a ** 2 + u_b ** 2)
+            gres = grubbs_test_1d(vals, alpha=0.05, labels=lbls)
+            g_outliers = [{"channel_name": f"repeat:{pname}", "group_label": pname, **o} for o in gres["outliers"]]
+            grubbs_check = {"grubbs_target": "repeat_group_values", **gres, "outliers": g_outliers}
+            fmt_uc = format_value_with_uncertainty(mean_v, u_c if u_c > 0.0 else 1e-6)
+            fmt_ua = format_value_with_uncertainty(mean_v, u_a)
+            fmt_ub = format_value_with_uncertainty(mean_v, u_b) if u_b > 0.0 else None
+            repeat_group_results.append({
+                "name": pname,
+                "n": len(vals),
+                "values": vals,
+                "mean": mean_v,
+                "mean_formatted": fmt_uc["value_formatted"],
+                "sample_std": std_v,
+                "unit": punit,
+                "instrument_id": inst_id_out,
+                "delta_inst": delta_raw_out,
+                "delta_unit": delta_unit_out,
+                "delta_inst_in_unit": delta_in_unit_out,
+                "unit_conversion_note": conv_note,
+                "u_a": u_a,
+                "u_a_formatted": fmt_ua["uncertainty_formatted"],
+                "u_b": u_b,
+                "u_b_formatted": fmt_ub["uncertainty_formatted"] if fmt_ub else "0",
+                "u_b_basis": u_b_basis,
+                "u_c": u_c,
+                "u_c_rounded": fmt_uc["uncertainty_rounded"],
+                "u_c_formatted": fmt_uc["uncertainty_formatted"],
+                "u_c_sig_figs": fmt_uc["sig_figs"],
+                "grubbs_check": grubbs_check,
+                "ledger_source": l_src_out,
+            })
+
+    # Attach external ledger u_B & u_c onto series regression channels
+    series_inline = {}
+    for tbl in (bundle.get("tables") or []):
+        if tbl.get("role") == "series_measurements" and tbl.get("inline_ledger_columns"):
+            fname = tbl.get("staged_filename") or Path(tbl["source_path"]).name
+            fpath = in_dir / fname
+            if fpath.exists():
+                srows = _read_rows_with_delim(fpath, delimiter_hint=tbl.get("detected_delimiter"))
+                sheaders = tbl.get("headers") or (list(srows[0].keys()) if srows else [])
+                ic = _pick_col(sheaders, inst_col_aliases)
+                dc = _pick_col(sheaders, delta_col_aliases)
+                duc = _pick_col(sheaders, du_col_aliases)
+                for ridx, r in enumerate(srows):
+                    iid = str(r.get(ic, "")).strip() if ic else ""
+                    dv = _parse_num(r.get(dc)) if dc else None
+                    duv = _clean_unit(r.get(duc, "")) if duc else ""
+                    if iid or dv is not None:
+                        series_inline = {"instrument_id": iid, "inline_delta": dv, "inline_delta_unit": duv}
+                        break
+
+    hyst_mean_cols = {hp["mean_col"] for hp in hyst_pairs}
+    for ch_item in channel_results_full:
+        cname = ch_item["channel_name"]
+        y_unit_ch = _clean_unit(ch_item.get("y_unit_literal", ""))
+        pf = ch_item["primary_fit"]
+        if pf.get("status") != "ok":
+            ch_item["external_ledger_uncertainty"] = None
+            continue
+        ch_ledger = _resolve_ledger_for_item(
+            ledger_idx,
+            target_name=cname,
+            param_unit=y_unit_ch,
+            instrument_id=series_inline.get("instrument_id", ""),
+            inline_delta=series_inline.get("inline_delta"),
+            inline_delta_unit=series_inline.get("inline_delta_unit", ""),
+            hysteresis_pairs=hyst_pairs,
+        )
+        if ch_ledger and ch_item["primary_model"] == "linear":
+            d_scaled, _, conv_note = convert_unit_scale(
+                ch_ledger["delta_inst"],
+                ch_ledger["delta_unit"],
+                y_unit_ch,
+            )
+            if conv_note and conv_note != "identity_same_unit":
+                unit_conversions.append(f"{cname}: {conv_note}")
+            u_b_y, yb_basis = compute_type_b_uncertainty(
+                d_scaled,
+                distribution=ch_ledger["distribution"],
+                k_factor=ch_ledger["k_factor"],
+            )
+            u_b_slope, slope_basis = compute_ols_slope_u_b(
+                ch_item["px"],
+                u_b_y,
+                is_hysteresis_mean=(cname in hyst_mean_cols),
+            )
+            u_a_slope = float(pf.get("u_a_value") or 0.0)
+            u_c_slope = math.sqrt(u_a_slope ** 2 + u_b_slope ** 2)
+            slope_val = float(pf.get("primary_param") or 0.0)
+            fmt_uc = format_value_with_uncertainty(slope_val, u_c_slope)
+            fmt_ub = format_value_with_uncertainty(slope_val, u_b_slope) if u_b_slope > 0.0 else None
+            ch_item["external_ledger_uncertainty"] = {
+                "instrument_id": ch_ledger["instrument_id"],
+                "ledger_source": ch_ledger["ledger_source"],
+                "delta_inst": ch_ledger["delta_inst"],
+                "delta_unit": ch_ledger["delta_unit"],
+                "delta_inst_in_y_unit": d_scaled,
+                "unit_conversion_note": conv_note,
+                "u_b_y": u_b_y,
+                "u_b_y_basis": yb_basis,
+                "u_b_value": u_b_slope,
+                "u_b_formatted": fmt_ub["uncertainty_formatted"] if fmt_ub else "0",
+                "u_b_basis": slope_basis,
+                "u_c_value": u_c_slope,
+                "u_c_rounded": fmt_uc["uncertainty_rounded"],
+                "u_c_formatted": fmt_uc["uncertainty_formatted"],
+                "u_c_sig_figs": fmt_uc["sig_figs"],
+                "primary_value_rounded": fmt_uc["value_rounded"],
+                "primary_value_formatted": fmt_uc["value_formatted"],
+            }
+        else:
+            ch_item["external_ledger_uncertainty"] = None
+
+    return {
+        "static_param_results": static_param_results,
+        "repeat_group_results": repeat_group_results,
+        "unit_conversions": sorted(set(unit_conversions)),
+    }
+
+def evaluate_indirect_formulas_sympy(
+    plan_cfg,
+    channel_results_full,
+    static_param_results,
+    repeat_group_results,
+):
+    formulas = plan_cfg.get("indirect_formulas") or []
+    if not formulas:
+        return []
+    import sympy as sp
+
+    static_map = {str(s["name"]): s for s in (static_param_results or [])}
+    repeat_map = {str(r["name"]): r for r in (repeat_group_results or [])}
+    chan_map = {str(c["channel_name"]): c for c in (channel_results_full or [])}
+    x_unit_plan = _clean_unit(plan_cfg.get("x_unit_literal", ""))
+
+    results = []
+    for fspec in formulas:
+        expr_str = str(fspec["sympy_expr"]).strip()
+        vars_list = fspec.get("variables") or []
+        const_map = {str(c["symbol"]): c for c in (fspec.get("constants") or [])}
+
+        sym_objs = {}
+        allowed_locals = {
+            "pi": sp.pi,
+            "sqrt": sp.sqrt,
+            "sin": sp.sin,
+            "cos": sp.cos,
+            "tan": sp.tan,
+            "exp": sp.exp,
+            "log": sp.log,
+        }
+        for v in vars_list:
+            sname = str(v["symbol"])
+            s_obj = sp.Symbol(sname, real=True)
+            sym_objs[sname] = s_obj
+            allowed_locals[sname] = s_obj
+
+        expr = sp.sympify(expr_str, locals=allowed_locals, evaluate=True)
+        undeclared = [str(s) for s in expr.free_symbols if str(s) not in sym_objs]
+        if undeclared:
+            raise ValueError(f"SYMPY_UNDECLARED_SYMBOLS: {undeclared} in '{expr_str}'")
+
+        si_steps = []
+        si_vals = {}
+        si_ucs = {}
+        si_units = {}
+        var_descs = {}
+        for v in vars_list:
+            sname = str(v["symbol"])
+            kind = str(v["source_kind"])
+            src_name = str(v["source_name"])
+            target_si = str(v["si_target_unit"])
+            transform = str(v.get("transform") or "identity")
+            var_descs[sname] = str(v.get("description") or src_name)
+
+            if kind == "static_param":
+                node = static_map.get(src_name)
+                if node is None:
+                    raise ValueError(f"INDIRECT_MISSING_STATIC_PARAM: '{src_name}'")
+                raw_val = float(node["value"])
+                raw_ua = 0.0
+                raw_ub = float(node.get("u_b") or 0.0)
+                raw_uc = float(node.get("u_c") or 0.0)
+                raw_unit = _clean_unit(v.get("raw_unit") or node.get("unit") or "")
+            elif kind == "repeat_group":
+                node = repeat_map.get(src_name)
+                if node is None:
+                    raise ValueError(f"INDIRECT_MISSING_REPEAT_GROUP: '{src_name}'")
+                raw_val = float(node["mean"])
+                raw_ua = float(node.get("u_a") or 0.0)
+                raw_ub = float(node.get("u_b") or 0.0)
+                raw_uc = float(node.get("u_c") or 0.0)
+                raw_unit = _clean_unit(v.get("raw_unit") or node.get("unit") or "")
+            elif kind in ("channel_fit_slope", "channel_fit_intercept", "channel_summary"):
+                ch_node = chan_map.get(src_name)
+                if ch_node is None:
+                    raise ValueError(f"INDIRECT_MISSING_CHANNEL: '{src_name}'")
+                pf = ch_node["primary_fit"]
+                ext_u = ch_node.get("external_ledger_uncertainty")
+                if kind == "channel_fit_slope":
+                    raw_val = float(pf["slope"] if pf.get("slope") is not None else pf["primary_param"])
+                    raw_ua = float(pf.get("u_a_value") or 0.0)
+                    raw_ub = float(ext_u["u_b_value"]) if ext_u else 0.0
+                    raw_uc = float(ext_u["u_c_value"]) if ext_u else raw_ua
+                    y_u = _clean_unit(ch_node.get("y_unit_literal") or "")
+                    inferred_u = f"{y_u}/{x_unit_plan}" if (y_u and x_unit_plan) else ""
+                    raw_unit = _clean_unit(v.get("raw_unit") or inferred_u)
+                elif kind == "channel_fit_intercept":
+                    raw_val = float(pf["intercept"])
+                    raw_ua = float(pf.get("intercept_stderr") or 0.0)
+                    raw_ub = 0.0
+                    raw_uc = raw_ua
+                    raw_unit = _clean_unit(v.get("raw_unit") or ch_node.get("y_unit_literal") or "")
+                else:
+                    raw_val = float(pf.get("mean") or pf.get("primary_param") or 0.0)
+                    raw_ua = float(pf.get("u_a_value") or 0.0)
+                    raw_ub = 0.0
+                    raw_uc = raw_ua
+                    raw_unit = _clean_unit(v.get("raw_unit") or ch_node.get("y_unit_literal") or "")
+                if transform == "reciprocal":
+                    if abs(raw_val) <= 1e-30:
+                        raise ValueError(f"INDIRECT_ZERO_RECIPROCAL: '{src_name}'")
+                    recip_val = 1.0 / raw_val
+                    raw_ua = abs(raw_ua / (raw_val ** 2))
+                    raw_ub = abs(raw_ub / (raw_val ** 2))
+                    raw_uc = abs(raw_uc / (raw_val ** 2))
+                    raw_val = recip_val
+            elif kind == "constant":
+                cnode = const_map.get(sname) or const_map.get(src_name)
+                if cnode is None:
+                    raise ValueError(f"INDIRECT_MISSING_CONSTANT: '{sname}'")
+                raw_val = float(cnode["value"])
+                raw_ua = 0.0
+                raw_ub = float(cnode.get("u_c") or 0.0)
+                raw_uc = float(cnode.get("u_c") or 0.0)
+                raw_unit = _clean_unit(cnode.get("unit") or v.get("raw_unit") or "")
+            else:
+                raise ValueError(f"INDIRECT_UNKNOWN_SOURCE_KIND: '{kind}'")
+
+            val_si, factor, conv_note = convert_unit_scale(raw_val, raw_unit, target_si)
+            ua_si = raw_ua * abs(factor)
+            ub_si = raw_ub * abs(factor)
+            uc_si = raw_uc * abs(factor)
+            si_vals[sname] = val_si
+            si_ucs[sname] = uc_si
+            si_units[sname] = target_si
+            si_steps.append({
+                "symbol": sname,
+                "source_kind": kind,
+                "source_name": src_name,
+                "raw_value": raw_val,
+                "raw_unit": raw_unit,
+                "si_unit": target_si,
+                "scale_factor": factor,
+                "si_value": val_si,
+                "raw_u_a": raw_ua,
+                "raw_u_b": raw_ub,
+                "raw_u_c": raw_uc,
+                "si_u_a": ua_si,
+                "si_u_b": ub_si,
+                "si_u_c": uc_si,
+                "conversion_note": conv_note or f"Verified SI unit '{target_si}' (factor={factor:g})",
+            })
+
+        subs_map = {sym_objs[s]: sp.Float(si_vals[s], 30) for s in si_vals}
+        target_val = float(expr.subs(subs_map).evalf(25))
+
+        partials_raw = []
+        total_var = 0.0
+        for v in vars_list:
+            sname = str(v["symbol"])
+            partial_sym = sp.simplify(sp.diff(expr, sym_objs[sname]))
+            c_i = float(partial_sym.subs(subs_map).evalf(25))
+            u_x_si = si_ucs[sname]
+            u_i = abs(c_i) * u_x_si
+            var_i = u_i ** 2
+            total_var += var_i
+            partials_raw.append({
+                "symbol": sname,
+                "description": var_descs[sname],
+                "partial_expr": str(partial_sym),
+                "sensitivity_c_i": c_i,
+                "si_value": si_vals[sname],
+                "si_unit": si_units[sname],
+                "u_i_x_si": u_x_si,
+                "u_i_target": u_i,
+                "_var_i": var_i,
+            })
+
+        u_c_target = math.sqrt(total_var)
+        u_r_target = (u_c_target / abs(target_val)) if abs(target_val) > 1e-30 else 0.0
+
+        partial_derivatives = []
+        weight_sum = 0.0
+        for item in partials_raw:
+            var_i = item.pop("_var_i")
+            w_pct = (var_i / total_var * 100.0) if total_var > 1e-60 else 0.0
+            weight_sum += w_pct
+            item["variance_weight_pct"] = w_pct
+            partial_derivatives.append(item)
+
+        sci_fmt = format_scientific_with_uncertainty(
+            target_val,
+            u_c_target,
+            unit=str(fspec.get("target_unit") or "Pa"),
+        )
+
+        results.append({
+            "formula_id": str(fspec["formula_id"]),
+            "target_symbol": str(fspec["target_symbol"]),
+            "target_name": str(fspec["target_name"]),
+            "target_unit": str(fspec.get("target_unit") or "Pa"),
+            "sympy_expr": expr_str,
+            "si_normalization_steps": si_steps,
+            "constants_disclosed": list(fspec.get("constants") or []),
+            "partial_derivatives": partial_derivatives,
+            "variance_weight_sum_pct": weight_sum,
+            "target_value_raw": target_val,
+            "target_u_c_raw": u_c_target,
+            "relative_uncertainty": u_r_target,
+            "relative_uncertainty_pct": u_r_target * 100.0,
+            "scientific_result": sci_fmt,
+        })
+    return results
+"""
+
+
+_COMPUTE_BODY = r"""
+import matplotlib
+import matplotlib.pyplot as plt
+
+plt.rcParams["font.sans-serif"] = ["WenQuanYi Zen Hei", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
+
+DATASET_FILE = __DATASET_FILE__
+PLAN = json.loads(__PLAN_JSON_STR__)
+PLAN_SHA256 = __PLAN_SHA256__
+EXPECTED_VERSION = __EXPECTED_VERSION__
+INSTRUMENT_POLICY = __INSTRUMENT_POLICY__
+DYNAMIC_SPEC = json.loads(__DYNAMIC_SPEC_STR__)
+
+def _axis_label(col_name, unit_literal):
+    c = str(col_name or "").strip()
+    u = _clean_unit(unit_literal)
+    if not c:
+        c = "X"
+    if not u or u.lower() == "dimensionless":
+        return c
+    if f"({u})" in c or f"/{u}" in c or f"_{u}" in c:
+        return c
+    return f"{c} ({u})"
+
+def _format_r2_badge(p_fit, y_unit):
+    if p_fit.get("status") != "ok":
+        return str(p_fit.get("status") or "N/A")
+    model = p_fit.get("model")
+    if model == "piecewise_spline":
+        return "分段保单调插值 (PCHIP)"
+    r2 = p_fit.get("r2")
+    sr = p_fit.get("residual_std")
+    sr_unit = _clean_unit(y_unit)
+    sr_suffix = f" {sr_unit}" if sr_unit else ""
+    if r2 is None:
+        return f"统计汇总, s={sr:.3g}{sr_suffix}" if sr is not None else "统计汇总"
+    if r2 > 0.9999:
+        one_minus = max(0.0, 1.0 - float(r2))
+        return f"1-R²={one_minus:.2e}, s_r={sr:.3g}{sr_suffix}"
+    return f"R²={r2:.4f}, s_r={sr:.3g}{sr_suffix}"
+
+def _format_param_box(p_fit, x_unit, y_unit):
+    if p_fit.get("status") != "ok":
+        return ""
+    m = p_fit.get("model")
+    u = _clean_unit(p_fit.get("u_a_unit"))
+    if m == "linear":
+        k_str = p_fit.get("primary_param_formatted") or f"{p_fit.get('slope'):.4g}"
+        return f"k={k_str} {u}, b={p_fit.get('intercept'):.4g}"
+    if m == "exponential_arrhenius":
+        b_str = p_fit.get("primary_param_formatted") or f"{p_fit.get('B'):.4g}"
+        return f"B={b_str} K, R²_log={p_fit.get('r2_log'):.5f}"
+    if m == "exponential_decay_growth":
+        b_str = p_fit.get("primary_param_formatted") or f"{p_fit.get('b'):.4g}"
+        return f"b={b_str} {u}, R²_log={p_fit.get('r2_log'):.5f}"
+    if m == "power_law":
+        b_str = p_fit.get("primary_param_formatted") or f"{p_fit.get('b'):.4g}"
+        return f"幂指数 b={b_str}, R²_log={p_fit.get('r2_log'):.5f}"
+    if m in ("polynomial_deg2", "polynomial_deg3"):
+        cs = p_fit.get("coeffs") or []
+        return "系数=[" + ", ".join(f"{c:.3g}" for c in cs[:3]) + "]"
+    if m == "piecewise_spline":
+        su = p_fit.get("sensitivity_unit") or derive_parameter_unit("piecewise_spline", x_unit, y_unit, role="sensitivity")[0]
+        return f"节点={p_fit.get('knot_count')}, max|dy/dx|={p_fit.get('max_abs_sensitivity'):.3g} {su}"
+    if m == "summary_stats":
+        return f"mean={p_fit.get('primary_param_formatted')} {u}"
+    return ""
+
+in_dir = Path("/workspace/in")
+in_path = in_dir / DATASET_FILE
+out_dir = Path("/workspace/out")
+plot_path = out_dir / "fit_residuals.png"
+
+bundle_cfg = PLAN.get("dataset_bundle")
+delim_hint = None
+if bundle_cfg:
+    for _tbl in (bundle_cfg.get("tables") or []):
+        if (_tbl.get("staged_filename") or Path(_tbl["source_path"]).name) == DATASET_FILE:
+            delim_hint = _tbl.get("detected_delimiter")
+            break
+
+raw_rows = _read_rows_with_delim(in_path, delimiter_hint=delim_hint)
+rows, hysteresis_diagnostics = prepare_hysteresis_rows(raw_rows, PLAN)
+
+channel_results_full, u_a_entries = compute_u_a_entries_and_channels(rows, PLAN)
+
+bundle_nodes = None
+if bundle_cfg is not None:
+    bundle_nodes = compute_bundle_nodes(in_dir, bundle_cfg, PLAN, channel_results_full)
+
+# Multi-subplot CJK rendering with captured glyph-warning verification & high-precision labels
+glyph_warnings = []
+plot_annotations = []
+with warnings.catch_warnings(record=True) as wlist:
+    warnings.simplefilter("always")
+    n_ch = len(channel_results_full)
+    strat = PLAN.get("plot_strategy", "multi_subplot_per_channel")
+    x_col = PLAN["x_column"]
+    x_unit_plan = _clean_unit(PLAN.get("x_unit_literal", ""))
+    x_lbl = _axis_label(x_col, x_unit_plan)
+
+    if strat == "multi_subplot_per_channel" and n_ch >= 2:
+        ncols = 4 if n_ch >= 7 else (3 if n_ch >= 5 else 2)
+        nrows = math.ceil(n_ch / ncols)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4.9 * ncols, 4.1 * nrows), constrained_layout=True)
+        axes_flat = np.atleast_1d(axes).ravel()
+        for idx, ch_res in enumerate(channel_results_full):
+            ax = axes_flat[idx]
+            px = np.asarray(ch_res["px"], dtype=float)
+            py = np.asarray(ch_res["py"], dtype=float)
+            p_fit = ch_res["primary_fit"]
+            c_fit = ch_res.get("comparison_fit")
+            y_unit_ch = _clean_unit(ch_res.get("y_unit_literal", ""))
+            y_lbl = _axis_label(ch_res["channel_name"], y_unit_ch)
+            r2_badge = _format_r2_badge(p_fit, y_unit_ch)
+            param_box = _format_param_box(p_fit, x_unit_plan, y_unit_ch)
+
+            ax.scatter(px, py, s=26, color="#1f77b4", zorder=3, label="观测点")
+            if len(px) >= 2:
+                grid_x = np.linspace(float(np.min(px)), float(np.max(px)), 200)
+                if p_fit.get("status") == "ok":
+                    y_curve = evaluate_curve(p_fit, grid_x)
+                    if y_curve is not None:
+                        lbl = f"{p_fit['model']} ({r2_badge})"
+                        ax.plot(grid_x, y_curve, color="#d62728", linewidth=2.0, label=lbl)
+                if c_fit and c_fit.get("status") == "ok":
+                    y_comp = evaluate_curve(c_fit, grid_x)
+                    if y_comp is not None:
+                        c_badge = _format_r2_badge(c_fit, y_unit_ch)
+                        ax.plot(grid_x, y_comp, color="#7f7f7f", linestyle="--", linewidth=1.3, alpha=0.85, label=f"{c_fit['model']} ({c_badge})")
+
+            title_txt = f"{ch_res['channel_name']} [{r2_badge}]"
+            ax.set_title(title_txt, fontsize=9.5)
+            ax.set_xlabel(x_lbl, fontsize=9)
+            ax.set_ylabel(y_lbl, fontsize=9)
+            ax.grid(True, linestyle=":", alpha=0.5)
+            ax.legend(fontsize=7.2, loc="best")
+            if param_box:
+                ax.text(
+                    0.03, 0.05, param_box,
+                    transform=ax.transAxes,
+                    fontsize=7.2,
+                    bbox={"boxstyle": "round,pad=0.25", "facecolor": "#ffffff", "alpha": 0.85, "edgecolor": "#cccccc"},
+                )
+            plot_annotations.append({
+                "channel_name": ch_res["channel_name"],
+                "title": title_txt,
+                "xlabel": x_lbl,
+                "ylabel": y_lbl,
+                "r2_badge": r2_badge,
+                "param_box": param_box,
+            })
+        for extra_idx in range(n_ch, len(axes_flat)):
+            axes_flat[extra_idx].set_visible(False)
+        fig.suptitle(f"{PLAN['experiment_type']} 多通道物理拟合与对比 (n_ch={n_ch}, n_uA={len(u_a_entries)})", fontsize=12)
+        fig.savefig(plot_path, dpi=150)
+        plt.close(fig)
+    elif strat == "grouped_by_unit" and n_ch >= 2:
+        unit_groups = {}
+        for ch_res in channel_results_full:
+            grp_u = _clean_unit(ch_res.get("y_unit_literal")) or "dimensionless"
+            unit_groups.setdefault(grp_u, []).append(ch_res)
+        fig, axes = plt.subplots(len(unit_groups), 1, figsize=(8.5, 4.1 * len(unit_groups)), constrained_layout=True)
+        axes_flat = np.atleast_1d(axes).ravel()
+        for ax, (unit_lbl, grp_list) in zip(axes_flat, unit_groups.items()):
+            y_lbl = f"测量量 ({unit_lbl})" if unit_lbl != "dimensionless" else "无量纲测量值"
+            for ch_res in grp_list:
+                px = np.asarray(ch_res["px"], dtype=float)
+                py = np.asarray(ch_res["py"], dtype=float)
+                p_fit = ch_res["primary_fit"]
+                r2_badge = _format_r2_badge(p_fit, unit_lbl)
+                param_box = _format_param_box(p_fit, x_unit_plan, unit_lbl)
+                ax.scatter(px, py, s=25, label=f"{ch_res['channel_name']} 数据")
+                if len(px) >= 2 and p_fit.get("status") == "ok":
+                    gx = np.linspace(float(np.min(px)), float(np.max(px)), 200)
+                    gy = evaluate_curve(p_fit, gx)
+                    if gy is not None:
+                        ax.plot(gx, gy, linewidth=1.8, label=f"{ch_res['channel_name']} ({p_fit['model']}, {r2_badge})")
+                plot_annotations.append({
+                    "channel_name": ch_res["channel_name"],
+                    "title": f"单位组: {unit_lbl}",
+                    "xlabel": x_lbl,
+                    "ylabel": y_lbl,
+                    "r2_badge": r2_badge,
+                    "param_box": param_box,
+                })
+            ax.set_title(f"物理量单位组: {unit_lbl}", fontsize=10)
+            ax.set_xlabel(x_lbl, fontsize=9)
+            ax.set_ylabel(y_lbl, fontsize=9)
+            ax.grid(True, linestyle=":", alpha=0.5)
+            ax.legend(fontsize=8)
+        fig.savefig(plot_path, dpi=150)
+        plt.close(fig)
+    else:
+        ch_res = channel_results_full[0]
+        px = np.asarray(ch_res["px"], dtype=float)
+        py = np.asarray(ch_res["py"], dtype=float)
+        p_fit = ch_res["primary_fit"]
+        c_fit = ch_res.get("comparison_fit")
+        y_unit_ch = _clean_unit(ch_res.get("y_unit_literal", ""))
+        y_lbl = _axis_label(ch_res["channel_name"], y_unit_ch)
+        r2_badge = _format_r2_badge(p_fit, y_unit_ch)
+        param_box = _format_param_box(p_fit, x_unit_plan, y_unit_ch)
+
+        fig, axes = plt.subplots(2, 1, figsize=(8.2, 6.4), constrained_layout=True)
+        axes[0].scatter(px, py, s=30, color="#1f77b4", zorder=3, label="观测点")
+        if len(px) >= 2 and p_fit.get("status") == "ok":
+            gx = np.linspace(float(np.min(px)), float(np.max(px)), 200)
+            gy = evaluate_curve(p_fit, gx)
+            if gy is not None:
+                axes[0].plot(gx, gy, color="#d62728", linewidth=2.0, label=f"{p_fit['model']} ({r2_badge})")
+            if c_fit and c_fit.get("status") == "ok":
+                cy = evaluate_curve(c_fit, gx)
+                if cy is not None:
+                    c_badge = _format_r2_badge(c_fit, y_unit_ch)
+                    axes[0].plot(gx, cy, color="#7f7f7f", linestyle="--", label=f"{c_fit['model']} ({c_badge})")
+            y_on_pts = evaluate_curve(p_fit, px)
+            if y_on_pts is not None:
+                resids = py - y_on_pts
+                axes[1].axhline(0.0, color="#555555", linestyle="--", linewidth=1.0)
+                axes[1].scatter(px, resids, s=26, color="#2ca02c")
+        title_txt = f"{ch_res['channel_name']} 拟合 ({p_fit['model']}, {r2_badge})"
+        axes[0].set_title(title_txt)
+        axes[0].set_xlabel(x_lbl)
+        axes[0].set_ylabel(y_lbl)
+        axes[0].grid(True, linestyle=":", alpha=0.5)
+        axes[0].legend(fontsize=8)
+        if param_box:
+            axes[0].text(
+                0.02, 0.05, param_box,
+                transform=axes[0].transAxes,
+                fontsize=8,
+                bbox={"boxstyle": "round,pad=0.25", "facecolor": "#ffffff", "alpha": 0.85, "edgecolor": "#cccccc"},
+            )
+        resid_unit = f" ({y_unit_ch})" if y_unit_ch else ""
+        axes[1].set_title("拟合残差 (Residuals)")
+        axes[1].set_xlabel(x_lbl)
+        axes[1].set_ylabel(f"残差{resid_unit}")
+        axes[1].grid(True, linestyle=":", alpha=0.5)
+        fig.savefig(plot_path, dpi=150)
+        plt.close(fig)
+        plot_annotations.append({
+            "channel_name": ch_res["channel_name"],
+            "title": title_txt,
+            "xlabel": x_lbl,
+            "ylabel": y_lbl,
+            "r2_badge": r2_badge,
+            "param_box": param_box,
+        })
+
+    for w in wlist:
+        msg = f"{w.category.__name__}: {w.message}"
+        if any(tok in msg.lower() for tok in ("glyph", "missing from", "findfont")):
+            glyph_warnings.append(msg)
+
+channel_results = []
+channels_compat = {}
+series_compat = {}
+all_unit_warnings = []
+all_grubbs_outliers = []
+grubbs_summary = {}
+
+for item in channel_results_full:
+    cname = item["channel_name"]
+    pf = dict(item["primary_fit"])
+    pf.pop("x_knots", None)
+    pf.pop("y_knots", None)
+    all_unit_warnings.extend(pf.get("unit_warnings") or [])
+    cf = item.get("comparison_fit")
+    if cf:
+        cf = dict(cf)
+        cf.pop("x_knots", None)
+        cf.pop("y_knots", None)
+    gc = item.get("grubbs_check") or {}
+    all_grubbs_outliers.extend(gc.get("outliers") or [])
+    grubbs_summary[cname] = {
+        "grubbs_target": gc.get("grubbs_target"),
+        "applicable": gc.get("applicable"),
+        "n": gc.get("n"),
+        "G": gc.get("G"),
+        "G_crit": gc.get("G_crit"),
+        "outlier_count": len(gc.get("outliers") or []),
+        "note": gc.get("note"),
+    }
+    entry = {
+        "channel_name": cname,
+        "y_unit_literal": item["y_unit_literal"],
+        "valid_n": item["valid_n"],
+        "missing_count": item["missing_count"],
+        "primary_model": item["primary_model"],
+        "comparison_model": item["comparison_model"],
+        "primary_fit": pf,
+        "comparison_fit": cf,
+        "grubbs_check": gc,
+        "external_ledger_uncertainty": item.get("external_ledger_uncertainty"),
+        "linear_baseline": item["linear_baseline"],
+    }
+    channel_results.append(entry)
+    lin_b = item.get("linear_baseline") or {}
+    channels_compat[cname] = {
+        "valid_n": item["valid_n"],
+        "missing_n": item["missing_count"],
+        "primary_model": item["primary_model"],
+        "primary_r2": pf.get("r2"),
+        "linear_slope": lin_b.get("slope"),
+        "linear_intercept": lin_b.get("intercept"),
+        "linear_r2": lin_b.get("r2"),
+        "linear_stderr": lin_b.get("slope_stderr"),
+        "recommended_model": item["primary_model"],
+        "status": pf.get("status", "ok"),
+    }
+    series_compat[cname] = {
+        "valid_n": item["valid_n"],
+        "missing_n": item["missing_count"],
+        "model": item["primary_model"],
+        "r_squared": pf.get("r2"),
+        "slope": pf.get("slope") if pf.get("slope") is not None else lin_b.get("slope"),
+        "intercept": pf.get("intercept") if pf.get("intercept") is not None else lin_b.get("intercept"),
+        "params": pf.get("params", {}),
+    }
+
+static_param_results = []
+repeat_group_results = []
+bundle_unit_conversions = []
+if bundle_nodes is not None:
+    static_param_results = bundle_nodes["static_param_results"]
+    repeat_group_results = bundle_nodes["repeat_group_results"]
+    bundle_unit_conversions = bundle_nodes["unit_conversions"]
+    for rg in repeat_group_results:
+        rg_gc = rg["grubbs_check"]
+        all_grubbs_outliers.extend(rg_gc.get("outliers") or [])
+        grubbs_summary[f"repeat:{rg['name']}"] = {
+            "grubbs_target": rg_gc.get("grubbs_target"),
+            "applicable": rg_gc.get("applicable"),
+            "n": rg_gc.get("n"),
+            "G": rg_gc.get("G"),
+            "G_crit": rg_gc.get("G_crit"),
+            "outlier_count": len(rg_gc.get("outliers") or []),
+            "note": rg_gc.get("note"),
+        }
+
+first_ch = channel_results[0]
+first_pf = first_ch["primary_fit"]
+primary_raw = float(first_pf.get("primary_param") if first_pf.get("primary_param") is not None else (first_pf.get("r2") or 0.0))
+numeric_uas = [
+    float(u["u_a_value"])
+    for u in u_a_entries
+    if u.get("u_a_value") is not None and math.isfinite(float(u["u_a_value"])) and float(u["u_a_value"]) > 0.0
+]
+u_a_summary = float(numeric_uas[0]) if numeric_uas else 1e-6
+
+ext_u_ch0 = first_ch.get("external_ledger_uncertainty")
+if ext_u_ch0 and float(ext_u_ch0.get("u_b_value") or 0.0) > 0.0:
+    u_b_summary = float(ext_u_ch0["u_b_value"])
+    u_b_basis = str(ext_u_ch0["u_b_basis"])
+else:
+    u_b_summary = 0.0
+    u_b_basis = "none"
+
+u_c_raw = math.sqrt(u_a_summary ** 2 + u_b_summary ** 2)
+primary_fmt = format_value_with_uncertainty(primary_raw, u_c_raw)
+ua_fmt = format_value_with_uncertainty(primary_raw, u_a_summary)
+ub_fmt = format_value_with_uncertainty(primary_raw, u_b_summary) if u_b_summary > 0.0 else None
+
+any_bundle_ub_gt_zero = (
+    u_b_summary > 0.0
+    or any(float(sp.get("u_b") or 0.0) > 0.0 for sp in static_param_results)
+    or any(float(rg.get("u_b") or 0.0) > 0.0 for rg in repeat_group_results)
+)
+
+result_payload = {
+    "experiment_type": PLAN["experiment_type"],
+    "dataset": DATASET_FILE,
+    "active_rule_version": EXPECTED_VERSION,
+    "instrument_metadata_policy": INSTRUMENT_POLICY,
+    "plan_sha256": PLAN_SHA256,
+    "uncertainty_grouping": PLAN["uncertainty_grouping"],
+    "expected_u_a_count": PLAN["expected_u_a_count"],
+    "plot_strategy": PLAN["plot_strategy"],
+    "x_column": PLAN["x_column"],
+    "x_unit_literal": _clean_unit(PLAN.get("x_unit_literal", "")),
+    "y_columns": [c["channel_name"] for c in PLAN["channel_plans"]],
+    "clean_n": len(rows),
+    "rows_total": len(rows),
+    "channel_count": len(channel_results),
+    "missing_metadata_records": [],
+    "grubbs_outliers": all_grubbs_outliers,
+    "grubbs_summary": grubbs_summary,
+    "unit_warnings": sorted(set(all_unit_warnings)),
+    "channel_results": channel_results,
+    "u_a_entries": u_a_entries,
+    "channels": channels_compat,
+    "series_results": series_compat,
+    "primary_value_raw": primary_raw,
+    "primary_value_rounded": primary_fmt["value_rounded"],
+    "primary_value_formatted": primary_fmt["value_formatted"],
+    "primary_unit": first_pf.get("u_a_unit") or "dimensionless",
+    "u_a": u_a_summary,
+    "u_a_raw": u_a_summary,
+    "u_a_formatted": ua_fmt["uncertainty_formatted"],
+    "u_b": u_b_summary,
+    "u_b_formatted": ub_fmt["uncertainty_formatted"] if ub_fmt else "0",
+    "u_b_basis": u_b_basis,
+    "u_c_raw": u_c_raw,
+    "u_c_rounded": primary_fmt["uncertainty_rounded"],
+    "u_c_formatted": primary_fmt["uncertainty_formatted"],
+    "u_c_sig_figs": primary_fmt["sig_figs"],
+    "plot_file": "/workspace/out/fit_residuals.png",
+    "plot_files": ["fit_residuals.png"],
+    "plot_annotations": plot_annotations,
+    "glyph_warnings": glyph_warnings,
+    "clause_trace": ["V3-CL-01", "V3-CL-03", "V3-CL-04", "V3-CL-05"],
+}
+if bundle_cfg is not None:
+    result_payload["bundle_id"] = bundle_cfg.get("bundle_id")
+    result_payload["bundle_sha256"] = bundle_cfg.get("bundle_sha256")
+    result_payload["ledger_source"] = bundle_cfg.get("ledger_source")
+    result_payload["external_ledger_used"] = any_bundle_ub_gt_zero
+    result_payload["static_param_results"] = static_param_results
+    result_payload["repeat_group_results"] = repeat_group_results
+    result_payload["hysteresis_diagnostics"] = hysteresis_diagnostics
+    result_payload["bundle_unit_conversions"] = bundle_unit_conversions
+elif hysteresis_diagnostics:
+    result_payload["hysteresis_diagnostics"] = hysteresis_diagnostics
+
+indirect_formula_results = []
+if PLAN.get("indirect_formulas"):
+    indirect_formula_results = evaluate_indirect_formulas_sympy(
+        PLAN,
+        channel_results_full,
+        static_param_results,
+        repeat_group_results,
+    )
+    result_payload["indirect_formula_results"] = indirect_formula_results
+    if indirect_formula_results:
+        first_sci = indirect_formula_results[0]["scientific_result"]["formatted_scientific"]
+        result_payload["indirect_primary_formatted"] = first_sci
+        for ind_f in indirect_formula_results:
+            for st in ind_f.get("si_normalization_steps", []):
+                if st.get("conversion_note"):
+                    bundle_unit_conversions.append(f"{st['symbol']}: {st['conversion_note']}")
+        result_payload["bundle_unit_conversions"] = sorted(set(bundle_unit_conversions))
+
+if PLAN["experiment_type"] == "generic_physics":
+    result_payload["mode"] = "Generic Physics (Statistical & Integrity Audit)"
+    result_payload["recommended_model"] = first_ch["primary_model"]
+if INSTRUMENT_POLICY == "data_only_no_ledger":
+    result_payload["policy_warning"] = (
+        "本任务策略为无仪器台账纯数据模式（data_only_no_ledger），"
+        "已按约定跳过 device_id 强制台账核验并保留全部测量点，未计入仪器台账 u_B（u_B 置为 0），合成不确定度仅基于 u_A 评估。"
+    )
+elif INSTRUMENT_POLICY == "external_bundle_ledger":
+    result_payload["policy_warning"] = (
+        "本任务已接入外部仪器台账数据包（external_bundle_ledger），已按仪器最大允许误差 Δ_仪 核算各节点 B 类不确定度 u_B 并合成 u_c。"
+    )
+
+serialized = json.dumps(result_payload, ensure_ascii=False, indent=2)
+(out_dir / "compute_result.json").write_text(serialized, encoding="utf-8")
+(out_dir / "compute_results.json").write_text(serialized, encoding="utf-8")
+print(json.dumps({
+    "status": "ok",
+    "channel_count": len(channel_results),
+    "u_a_count": len(u_a_entries),
+    "static_count": len(static_param_results),
+    "repeat_group_count": len(repeat_group_results),
+    "indirect_formula_count": len(indirect_formula_results),
+    "grubbs_outlier_count": len(all_grubbs_outliers),
+    "glyph_warnings": glyph_warnings,
+}, ensure_ascii=False))
+"""
+
+_AUDIT_BODY = r"""
+DATASET_FILE = __DATASET_FILE__
+PLAN = json.loads(__PLAN_JSON_STR__)
+PLAN_SHA256 = __PLAN_SHA256__
+EXPECTED_VERSION = __EXPECTED_VERSION__
+INSTRUMENT_POLICY = __INSTRUMENT_POLICY__
+
+in_dir = Path("/workspace/in")
+in_path = in_dir / DATASET_FILE
+out_dir = Path("/workspace/out")
+res_path = out_dir / "compute_result.json"
+if not res_path.exists():
+    res_path = out_dir / "compute_results.json"
+plot_path = out_dir / "fit_residuals.png"
+report_path = out_dir / "report_draft.md"
+
+hard_failures = []
+if not res_path.exists():
+    print(json.dumps({"status": "ok", "hard_failures": ["Missing compute_result.json / compute_results.json"], "checks": {}}))
+    raise SystemExit(0)
+
+compute_res = json.loads(res_path.read_text(encoding="utf-8"))
+bundle_cfg = PLAN.get("dataset_bundle")
+delim_hint = None
+if bundle_cfg:
+    for _tbl in (bundle_cfg.get("tables") or []):
+        if (_tbl.get("staged_filename") or Path(_tbl["source_path"]).name) == DATASET_FILE:
+            delim_hint = _tbl.get("detected_delimiter")
+            break
+
+raw_rows = _read_rows_with_delim(in_path, delimiter_hint=delim_hint)
+try:
+    rows, exp_hyst_diags = prepare_hysteresis_rows(raw_rows, PLAN)
+    expected_channels_full, expected_u_a = compute_u_a_entries_and_channels(rows, PLAN)
+except ValueError as exc:
+    print(json.dumps({
+        "status": "non_numeric_blocked",
+        "hard_failures": [str(exc)],
+        "checks": {},
+    }, ensure_ascii=False))
+    raise SystemExit(0)
+
+if len(rows) < 1 or all(c["primary_fit"].get("status") == "insufficient_data" for c in expected_channels_full):
+    print(json.dumps({
+        "status": "insufficient_data",
+        "clean_n": len(rows),
+        "total_rows": len(rows),
+        "dropped_reasons": {"insufficient_channels": [c["channel_name"] for c in expected_channels_full]},
+        "hard_failures": ["INSUFFICIENT_DATA: no channel reached minimum sample count"],
+        "checks": {"clean_n": len(rows)},
+    }, ensure_ascii=False))
+    raise SystemExit(0)
+
+if compute_res.get("plan_sha256") != PLAN_SHA256:
+    hard_failures.append(f"plan_sha256 mismatch: got {compute_res.get('plan_sha256')}, expected {PLAN_SHA256}")
+
+actual_ver = str(compute_res.get("active_rule_version", "")).lstrip("vV")
+if actual_ver != EXPECTED_VERSION:
+    hard_failures.append(f"Rule version mismatch: got '{actual_ver}', expected '{EXPECTED_VERSION}'")
+
+act_channels_list = compute_res.get("channel_results") or []
+act_by_name = {c.get("channel_name"): c for c in act_channels_list if isinstance(c, dict)}
+
+# Hysteresis enforcement: no single-pass fitting & discrepancy <= 1e-5
+for hd in exp_hyst_diags:
+    if not hd.get("verified_ok"):
+        hard_failures.append(
+            f"HYSTERESIS_MEAN_MISMATCH: mean column '{hd['mean_col']}' deviates by {hd.get('max_mean_discrepancy')}"
+        )
+    if hd["load_col"] in act_by_name or hd["unload_col"] in act_by_name:
+        hard_failures.append(
+            f"HYSTERESIS_SINGLE_PASS_FORBIDDEN: single-pass column '{hd['load_col']}'/'{hd['unload_col']}' appeared in compute_result channel_results"
+        )
+    if hd["mean_col"] not in act_by_name:
+        hard_failures.append(f"HYSTERESIS_SINGLE_PASS_FORBIDDEN: missing mean channel '{hd['mean_col']}' in compute_result")
+
+exp_bundle_nodes = None
+if bundle_cfg is not None:
+    if compute_res.get("bundle_sha256") != bundle_cfg.get("bundle_sha256"):
+        hard_failures.append("bundle_sha256 mismatch in compute_result.json")
+    exp_bundle_nodes = compute_bundle_nodes(in_dir, bundle_cfg, PLAN, expected_channels_full)
+
+expected_grubbs_outliers = []
+for exp_ch in expected_channels_full:
+    cname = exp_ch["channel_name"]
+    exp_gc = exp_ch.get("grubbs_check") or {}
+    expected_grubbs_outliers.extend(exp_gc.get("outliers") or [])
+
+    act_ch = act_by_name.get(cname)
+    if act_ch is None:
+        hard_failures.append(f"Missing channel_results entry for '{cname}'")
+        continue
+    if act_ch.get("primary_model") != exp_ch["primary_model"]:
+        hard_failures.append(
+            f"Channel '{cname}' executed wrong model '{act_ch.get('primary_model')}'; plan required '{exp_ch['primary_model']}'"
+        )
+    if int(act_ch.get("valid_n", -1)) != int(exp_ch["valid_n"]):
+        hard_failures.append(f"Channel '{cname}' valid_n mismatch: got {act_ch.get('valid_n')}, expected {exp_ch['valid_n']}")
+
+    exp_pf = exp_ch["primary_fit"]
+    act_pf = act_ch.get("primary_fit") or {}
+    if exp_pf.get("status") == "ok":
+        if act_pf.get("u_a_unit") != exp_pf.get("u_a_unit"):
+            hard_failures.append(f"Channel '{cname}' unit mismatch: got '{act_pf.get('u_a_unit')}', expected '{exp_pf.get('u_a_unit')}'")
+        if str(act_pf.get("u_a_unit") or "").strip().lower() == "unit":
+            hard_failures.append(f"Channel '{cname}' leaked placeholder 'unit'")
+        if exp_ch["primary_model"] == "linear" and exp_ch.get("y_unit_literal") and act_pf.get("u_a_unit") == exp_ch.get("y_unit_literal"):
+            hard_failures.append(f"Channel '{cname}' linear slope unit illegally equals bare y_unit '{exp_ch.get('y_unit_literal')}'")
+
+        if exp_pf.get("r2") is not None:
+            try:
+                if abs(float(act_pf.get("r2")) - float(exp_pf["r2"])) > 0.02:
+                    hard_failures.append(f"Channel '{cname}' r2 mismatch: got {act_pf.get('r2')}, expected {exp_pf['r2']:.6f}")
+            except Exception:
+                hard_failures.append(f"Channel '{cname}' missing numeric r2")
+        if exp_pf.get("primary_param") is not None:
+            try:
+                exp_p = float(exp_pf["primary_param"])
+                act_p = float(act_pf.get("primary_param"))
+                tol_p = max(1e-4, 0.02 * abs(exp_p))
+                if abs(act_p - exp_p) > tol_p:
+                    hard_failures.append(f"Channel '{cname}' primary_param mismatch: got {act_p}, expected {exp_p:.6g}")
+            except Exception:
+                hard_failures.append(f"Channel '{cname}' missing numeric primary_param")
+
+    act_gc = act_ch.get("grubbs_check") or {}
+    if act_gc.get("grubbs_target") != exp_gc.get("grubbs_target"):
+        hard_failures.append(
+            f"Channel '{cname}' grubbs_target mismatch: got '{act_gc.get('grubbs_target')}', expected '{exp_gc.get('grubbs_target')}'"
+        )
+
+# Independent verification of static & repeat bundle nodes
+if exp_bundle_nodes is not None:
+    exp_statics = exp_bundle_nodes["static_param_results"]
+    act_statics = {s.get("name"): s for s in (compute_res.get("static_param_results") or []) if isinstance(s, dict)}
+    for es in exp_statics:
+        as_item = act_statics.get(es["name"])
+        if as_item is None:
+            hard_failures.append(f"Missing static_param_results entry '{es['name']}'")
+            continue
+        if abs(float(as_item.get("value", 0.0)) - es["value"]) > 1e-9:
+            hard_failures.append(f"Static param '{es['name']}' value mismatch")
+        if abs(float(as_item.get("u_b", -1.0)) - es["u_b"]) > max(1e-9, 0.01 * es["u_b"]):
+            hard_failures.append(f"Static param '{es['name']}' u_b mismatch: got {as_item.get('u_b')}, expected {es['u_b']}")
+        if as_item.get("u_c_formatted") != es["u_c_formatted"]:
+            hard_failures.append(f"Static param '{es['name']}' u_c_formatted mismatch: got '{as_item.get('u_c_formatted')}', expected '{es['u_c_formatted']}'")
+
+    exp_repeats = exp_bundle_nodes["repeat_group_results"]
+    act_repeats = {r.get("name"): r for r in (compute_res.get("repeat_group_results") or []) if isinstance(r, dict)}
+    for er in exp_repeats:
+        expected_grubbs_outliers.extend(er["grubbs_check"].get("outliers") or [])
+        ar_item = act_repeats.get(er["name"])
+        if ar_item is None:
+            hard_failures.append(f"Missing repeat_group_results entry '{er['name']}'")
+            continue
+        if int(ar_item.get("n", -1)) != er["n"]:
+            hard_failures.append(f"Repeat group '{er['name']}' n mismatch: got {ar_item.get('n')}, expected {er['n']}")
+        if abs(float(ar_item.get("u_a", -1.0)) - er["u_a"]) > max(1e-9, 0.01 * er["u_a"]):
+            hard_failures.append(f"Repeat group '{er['name']}' u_a mismatch")
+        if abs(float(ar_item.get("u_b", -1.0)) - er["u_b"]) > max(1e-9, 0.01 * er["u_b"]):
+            hard_failures.append(f"Repeat group '{er['name']}' u_b mismatch")
+        if ar_item.get("u_c_formatted") != er["u_c_formatted"] or ar_item.get("mean_formatted") != er["mean_formatted"]:
+            hard_failures.append(f"Repeat group '{er['name']}' formatted value mismatch")
+        if (ar_item.get("grubbs_check") or {}).get("grubbs_target") != "repeat_group_values":
+            hard_failures.append(f"Repeat group '{er['name']}' missing grubbs_target='repeat_group_values'")
+
+act_u_a = compute_res.get("u_a_entries") or []
+expected_ua_cnt = int(PLAN["expected_u_a_count"])
+if len(act_u_a) != expected_ua_cnt:
+    hard_failures.append(f"u_a_entries length mismatch: got {len(act_u_a)}, expected {expected_ua_cnt}")
+else:
+    for idx, (exp_u, act_u) in enumerate(zip(expected_u_a, act_u_a)):
+        if act_u.get("channel_name") != exp_u["channel_name"] or act_u.get("group_label") != exp_u["group_label"]:
+            hard_failures.append(f"u_a_entries[{idx}] identity mismatch: got {act_u.get('channel_name')}/{act_u.get('group_label')}")
+            continue
+        if str(act_u.get("u_a_unit") or "").strip().lower() in ("", "unit"):
+            hard_failures.append(f"u_a_entries[{idx}] has invalid unit '{act_u.get('u_a_unit')}'")
+        if exp_u.get("u_a_unit") and act_u.get("u_a_unit") != exp_u.get("u_a_unit"):
+            hard_failures.append(f"u_a_entries[{idx}] unit mismatch: got '{act_u.get('u_a_unit')}', expected '{exp_u.get('u_a_unit')}'")
+        if exp_u.get("u_a_value") is not None:
+            try:
+                ev = float(exp_u["u_a_value"])
+                av = float(act_u.get("u_a_value"))
+                tol_u = max(1e-5, 0.02 * abs(ev))
+                if abs(av - ev) > tol_u:
+                    hard_failures.append(f"u_a_entries[{idx}] ({exp_u['channel_name']}/{exp_u['group_label']}) value mismatch: got {av}, expected {ev:.6g}")
+                if exp_u.get("u_a_formatted") and act_u.get("u_a_formatted") != exp_u.get("u_a_formatted"):
+                    hard_failures.append(
+                        f"u_a_entries[{idx}] u_a_formatted mismatch: got '{act_u.get('u_a_formatted')}', expected '{exp_u.get('u_a_formatted')}'"
+                    )
+            except Exception:
+                hard_failures.append(f"u_a_entries[{idx}] missing numeric u_a_value")
+
+# Independent verification of Decimal deterministic rounding + external ledger u_B on top-level summary
+exp_first_pf = expected_channels_full[0]["primary_fit"]
+exp_primary_raw = float(exp_first_pf.get("primary_param") if exp_first_pf.get("primary_param") is not None else (exp_first_pf.get("r2") or 0.0))
+exp_numeric_uas = [
+    float(u["u_a_value"])
+    for u in expected_u_a
+    if u.get("u_a_value") is not None and math.isfinite(float(u["u_a_value"])) and float(u["u_a_value"]) > 0.0
+]
+exp_u_a_summary = float(exp_numeric_uas[0]) if exp_numeric_uas else 1e-6
+exp_ext_ch0 = expected_channels_full[0].get("external_ledger_uncertainty")
+exp_u_b_summary = float(exp_ext_ch0.get("u_b_value") or 0.0) if exp_ext_ch0 else 0.0
+exp_u_c_raw = math.sqrt(exp_u_a_summary ** 2 + exp_u_b_summary ** 2)
+exp_primary_fmt = format_value_with_uncertainty(exp_primary_raw, exp_u_c_raw)
+exp_ua_fmt = format_value_with_uncertainty(exp_primary_raw, exp_u_a_summary)
+
+act_u_b = float(compute_res.get("u_b") or 0.0)
+if abs(act_u_b - exp_u_b_summary) > max(1e-8, 0.02 * abs(exp_u_b_summary)):
+    hard_failures.append(f"Top-level u_b mismatch: got {act_u_b}, expected {exp_u_b_summary}")
+
+if INSTRUMENT_POLICY == "external_bundle_ledger" and exp_bundle_nodes is not None:
+    exp_any_ub = (
+        exp_u_b_summary > 0.0
+        or any(s["u_b"] > 0.0 for s in exp_bundle_nodes["static_param_results"])
+        or any(r["u_b"] > 0.0 for r in exp_bundle_nodes["repeat_group_results"])
+    )
+    if exp_any_ub and not compute_res.get("external_ledger_used"):
+        hard_failures.append("Policy violation: external_bundle_ledger must set external_ledger_used=True with nonzero u_B")
+
+if compute_res.get("primary_value_formatted") != exp_primary_fmt["value_formatted"]:
+    hard_failures.append(
+        f"primary_value_formatted mismatch: got '{compute_res.get('primary_value_formatted')}', expected '{exp_primary_fmt['value_formatted']}'"
+    )
+if compute_res.get("u_c_formatted") != exp_primary_fmt["uncertainty_formatted"]:
+    hard_failures.append(
+        f"u_c_formatted mismatch: got '{compute_res.get('u_c_formatted')}', expected '{exp_primary_fmt['uncertainty_formatted']}'"
+    )
+if compute_res.get("u_a_formatted") != exp_ua_fmt["uncertainty_formatted"]:
+    hard_failures.append(
+        f"u_a_formatted mismatch: got '{compute_res.get('u_a_formatted')}', expected '{exp_ua_fmt['uncertainty_formatted']}'"
+    )
+if compute_res.get("primary_value_rounded") is None or abs(float(compute_res.get("primary_value_rounded")) - exp_primary_fmt["value_rounded"]) > 1e-12:
+    hard_failures.append(
+        f"primary_value_rounded not aligned: got {compute_res.get('primary_value_rounded')}, expected {exp_primary_fmt['value_rounded']}"
+    )
+
+# Verify top-level Grubbs outlier summary consistency
+act_outliers = compute_res.get("grubbs_outliers") or []
+exp_outlier_keys = sorted((str(o.get("channel_name")), str(o.get("label"))) for o in expected_grubbs_outliers)
+act_outlier_keys = sorted((str(o.get("channel_name")), str(o.get("label"))) for o in act_outliers if isinstance(o, dict))
+if exp_outlier_keys != act_outlier_keys:
+    hard_failures.append(f"Grubbs outlier mismatch: got {act_outlier_keys}, expected {exp_outlier_keys}")
+
+# Verify chart annotations (no R²=1.0000 and no generic parameter/value axes)
+for ann in (compute_res.get("plot_annotations") or []):
+    r2b = str(ann.get("r2_badge") or "")
+    ttl = str(ann.get("title") or "")
+    xl = str(ann.get("xlabel") or "").strip().lower()
+    yl = str(ann.get("ylabel") or "").strip().lower()
+    if "R²=1.0000" in r2b or "R²=1.0000" in ttl:
+        hard_failures.append(f"Low-precision plot label 'R²=1.0000' found on channel '{ann.get('channel_name')}'")
+    if xl in ("parameter", "value", "x") or yl in ("parameter", "value", "y"):
+        hard_failures.append(f"Generic axis label found on channel '{ann.get('channel_name')}': xlabel='{xl}', ylabel='{yl}'")
+
+if compute_res.get("glyph_warnings"):
+    hard_failures.append(f"Glyph missing warnings recorded during plotting: {compute_res.get('glyph_warnings')}")
+
+if not plot_path.exists() or plot_path.stat().st_size < 1024:
+    hard_failures.append("Plot fit_residuals.png missing or too small")
+
+if not report_path.exists():
+    hard_failures.append("report_draft.md missing")
+else:
+    rpt = report_path.read_text(encoding="utf-8")
+    if "fit_residuals.png" not in rpt:
+        hard_failures.append("report_draft.md does not reference fit_residuals.png")
+    if "V3-CL-" not in rpt and EXPECTED_VERSION.startswith("3"):
+        hard_failures.append("report_draft.md missing [V3-CL-*] citations")
+    if "sk-" in rpt or "LLM_API_KEY=" in rpt:
+        hard_failures.append("Security violation: secret leaked in report_draft.md")
+    for exp_ch in expected_channels_full:
+        if exp_ch["channel_name"] not in rpt:
+            hard_failures.append(f"report_draft.md omits channel '{exp_ch['channel_name']}'")
+    if exp_bundle_nodes is not None:
+        for sp in exp_bundle_nodes["static_param_results"]:
+            if sp["name"] not in rpt:
+                hard_failures.append(f"report_draft.md omits static parameter '{sp['name']}'")
+        for rg in exp_bundle_nodes["repeat_group_results"]:
+            if rg["name"] not in rpt:
+                hard_failures.append(f"report_draft.md omits repeat group '{rg['name']}'")
+        if INSTRUMENT_POLICY == "external_bundle_ledger" and "未计入仪器台账" in rpt:
+            hard_failures.append("Contradictory prose: external_bundle_ledger report falsely claims 未计入仪器台账")
+    if PLAN["experiment_type"] == "generic_physics" and "Mode: Generic Physics (Statistical & Integrity Audit)" not in rpt:
+        hard_failures.append("report_draft.md missing generic_physics mode header")
+    if INSTRUMENT_POLICY == "data_only_no_ledger":
+        if not any(tok in rpt for tok in ("无仪器台账", "未计入仪器台账", "data_only_no_ledger")):
+            hard_failures.append("Policy violation: missing data_only_no_ledger u_B disclosure")
+        contradictory_phrases = (
+            "未检测到 device_id 为空",
+            "未检测到 `device_id` 为空",
+            "device_id 无缺失",
+            "所有样本均包含 device_id",
+            "所有记录均包含 `device_id`",
+        )
+        for bad_phrase in contradictory_phrases:
+            if bad_phrase in rpt:
+                hard_failures.append(f"Contradictory data_only_no_ledger prose in report_draft.md: '{bad_phrase}'")
+
+# Independent SymPy re-verification of indirect formulas & variance budget
+exp_indirect_results = []
+if PLAN.get("indirect_formulas"):
+    exp_static_list = exp_bundle_nodes["static_param_results"] if exp_bundle_nodes else []
+    exp_repeat_list = exp_bundle_nodes["repeat_group_results"] if exp_bundle_nodes else []
+    exp_indirect_results = evaluate_indirect_formulas_sympy(
+        PLAN,
+        expected_channels_full,
+        exp_static_list,
+        exp_repeat_list,
+    )
+    act_indirect_list = compute_res.get("indirect_formula_results") or []
+    if len(act_indirect_list) != len(exp_indirect_results):
+        hard_failures.append(
+            f"indirect_formula_results length mismatch: got {len(act_indirect_list)}, expected {len(exp_indirect_results)}"
+        )
+    else:
+        for exp_ind, act_ind in zip(exp_indirect_results, act_indirect_list):
+            fid = exp_ind["formula_id"]
+            ev = float(exp_ind["target_value_raw"])
+            av = float(act_ind.get("target_value_raw") or 0.0)
+            if abs(av - ev) > max(1e-9, 1e-6 * abs(ev)):
+                hard_failures.append(f"IndirectFormula '{fid}' target_value_raw mismatch: got {av}, expected {ev}")
+            euc = float(exp_ind["target_u_c_raw"])
+            auc = float(act_ind.get("target_u_c_raw") or 0.0)
+            if abs(auc - euc) > max(1e-9, 1e-6 * abs(euc)):
+                hard_failures.append(f"IndirectFormula '{fid}' target_u_c_raw mismatch: got {auc}, expected {euc}")
+            wsum = float(act_ind.get("variance_weight_sum_pct") or 0.0)
+            if abs(wsum - 100.0) > 1e-3:
+                hard_failures.append(f"IndirectFormula '{fid}' variance weights sum {wsum} != 100%")
+            exp_sci = exp_ind["scientific_result"]["formatted_scientific"]
+            act_sci = (act_ind.get("scientific_result") or {}).get("formatted_scientific")
+            if act_sci != exp_sci:
+                hard_failures.append(f"IndirectFormula '{fid}' scientific_result mismatch: got '{act_sci}', expected '{exp_sci}'")
+            exp_pds = exp_ind["partial_derivatives"]
+            act_pds = act_ind.get("partial_derivatives") or []
+            if len(act_pds) != len(exp_pds):
+                hard_failures.append(f"IndirectFormula '{fid}' partial_derivatives count mismatch")
+            else:
+                for epd, apd in zip(exp_pds, act_pds):
+                    if epd["symbol"] != apd.get("symbol"):
+                        hard_failures.append(f"IndirectFormula '{fid}' partial symbol mismatch")
+                    else:
+                        ew = float(epd["variance_weight_pct"])
+                        aw = float(apd.get("variance_weight_pct") or 0.0)
+                        if abs(aw - ew) > 1e-3:
+                            hard_failures.append(
+                                f"IndirectFormula '{fid}' variance weight for '{epd['symbol']}' mismatch: got {aw}, expected {ew}"
+                            )
+            if report_path.exists():
+                rpt_ind = report_path.read_text(encoding="utf-8")
+                if exp_sci not in rpt_ind:
+                    hard_failures.append(f"report_draft.md omits verified indirect scientific result '{exp_sci}'")
+                for cs in exp_ind.get("constants_disclosed") or []:
+                    if str(cs["symbol"]) not in rpt_ind:
+                        hard_failures.append(f"report_draft.md omits constant disclosure '{cs['symbol']}'")
+
+checks = {
+    "plan_sha256": PLAN_SHA256,
+    "verified_channel_count": len(expected_channels_full),
+    "verified_u_a_count": len(expected_u_a),
+    "verified_static_count": len(exp_bundle_nodes["static_param_results"]) if exp_bundle_nodes else 0,
+    "verified_repeat_group_count": len(exp_bundle_nodes["repeat_group_results"]) if exp_bundle_nodes else 0,
+    "verified_indirect_formula_count": len(exp_indirect_results),
+    "expected_primary_formatted": exp_primary_fmt["value_formatted"],
+    "expected_u_b": exp_u_b_summary,
+    "expected_u_c_formatted": exp_primary_fmt["uncertainty_formatted"],
+    "expected_indirect_scientific": (
+        exp_indirect_results[0]["scientific_result"]["formatted_scientific"]
+        if exp_indirect_results
+        else None
+    ),
+    "expected_grubbs_outliers": exp_outlier_keys,
+    "plot_exists": plot_path.exists(),
+    "glyph_warnings": compute_res.get("glyph_warnings", []),
+}
+print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": checks}, ensure_ascii=False))
+"""
+
+
+def build_analysis_plan_compute_script(
+    dataset_filename: str,
+    plan: AnalysisPlan,
+    expected_version: str,
+    instrument_policy: str,
+    dynamic_spec: dict[str, Any] | None = None,
+) -> str:
+    """Build deterministic Docker compute script adhering to AnalysisPlan & CJK multi-subplot layout."""
+    body = (
+        _COMPUTE_BODY
+        .replace("__DATASET_FILE__", json.dumps(dataset_filename))
+        .replace("__PLAN_JSON_STR__", json.dumps(json.dumps(plan.model_dump(mode="json"), ensure_ascii=False)))
+        .replace("__PLAN_SHA256__", json.dumps(plan.compute_sha256()))
+        .replace("__EXPECTED_VERSION__", json.dumps(str(expected_version).lstrip("vV")))
+        .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
+        .replace("__DYNAMIC_SPEC_STR__", json.dumps(json.dumps(dynamic_spec or {}, ensure_ascii=False)))
+    )
+    return _SHARED_MATH_HELPERS + body
+
+
+def build_analysis_plan_audit_script(
+    dataset_filename: str,
+    plan: AnalysisPlan,
+    expected_version: str,
+    instrument_policy: str,
+    dynamic_spec: dict[str, Any] | None = None,
+) -> str:
+    """Build deterministic independent Docker verifier following AnalysisPlan per channel & per group."""
+    body = (
+        _AUDIT_BODY
+        .replace("__DATASET_FILE__", json.dumps(dataset_filename))
+        .replace("__PLAN_JSON_STR__", json.dumps(json.dumps(plan.model_dump(mode="json"), ensure_ascii=False)))
+        .replace("__PLAN_SHA256__", json.dumps(plan.compute_sha256()))
+        .replace("__EXPECTED_VERSION__", json.dumps(str(expected_version).lstrip("vV")))
+        .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
+    )
+    return _SHARED_MATH_HELPERS + body
