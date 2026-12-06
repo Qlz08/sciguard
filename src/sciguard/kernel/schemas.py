@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 InstrumentMetadataPolicy = Literal["strict_ledger", "external_bundle_ledger", "user_supplied", "data_only_no_ledger"]
 TableRole = Literal[
@@ -207,6 +208,30 @@ StaticParameters = Annotated[
 ]
 
 
+def validate_experiment_semantics(name: str | None, context: str | None) -> dict[str, str]:
+    """Validate advisory text without converting any of it into computational inputs."""
+    if name is None and context is None:
+        return {}
+    from ..tools.rule_tools import find_injection_indicators
+    from .secrets import contains_secret
+
+    fields = {}
+    for field, value in (("experiment_name", name), ("experiment_context", context)):
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip() or len(value) > 500:
+            raise SecurityViolationError(f"{field} must contain 1 to 500 characters")
+        if any(unicodedata.category(c) in {"Cc", "Cf"} and c not in "\n\r\t" for c in value):
+            raise SecurityViolationError(f"{field} contains unsupported control characters")
+        fields[field] = value.strip()
+    text = unicodedata.normalize("NFKC", "\n".join(fields.values()))
+    if find_injection_indicators(text):
+        raise SecurityViolationError("Experiment name or context contains prompt-injection indicators")
+    if contains_secret(text):
+        raise SecurityViolationError("Experiment name or context contains a credential-shaped value")
+    return fields
+
+
 class TaskRequest(BaseModel):
     """Incoming task request submitted by L0 Human via CLI/API."""
 
@@ -227,6 +252,15 @@ class TaskRequest(BaseModel):
     dataset_bundle: ExperimentDatasetBundle | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     static_params: StaticParameters = Field(default_factory=dict)
+    experiment_name: str | None = None
+    experiment_context: str | None = None
+
+    @model_validator(mode="after")
+    def _check_experiment_semantics(self) -> Self:
+        fields = validate_experiment_semantics(self.experiment_name, self.experiment_context)
+        self.experiment_name = fields.get("experiment_name")
+        self.experiment_context = fields.get("experiment_context")
+        return self
 
 
 class DAGNode(BaseModel):

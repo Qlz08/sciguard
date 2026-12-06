@@ -1591,6 +1591,8 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-dir", type=Path, default=OUTPUTS_DIR, help="Base directory for analysis results")
     parser.add_argument("--experiment-date", metavar="YYYY-MM-DD")
     parser.add_argument("--skill-version", metavar="VERSION", help="Use an installed skill version for this task")
+    parser.add_argument("--experiment-name", metavar="TEXT", help="Descriptive experiment name (defaults to the catalog title)")
+    parser.add_argument("--context", metavar="TEXT", help="Advisory physical background or control-variable description")
     parser.add_argument("--staging-dir", type=Path, help="Explicit root for payloads outside the catalog directory")
     parser.add_argument("--prepare-only", action="store_true", help="Prepare and check the input before model execution")
     parser.add_argument(
@@ -1658,6 +1660,7 @@ def _run_catalog_task(args: argparse.Namespace) -> int:
                 raise SecurityViolationError("Writable output root would expose the raw discovery input")
         request = pipeline.to_task_request(
             manifest, experiment_date, input_root=prepared_root, static_params=static_params,
+            experiment_name=args.experiment_name, experiment_context=args.context, experiment_input_source="cli",
         )
         read_roots = [Path(request.dataset_path).parent]
         task_output = (outputs / request.task_id).resolve()
@@ -1674,6 +1677,10 @@ def _run_catalog_task(args: argparse.Namespace) -> int:
         print(f"Canonical CSV: {request.dataset_path}")
         print(f"Provenance: {request.manifest_path}")
         if args.prepare_only:
+            if request.experiment_name is not None:
+                print(f"Experiment name: {request.experiment_name!r}")
+            if request.experiment_context is not None:
+                print(f"Experiment context: {request.experiment_context!r}")
             return 0
 
         engine = SciGuardEngine(extra_read_roots=read_roots, outputs_dir=outputs, skill_version=skill_version)

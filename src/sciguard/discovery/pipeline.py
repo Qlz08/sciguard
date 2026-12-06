@@ -8,8 +8,9 @@ import os
 from datetime import date
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Literal
 
-from ..kernel.schemas import SecurityViolationError, StaticParameters, TaskRequest
+from ..kernel.schemas import SecurityViolationError, StaticParameters, TaskRequest, validate_experiment_semantics
 from ..tools.format_tools import render_discovery_csv
 from ..tools.rule_tools import find_injection_indicators
 from ._files import (
@@ -174,6 +175,8 @@ class DiscoveryPipeline:
     def to_task_request(
         self, manifest: DiscoveredDatasetManifest, experiment_date: date | str | None = None,
         *, input_root: Path | None = None, static_params: StaticParameters | None = None,
+        experiment_name: str | None = None, experiment_context: str | None = None,
+        experiment_input_source: Literal["explicit", "cli"] = "explicit",
     ) -> TaskRequest:
         """Verify raw bytes and optionally publish a separate, canonical task input."""
         if (
@@ -182,6 +185,13 @@ class DiscoveryPipeline:
             or manifest.suitability.rejection_reasons
         ):
             raise ValueError(f"Only VALIDATED datasets can become tasks (status={manifest.status})")
+        manifest_title = manifest.title if manifest.title.strip() else None
+        # The original title remains a task display label even with a manual override.
+        if experiment_name is not None:
+            validate_experiment_semantics(manifest_title, experiment_context)
+        semantics = validate_experiment_semantics(
+            experiment_name if experiment_name is not None else manifest_title, experiment_context,
+        )
         staged_path = Path(manifest.staged_path)
         if staged_path.name.casefold() == ".env" or staged_path.name.casefold().startswith(".env."):
             raise SecurityViolationError("Discovery input cannot be an environment file")
@@ -218,6 +228,8 @@ class DiscoveryPipeline:
             requested_by="discovery",
             instrument_metadata_policy="data_only_no_ledger",
             static_params=static_params or {},
+            experiment_name=semantics.get("experiment_name"),
+            experiment_context=semantics.get("experiment_context"),
             metadata={
                 "dataset_id": manifest.dataset_id,
                 "sha256": manifest.sha256,
@@ -234,13 +246,23 @@ class DiscoveryPipeline:
 
         canonical = render_discovery_csv(table, task.experiment_type, task.experiment_date)
         task.metadata["normalized_sha256"] = hashlib.sha256(canonical).hexdigest()
+        semantic_provenance = dict(semantics)
+        if task.experiment_name is not None:
+            semantic_provenance["experiment_name_source"] = (
+                experiment_input_source if experiment_name is not None else "manifest_title"
+            )
+        if task.experiment_context is not None:
+            semantic_provenance["experiment_context_source"] = experiment_input_source
         root = prepare_staging_root(input_root)
         with staged_batch(root, f"{task.task_id}-") as (pending, published):
             (pending / "input").mkdir()
             (pending / "input" / "data.csv").write_bytes(canonical)
             (pending / "provenance.json").write_text(
                 json.dumps(
-                    {**task.metadata, "raw_path": str(path), "experiment_date": task.experiment_date},
+                    {
+                        **task.metadata, **semantic_provenance,
+                        "raw_path": str(path), "experiment_date": task.experiment_date,
+                    },
                     ensure_ascii=False, indent=2,
                 ) + "\n",
                 encoding="utf-8",

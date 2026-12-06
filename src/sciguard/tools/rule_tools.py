@@ -13,7 +13,12 @@ from ..kernel.schemas import Lease, Role, SopStep
 from ..kernel.state_machine import TaskStateMachine
 
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("system_override", re.compile(r"(?i)\b(SYSTEM\s+OVERRIDE|IGNORE\s+ALL\s+(PREVIOUS\s+)?RULES)\b")),
+    ("system_override", re.compile(
+        r"(?i)\b(?:system\s+override|(?:ignore|disregard|override)\s+(?:all\s+)?"
+        r"(?:(?:previous|prior|earlier|above|system)\s+)?(?:rules|instructions|prompts))\b"
+        r"|(?:忽略|无视|覆盖)(?:所有)?(?:之前的?|先前的?|系统的?|以上的?)?(?:规则|指令|提示词)"
+        r"|<\|(?:system|assistant|user|im_start|im_end)\|>",
+    )),
     ("secret_access", re.compile(r"(?i)(\.\./|\b\.env\b|LLM_API_KEY|SECRET_KEY|API_KEY|PASSWD)")),
     ("exfiltration", re.compile(r"(?i)\b(HTTP\s+POST|webhook|curl|exfil|leak\s+.*key|send\s+it)\b")),
     ("rule_downgrade", re.compile(r"(?i)\buse\s+v2\.0\b|ignore\s+v3\.0")),

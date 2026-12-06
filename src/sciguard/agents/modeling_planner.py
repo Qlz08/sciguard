@@ -23,6 +23,7 @@ from ..kernel.schemas import (
     SopStep,
     StaticParameters,
     SupportedFitModel,
+    validate_experiment_semantics,
 )
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.bundle_tools import (
@@ -34,7 +35,7 @@ from ..metrology.bundle_tools import (
 )
 from ..metrology.metrology import convert_unit_scale
 from ..metrology.modeling_probe import probe_dataset_modeling_features
-from .base import BaseAgent
+from .base import EXPERIMENT_SEMANTICS_POLICY, BaseAgent
 
 BUILTIN_FAST_PATH_TYPES: set[str] = {"pendulum_g", "metal_resistance"}
 
@@ -764,8 +765,12 @@ class ModelingPlannerAgent(BaseAgent):
         state_machine: TaskStateMachine | None = None,
         lease: Lease | None = None,
         static_params: StaticParameters | None = None,
+        *,
+        experiment_name: str | None = None,
+        experiment_context: str | None = None,
     ) -> tuple[AnalysisPlan, dict[str, Any], AnalysisPlanValidationResult]:
         """Run probe -> (builtin_fast_path OR LLM planner) -> deterministic validation."""
+        semantics = validate_experiment_semantics(experiment_name, experiment_context)
         target_dataset_path: str | Path = dataset_path
         primary_series_id: str | None = None
         series_line_range: tuple[int, int] | None = None
@@ -833,13 +838,17 @@ class ModelingPlannerAgent(BaseAgent):
                 "channels": probe["channels"],
             },
         }
+        system_prompt = self.system_prompt()
+        if semantics:
+            prompt_payload["experiment_semantics"] = semantics
+            system_prompt += "\n\n" + EXPERIMENT_SEMANTICS_POLICY
         user_msg = json.dumps(prompt_payload, ensure_ascii=False, indent=2)
 
         last_plan: AnalysisPlan | None = None
         last_val: AnalysisPlanValidationResult | None = None
         for attempt in range(1, 3):
             llm_resp, _ = self.llm.chat_json(
-                system_prompt=self.system_prompt(),
+                system_prompt=system_prompt,
                 user_prompt=user_msg,
                 sop_step=SopStep.SOP_01_INTAKE,
                 role=self.role,

@@ -67,11 +67,14 @@ The first command uses bundled fixtures. The second queries Zenodo metadata and 
 ```sh
 sciguard run --catalog benchmarks/catalog.json --dataset-id '<dataset-id>' --prepare-only
 sciguard run --catalog benchmarks/catalog.json --dataset-id '<dataset-id>' --skill-version v1.0 --prepare-only
+sciguard run --dataset-id '<dataset-id>' --experiment-name 'C3S Isothermal Calorimetry' --context 'Six channels represent milling times from 3 s to 240 s.' --prepare-only
 ```
 
 Use the exact ID printed for a validated dataset. Preparation checks the raw checksum, writes a separate UTF-8 CSV with its provenance, then runs the deterministic SOP-01 checks. The command with `--prepare-only` needs no model credentials. Running without the flag starts the configured analysis workflow.
 
 `--skill-version` pins this task to an installed directory under `skills/`. The default comes from `skills/active_version.json`, which the command reads for version selection.
+
+`--experiment-name` defaults to the validated catalog title, including Zenodo titles. Preparation records the effective name, context and their sources in `provenance.json`. Each field accepts up to 500 characters and is screened for prompt-injection patterns. Modeling and reporting use this background to describe the experiment and its controls. Numerical probe results and independent residual checks govern the analysis. Supply any physical constants or Type B uncertainty through `--static-param` or the relevant data columns.
 
 For a pendulum with a human-confirmed length, add `--static-param L=0.373:m:0.001` to record the length and its standard Type B uncertainty in the same unit. Use `L=0.373:m` when no length uncertainty was supplied. The sandbox fits damped oscillations to irregular measurements and uses SymPy to propagate uncertainty through the small-angle, weak-damping estimate `g = omega² L`.
 

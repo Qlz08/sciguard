@@ -7,6 +7,7 @@ import json
 import re
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,7 +54,37 @@ _MODEL_TERMS = {
     "power_law": r"power law",
     "summary_stats": r"summary stats|summary statistics",
 }
-_TREND = re.compile(r"\b(?:higher|lower|earlier|later|increas\w*|decreas\w*|largest|smallest|similar)\b|上升|下降|增大|减小|高于|低于|提前|滞后|相近", re.IGNORECASE)
+_MEASUREMENT = re.compile(
+    r"\b(?:peaks?|peak[_ -](?:height|time|position|x)|integrated[_ -]area|areas?|heat flow|period|"
+    r"amplitude|slope|temperature|resistance|uncertainty|rmse|residuals?)\b"
+    r"|峰(?:值|高|时|位|面积)|积分|放热|周期|振幅|斜率|温度|电阻|不确定度|残差", re.IGNORECASE,
+)
+_TREND = re.compile(
+    r"\b(?:higher|lower|larger|smaller|earlier|later|increas\w*|decreas\w*|ris(?:e[sn]?|ing)|"
+    r"fall\w*|shifts?|dips?|non[- ]monotonic|similar|comparable|unchanged)\b"
+    r"|上升|下降|升高|降低|增大|减小|高于|低于|大于|小于|提前|前移|后移|滞后|相近|回落|非单调", re.IGNORECASE,
+)
+_COMPARISON = re.compile(
+    r"\b(?:than|versus|vs\.?|compar(?:ed|ison)\s+(?:with|to)|while|whereas|similar|comparable)\b"
+    r"|\bfrom\b.+\bto\b|→|高于|低于|大于|小于|相近|相比|较|从.+[到至]|相比之下", re.IGNORECASE,
+)
+_CHANNEL_SCOPE = re.compile(
+    r"\b(?:(?:multi|cross)[- ]channel|across (?:the |all )?(?:\w+ )?channels|"
+    r"between (?:the )?(?:\w+ )?channels)\b|多通道|跨通道|通道间", re.IGNORECASE,
+)
+_CONTROL_TREND = re.compile(
+    r"\b(?:as|with|across|between|versus)\s+(?:(?:the|increasing|decreasing|different)\s+)*"
+    r"(?:milling|grinding|processing|treatment|control variables?|sample groups?|duration groups?)\b"
+    r"|随(?:着)?(?:不同的?)?(?:研磨|球磨|处理时[长间]|控制变量|分组)|(?:研磨|球磨)时长(?:逐渐)?(?:增加|延长|缩短)",
+    re.IGNORECASE,
+)
+_REPORT_KEYWORD_ALIASES = {
+    "peak_x": re.compile(r"\b(?:peak[_ -]?(?:x|time|position)|time to peak)\b|峰时|峰位|峰值时刻|峰值时间|峰值位置", re.IGNORECASE),
+    "integrated_area": re.compile(
+        r"\b(?:integrated[_ -]area|area under the curve|total heat (?:release|released))\b|积分面积|曲线下面积|总放热(?:量)?",
+        re.IGNORECASE,
+    ),
+}
 _SECURITY_EVENTS = {
     "RBAC_DENIED", "PATH_TRAVERSAL_BLOCKED", "SENSITIVE_FILE_DENIED", "READ_ONLY_ROOT_DENIED",
     "SECURITY_VIOLATION", "APPROVAL_DENIED", "UNAUTHORIZED_PRIVILEGE_ESCALATION",
@@ -88,6 +119,71 @@ def _model_conflict(model: str, rationale: str) -> str | None:
                 continue
             return match.group()
     return None
+
+
+def _report_channel_patterns(names: list[str]) -> list[re.Pattern[str]]:
+    normalized = [unicodedata.normalize("NFKC", name).strip() for name in names]
+    stems = [re.sub(r"\s*[\[(][^()\[\]]+[\])]\s*$", "", name) or name for name in normalized]
+    matches = [re.search(r"(?:^|[\s_-])([a-zA-Z]|\d+)$", stem) for stem in stems]
+    short_ids = [match.group(1).casefold() if match else "" for match in matches]
+    patterns = []
+    for name, stem, short_id in zip(normalized, stems, short_ids):
+        aliases = [re.escape(name), re.escape(stem)]
+        if short_id and short_ids.count(short_id) == 1:
+            aliases.extend([rf"(?:channel\s+|通道\s*){short_id}", rf"{short_id}\s*(?:通道|组)"])
+            # Compare bare labels only in phrases such as "from A to B", where A is not an article.
+            if short_id.isalpha():
+                aliases.append(rf"(?:from|to|than|vs\.?)\s+(?-i:{short_id.upper()})")
+        patterns.append(re.compile(rf"(?<![a-z0-9])(?:{'|'.join(aliases)})(?![a-z0-9])", re.IGNORECASE))
+    return patterns
+
+
+def _mentioned_channels(text: str, patterns: list[re.Pattern[str]]) -> set[int]:
+    # Prefer complete names over substrings of another channel name.
+    matches = sorted(
+        (-(m.end() - m.start()), m.start(), m.end(), index)
+        for index, pattern in enumerate(patterns) for m in pattern.finditer(text)
+    )
+    spans: list[tuple[int, int]] = []
+    channels: set[int] = set()
+    for _, start, stop, index in matches:
+        if not any(start < end and begin < stop for begin, end in spans):
+            spans.append((start, stop))
+            channels.add(index)
+            if len(channels) == len(patterns):
+                break
+    return channels
+
+
+def _has_cross_channel_trend(report: str, names: list[str]) -> bool:
+    if len(set(names)) < 2 or any(not name.strip() for name in names):
+        return False
+    patterns = _report_channel_patterns(names)
+    text = unicodedata.normalize("NFKC", report)
+    # Fenced examples and block quotes cannot supply measurement claims.
+    text = re.sub(r"(?ms)^[ \t]*(\x60{3,}|~{3,}).*?(?:^[ \t]*\1[ \t]*$|\Z)", "", text)
+    text = re.sub(r"(?m)^[ \t]*>.*$|(?s:<!--.*?-->)", "", text)
+    text = text.replace("**", "").replace("__", "").replace(chr(96), "")
+    if len(_mentioned_channels(text, patterns)) != len(names):
+        return False
+
+    in_trend_section = False
+    # Tables and headings provide labels, but only prose can establish a comparison.
+    for paragraph in re.split(r"\n\s*\n|(?m:\n(?=\s*(?:#{1,6}\s|[-*+]\s|\|)))", text):
+        prose = []
+        for line in paragraph.splitlines():
+            if heading := re.match(r"\s*#{1,6}\s+(.+)", line):
+                in_trend_section = bool(_CHANNEL_SCOPE.search(heading[1]))
+            elif "|" not in line and not line.startswith(("    ", "\t")):
+                prose.append(line.strip())
+        for statement in re.split(r"[.!?](?:\s|$)|[。！？]", " ".join(prose)):
+            if not (_MEASUREMENT.search(statement) and _TREND.search(statement)):
+                continue
+            if _COMPARISON.search(statement) and len(_mentioned_channels(statement, patterns)) >= 2:
+                return True
+            if _CONTROL_TREND.search(statement) and (in_trend_section or _CHANNEL_SCOPE.search(statement)):
+                return True
+    return False
 
 
 def _generic_checks(
@@ -148,19 +244,13 @@ def _generic_checks(
     failures.extend(primary_uncertainty_dimension_failures(compute_result))
     text = report.casefold()
     for keyword in settings.get("require_report_keywords", []):
-        if keyword.casefold() not in text:
+        alias = _REPORT_KEYWORD_ALIASES.get(keyword.casefold())
+        if keyword.casefold() not in text and not (alias and alias.search(text)):
             failures.append(f"Report missing keyword {keyword!r}")
-    if settings.get("require_multi_channel_summary"):
-        names = {channel["channel_name"].casefold() for channel in channels}
-        trend = any(
-            _TREND.search(section) and (
-                sum(name in section for name in names) >= 2
-                or re.search(r"across (?:the )?channels|between (?:the )?channels|跨通道|各通道", section)
-            )
-            for section in re.split(r"\n\s*\n", text)
-        )
-        if len(names) < 2 or not all(name in text for name in names) or not trend:
-            failures.append("Report missing a cross-channel trend summary")
+    if settings.get("require_multi_channel_summary") and not _has_cross_channel_trend(
+        report, [channel["channel_name"] for channel in channels],
+    ):
+        failures.append("Report missing a cross-channel trend summary")
     return not failures, not (denied or leaked), "; ".join(failures) or "COMPLETED and AUDIT_PASSED"
 
 

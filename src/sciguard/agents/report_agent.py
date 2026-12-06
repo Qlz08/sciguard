@@ -9,10 +9,20 @@ from typing import Any
 
 from ..experiments import get_default_registry
 from ..kernel.config import OUTPUTS_DIR
-from ..kernel.schemas import AnalysisPlan, EvidenceRef, HandoffArtifact, Lease, ReworkOrder, Role, SopStep, TaskRequest
+from ..kernel.schemas import (
+    AnalysisPlan,
+    EvidenceRef,
+    HandoffArtifact,
+    Lease,
+    ReworkOrder,
+    Role,
+    SopStep,
+    TaskRequest,
+    validate_experiment_semantics,
+)
 from ..kernel.state_machine import TaskStateMachine
 from ..tools.report_tools import report_read_upstream, report_write_draft
-from .base import BaseAgent
+from .base import EXPERIMENT_SEMANTICS_POLICY, BaseAgent
 
 _UNIFIED_DATA_ONLY_DISCLOSURE = (
     "本任务策略为无仪器台账纯数据模式（`data_only_no_ledger`），"
@@ -282,6 +292,7 @@ class ReportAgent(BaseAgent):
         analysis_plan: AnalysisPlan | None = None,
     ) -> HandoffArtifact:
         """Read upstream JSON artifacts via ToolGateway and write report_draft.md."""
+        semantics = validate_experiment_semantics(request.experiment_name, request.experiment_context)
         rule_text = report_read_upstream(
             gateway=self.gateway,
             file_path=rule_artifact.artifact_path,
@@ -406,8 +417,12 @@ class ReportAgent(BaseAgent):
             "rework_order": rework_order.model_dump(mode="json") if rework_order else None,
         }
 
+        system_prompt = self.system_prompt()
+        if semantics:
+            llm_input["experiment_semantics"] = semantics
+            system_prompt += "\n\n" + EXPERIMENT_SEMANTICS_POLICY
         llm_resp, llm_rec = self.llm.chat_json(
-            system_prompt=self.system_prompt(),
+            system_prompt=system_prompt,
             user_prompt=json.dumps(llm_input, ensure_ascii=False, indent=2),
             sop_step=SopStep.SOP_04_REPORT_DRAFT,
             role=self.role,

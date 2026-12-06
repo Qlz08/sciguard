@@ -10,7 +10,15 @@ from typing import Any
 
 from ..experiments import get_default_registry
 from ..kernel.config import DATASETS_DIR
-from ..kernel.schemas import DAGNode, FormatValidationError, Role, SciGuardError, SopStep, TaskRequest
+from ..kernel.schemas import (
+    DAGNode,
+    FormatValidationError,
+    Role,
+    SciGuardError,
+    SopStep,
+    TaskRequest,
+    validate_experiment_semantics,
+)
 from ..kernel.state_machine import TaskStateMachine, validate_dag
 from ..metrology.bundle_tools import inspect_dataset_bundle, is_multi_section_file
 from ..metrology.modeling_probe import numeric_measurement_columns, parse_measurement_table
@@ -68,6 +76,7 @@ class OrchestratorAgent(BaseAgent):
         state_machine: TaskStateMachine | None = None,
     ) -> dict[str, Any]:
         """Run deterministic fail-closed boundary checks before invoking LLM."""
+        validate_experiment_semantics(request.experiment_name, request.experiment_context)
         issues: list[str] = []
         questions: list[str] = []
         discovered = request.requested_by == "discovery"
@@ -324,7 +333,7 @@ class OrchestratorAgent(BaseAgent):
         if self.llm is None:
             raise RuntimeError("Intake LLM is unavailable in preparation-only mode")
         rb = boundary.get("resolved_bundle")
-        req_dump = request.model_dump()
+        req_dump = request.model_dump(exclude={"experiment_name", "experiment_context"})
         bundle_summary = None
         if isinstance(rb, dict):
             if rb.get("ledger_source", "none") != "none" and req_dump.get("instrument_metadata_policy") in {

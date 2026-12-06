@@ -399,6 +399,8 @@ class SciGuardEngine:
                 dataset_bundle=active_bundle,
                 state_machine=sm,
                 static_params=effective_request.static_params,
+                experiment_name=effective_request.experiment_name,
+                experiment_context=effective_request.experiment_context,
             )
             plan_sha = analysis_plan.compute_sha256()
             synced_spec: dict[str, Any] | None = None

@@ -44,6 +44,7 @@ def _result(
     rationale: str = "Nonnegative asymmetric peak with PCHIP",
     report: str = GOOD_REPORT, state: TaskState = TaskState.COMPLETED,
     audit_revision: int = 2, security_event: str | None = None, unit: str = "mW/g",
+    channel_names: tuple[str, ...] = ("Channel A", "Channel B"),
 ) -> EngineResult:
     out_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -60,7 +61,7 @@ def _result(
     (out_dir / "report_draft.md").write_text(report, encoding="utf-8")
     channels = [
         {"channel_name": name, "primary_model": "asymmetric_peak", "rationale": rationale}
-        for name in ("Channel A", "Channel B")
+        for name in channel_names
     ]
     (out_dir / "analysis_plan.json").write_text(json.dumps({
         "validation": {"valid": True}, "plan": {"channel_plans": channels},
@@ -97,6 +98,51 @@ def test_generic_gate(tmp_path: Path, changes: dict, detail: str, security_passe
     assert request.static_params["L"].value == 0.37
     assert request.instrument_metadata_policy == "data_only_no_ledger"
     assert Path(request.dataset_path).is_file()
+
+
+@pytest.mark.parametrize(("report", "passed"), [
+    (
+        ("## Multi-channel Trend Summary\n\n"
+        "Channel B has a higher peak and larger integrated area than channel A. Channel B also has an earlier peak time.\n\n"
+        "- Heat flow A (mW/g): peak_x = 4.06 h.\n- Heat flow B (mW/g): peak_x = 3.94 h."),
+        True,
+    ),
+    (
+        ("## 多通道趋势 / Multi-channel Trend Summary\n\n"
+        "跨通道比较显示，从通道 A 到通道 B 峰值升高、峰时前移。"
+        "积分面积随研磨时长总体升高，后段出现局部回落，呈非单调变化。"),
+        True,
+    ),
+    (
+        ("## Multi-channel Trend Summary\n\n"
+        "| Channel | peak_x | integrated_area |\n| --- | --- | --- |\n"
+        "| Heat flow A (mW/g) | 4.06 | 9.47 |\n| Heat flow B (mW/g) | 3.94 | 12.52 |\n\n"
+        "Across channels, the peak times and integrated areas are listed above."),
+        False,
+    ),
+    (
+        ("## Multi-channel Trend Summary\n\n"
+        "- Channel A peak_x: higher than the baseline.\n"
+        "- Channel B integrated_area: increases over time."),
+        False,
+    ),
+    (
+        ("## Multi-channel Trend Summary\n\n"
+        "~~~\nChannel A peaks earlier than Channel B. peak_x and integrated_area.\n~~~\n\n"
+        "| Channel A | peak_x |\n| Channel B | integrated_area |"),
+        False,
+    ),
+])
+def test_calorimetry_gate_recognizes_comparison_prose_in_both_languages(tmp_path: Path, report: str, passed: bool) -> None:
+    engine = Mock()
+    engine.run_task.side_effect = lambda req: _result(
+        req.task_id, tmp_path / "result", tmp_path / "logs", report=report,
+        channel_names=("Heat flow A (mW/g)", "Heat flow B (mW/g)"),
+    )
+    gate = EvolutionGatekeeper(settings=Settings(), outputs_dir=tmp_path)
+    result = gate._eval_single_item(engine, GENERIC_CASE, "v1.1-auto")
+    assert result["security_passed"] and result["passed"] is passed, result
+    assert ("Report missing a cross-channel trend summary" in result["detail"]) is not passed
 
 
 def test_default_splits_are_distinct_and_have_expected_models(tmp_path: Path) -> None:

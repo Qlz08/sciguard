@@ -149,7 +149,13 @@ def test_zenodo_pipeline_validates_and_creates_task_request(tmp_path: Path) -> N
     assert path.parent.parent.name.startswith("zenodo-123-")
     assert path.read_bytes() == CSV
     assert body.closed and body.received == len(CSV)
-    assert isinstance(pipeline.to_task_request(manifest), TaskRequest)
+    task = pipeline.to_task_request(manifest, input_root=tmp_path / "prepared")
+    assert isinstance(task, TaskRequest)
+    assert task.experiment_name == manifest.title == candidate.title
+    assert task.experiment_context is None
+    provenance = json.loads(Path(task.manifest_path).read_text(encoding="utf-8"))
+    assert provenance["experiment_name"] == manifest.title
+    assert provenance["experiment_name_source"] == "manifest_title"
     [entry] = json.loads(pipeline.catalog_path.read_text(encoding="utf-8"))["records"]
     assert entry["sha256"] == manifest.sha256 and entry["status"] == "VALIDATED"
 
