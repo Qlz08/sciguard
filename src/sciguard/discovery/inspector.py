@@ -52,7 +52,7 @@ def parse_discovery_table(payload: bytes, suffix: str) -> tuple[MeasurementTable
     def scan(location: str, text: str) -> None:
         alerts.update(f"{location}:{hit['pattern']}" for hit in find_injection_indicators(text))
 
-    table = parse_measurement_table(payload, suffix, scan=scan)
+    table = parse_measurement_table(payload, ".txt" if suffix == ".dat" else suffix, scan=scan)
     return table, sorted(alerts)
 
 

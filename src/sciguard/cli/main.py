@@ -27,9 +27,11 @@ from sciguard.discovery import (
     DiscoveryPipeline,
     DiscoveryQuery,
     DiscoveryStatus,
+    FigshareSource,
     LocalDirectorySource,
     ZenodoSource,
 )
+from sciguard.discovery.schemas import FIGSHARE_EXTENSIONS
 from sciguard.experiments import (
     detect_experiment_type,
     get_default_registry,
@@ -1499,7 +1501,7 @@ def interactive_loop(ui: WorkbenchUI, auto_format: bool = False) -> None:
 
 
 def _add_discover_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--source", choices=("local", "zenodo"), default="local")
+    parser.add_argument("--source", choices=("local", "zenodo", "figshare"), default="local")
     parser.add_argument("--query", action="append", default=[], help="Keyword or comma-separated keywords (repeatable)")
     parser.add_argument(
         "--domain", choices=("mechanics", "optics", "thermodynamics", "electromagnetism", "general"),
@@ -1508,7 +1510,7 @@ def _add_discover_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dir", type=Path, help="Local source directory (defaults to the bundled fixtures)")
     parser.add_argument("--staging-dir", type=Path, default=BENCHMARKS_DIR / "staging")
     parser.add_argument("--catalog", type=Path, default=BENCHMARKS_DIR / "catalog.json")
-    parser.add_argument("--max-results", type=int, default=10, help="Maximum number of matching source records")
+    parser.add_argument("--max-results", "--limit", type=int, default=10, help="Maximum number of matching source records")
     parser.add_argument("--max-file-size-mb", type=float, default=10.0, metavar="MIB")
     parser.add_argument("--license", action="append", help="Override the license allowlist (repeatable or comma-separated)")
     parser.add_argument("--local-license", help="Declared license of files in a custom local directory")
@@ -1526,12 +1528,14 @@ def _run_discover(args: argparse.Namespace) -> int:
     }
     if args.license is not None:
         query_args["allowed_licenses"] = _split_values(args.license)
+    if args.source == "figshare":
+        query_args["allowed_extensions"] = list(FIGSHARE_EXTENSIONS)
     try:
         query = DiscoveryQuery.model_validate(query_args)
-        if args.source == "zenodo":
+        if args.source in {"zenodo", "figshare"}:
             if args.dir is not None or args.local_license is not None:
                 raise ValueError("--dir and --local-license apply only to the local source")
-            source = ZenodoSource()
+            source = FigshareSource() if args.source == "figshare" else ZenodoSource()
         else:
             directory = (args.dir or DATASETS_DIR).resolve()
             license_id = args.local_license

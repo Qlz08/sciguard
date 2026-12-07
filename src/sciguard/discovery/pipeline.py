@@ -51,7 +51,7 @@ class DiscoveryPipeline:
     def _metadata_alerts(candidate: DatasetCandidate, filenames: list[str]) -> set[str]:
         return {
             f"metadata:{hit['pattern']}"
-            for field in (candidate.title, candidate.external_id, *filenames)
+            for field in (candidate.title, candidate.external_id, str(candidate.metadata.get("doi") or ""), *filenames)
             for hit in find_injection_indicators(field)
         }
 
@@ -141,12 +141,25 @@ class DiscoveryPipeline:
         if filename is not None:
             parts.append(filename)
         identity = json.dumps(parts, ensure_ascii=True)
+        raw_files = candidate.metadata.get("files")
+        remote_md5 = None
+        attributed_file = filename or (candidate.files[0] if len(candidate.files) == 1 else None)
+        if attributed_file is not None and isinstance(raw_files, list):
+            checksum_label = next((file.get("checksum") for file in raw_files
+                                   if isinstance(file, dict) and file.get("name") == attributed_file), None)
+            if isinstance(checksum_label, str) and checksum_label.startswith("md5:"):
+                digest = checksum_label.removeprefix("md5:")
+                if len(digest) == 32 and set(digest) <= set("0123456789abcdef"):
+                    remote_md5 = digest
+        doi = candidate.metadata.get("doi")
         return DiscoveredDatasetManifest(
             dataset_id=f"dataset-{hashlib.sha256(identity.encode('ascii')).hexdigest()}",
             source=candidate.source,
             external_id=candidate.external_id,
             title=candidate.title,
             license=candidate.license,
+            doi=doi.strip() or None if isinstance(doi, str) else None,
+            remote_md5=remote_md5,
             staged_path=path,
             sha256=checksum,
             suitability=report,
@@ -204,7 +217,7 @@ class DiscoveryPipeline:
             raise ValueError("Staged payload changed while preparing the task")
         table, alerts = parse_discovery_table(payload, path.suffix.lower())
         if alerts or any(find_injection_indicators(value) for value in (
-            manifest.title, manifest.external_id, manifest.dataset_id, manifest.license, manifest.source,
+            manifest.title, manifest.external_id, manifest.dataset_id, manifest.license, manifest.source, manifest.doi or "",
         )):
             raise SecurityViolationError("Discovery input contains prompt-injection indicators")
         if table.issues:
@@ -236,6 +249,8 @@ class DiscoveryPipeline:
                 "raw_sha256": manifest.sha256,
                 "source": manifest.source,
                 "license": manifest.license,
+                "external_id": manifest.external_id,
+                **manifest.model_dump(include={"doi", "remote_md5"}, exclude_none=True),
                 "format_profile": table.profile.model_dump(mode="json"),
             },
         )

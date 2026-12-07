@@ -9,7 +9,14 @@ from .schemas import (
     DiscoveryStatus,
     TabularSuitabilityReport,
 )
-from .sources import BaseDatasetSource, HarvardDataverseSource, LocalDirectorySource, OpenMLSource, ZenodoSource
+from .sources import (
+    BaseDatasetSource,
+    FigshareSource,
+    HarvardDataverseSource,
+    LocalDirectorySource,
+    OpenMLSource,
+    ZenodoSource,
+)
 
 __all__ = [
     "BaseDatasetSource",
@@ -18,6 +25,7 @@ __all__ = [
     "DiscoveryPipeline",
     "DiscoveryQuery",
     "DiscoveryStatus",
+    "FigshareSource",
     "HarvardDataverseSource",
     "LocalDirectorySource",
     "OpenMLSource",

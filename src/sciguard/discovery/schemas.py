@@ -20,19 +20,21 @@ from pydantic import (
 from ..kernel.schemas import TabularFormatProfile
 
 DEFAULT_EXTENSIONS = ("csv", "tsv", "txt")
+FIGSHARE_EXTENSIONS = (*DEFAULT_EXTENSIONS, "dat")
 DEFAULT_LICENSES = ("CC-BY-4.0", "CC0-1.0", "MIT", "BSD-3-Clause")
 _LICENSE_IDS = {license_id.casefold(): license_id for license_id in DEFAULT_LICENSES}
-_LICENSE_IDS.update({"cc-zero": "CC0-1.0", "cc0": "CC0-1.0"})
+_LICENSE_IDS.update({"cc-zero": "CC0-1.0", "cc0": "CC0-1.0", "cc0 1.0": "CC0-1.0", "cc by 4.0": "CC-BY-4.0"})
 
 
 def normalize_license_id(value: str) -> str:
     """Canonicalize known identifiers and exact aliases without guessing a license version."""
     stripped = value.strip()
-    return _LICENSE_IDS.get(stripped.casefold(), stripped)
+    return _LICENSE_IDS.get(" ".join(stripped.casefold().split()), stripped)
 
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Md5 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 Extension = Annotated[
     str,
     StringConstraints(pattern=r"^[a-z0-9]+$"),
@@ -107,6 +109,8 @@ class DiscoveredDatasetManifest(BaseModel):
     external_id: NonBlank
     title: NonBlank
     license: NonBlank
+    doi: NonBlank | None = None
+    remote_md5: Md5 | None = None
     staged_path: NonBlank | None = None
     sha256: Sha256 | None = None
     suitability: TabularSuitabilityReport

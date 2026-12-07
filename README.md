@@ -55,14 +55,16 @@ The three preview commands above run locally without model calls. Monitor dry ru
 
 ## Open data discovery
 
-`sciguard discover` searches local tables or public Zenodo dataset records. The Zenodo adapter needs no API key. It enforces the license and extension allowlists, streams each file with a size limit, and verifies the remote checksum when available. Both sources record SHA-256, check table structure and measurements, and quarantine prompt-injection indicators. A validated manifest can generate a `TaskRequest`. See the [benchmark admission protocol](benchmarks/README.md).
+`sciguard discover` searches local tables and public Zenodo or Figshare dataset records. Both remote adapters use public APIs without an API key and share HTTPS validation, bounded retries, streaming size limits, checksum verification, and atomic staging. Every source feeds the same pipeline for SHA-256, static table inspection, and injection quarantine. Catalog records retain the source identifier, license, and available DOI and remote MD5. See the [benchmark admission protocol](benchmarks/README.md).
 
 ```sh
 sciguard discover --query pendulum,clean
 sciguard discover --source zenodo --query pendulum --domain mechanics --dry-run
+sciguard discover --source figshare --query pendulum --domain mechanics --limit 5 --dry-run
+sciguard discover --source figshare --query pendulum --domain mechanics --limit 5
 ```
 
-The first command uses bundled fixtures. The second queries Zenodo metadata and prints eligible records without staging files or writing a catalog. Use `sciguard discover --help` for options. Harvard Dataverse and OpenML remain scheduled for later phases.
+The first command uses bundled fixtures. Remote `--dry-run` requests metadata and previews candidates before any downloads or catalog writes. Figshare searches articles first, then fetches public article details. Direct file requests use Figshare HTTPS hosts, with up to five controlled redirects to Figshare or its approved S3 bucket. `--limit` is an alias for `--max-results`. Harvard Dataverse and OpenML remain scheduled for later phases.
 
 ```sh
 sciguard run --catalog benchmarks/catalog.json --dataset-id '<dataset-id>' --prepare-only
@@ -74,7 +76,7 @@ Use the exact ID printed for a validated dataset. Preparation checks the raw che
 
 `--skill-version` pins this task to an installed directory under `skills/`. The default comes from `skills/active_version.json`, which the command reads for version selection.
 
-`--experiment-name` defaults to the validated catalog title, including Zenodo titles. Preparation records the effective name, context and their sources in `provenance.json`. Each field accepts up to 500 characters and is screened for prompt-injection patterns. Modeling and reporting use this background to describe the experiment and its controls. Numerical probe results and independent residual checks govern the analysis. Supply any physical constants or Type B uncertainty through `--static-param` or the relevant data columns.
+`--experiment-name` defaults to the validated catalog title, including Zenodo and Figshare titles. Preparation records the effective name, context and their sources in `provenance.json`. Each field accepts up to 500 characters and is screened for prompt-injection patterns. Modeling and reporting use this background to describe the experiment and its controls. Numerical probe results and independent residual checks govern the analysis. Supply any physical constants or Type B uncertainty through `--static-param` or the relevant data columns.
 
 For a pendulum with a human-confirmed length, add `--static-param L=0.373:m:0.001` to record the length and its standard Type B uncertainty in the same unit. Use `L=0.373:m` when no length uncertainty was supplied. The sandbox fits damped oscillations to irregular measurements and uses SymPy to propagate uncertainty through the small-angle, weak-damping estimate `g = omega² L`.
 
@@ -94,7 +96,7 @@ On POSIX systems, activate the environment with `source .venv/bin/activate`. Ins
 docker build -t sciguard-sandbox:v1 -f docker/Dockerfile.sandbox .
 ```
 
-With Docker running and the image already available locally, run the full suite. The suite needs no LLM credentials. Zenodo tests inject offline HTTP responses, and Docker tests use local containers with networking disabled.
+With Docker running and the image already available locally, run the full suite. The suite needs no LLM credentials. Zenodo and Figshare tests inject offline HTTP responses, and Docker tests use local containers with networking disabled.
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v

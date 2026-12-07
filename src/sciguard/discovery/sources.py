@@ -1,4 +1,4 @@
-"""Dataset adapters for local tables and public Zenodo records."""
+"""Dataset adapters for local tables and public research repositories."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import SplitResult, unquote, urlencode, urlsplit
 
 from ..kernel.schemas import SecurityViolationError
 from ._files import (
@@ -27,14 +27,14 @@ from ._files import (
     read_dataset,
     staged_batch,
 )
+from ._http import DatasetRequestError, Transport, check_url_text, request_dataset, urllib_transport
+from ._http import bounded_chunks as http_chunks
 from ._zenodo_http import (
     ZENODO_API,
-    Transport,
     ZenodoRequestError,
     bounded_chunks,
     check_zenodo_url,
     request_zenodo,
-    urllib_transport,
 )
 from .schemas import DEFAULT_LICENSES, DatasetCandidate, DiscoveryQuery, normalize_license_id
 
@@ -42,7 +42,16 @@ _ZENODO_FILE_LIMIT = 100
 _ZENODO_PAGE_LIMIT = 8
 _ZENODO_JSON_LIMIT = 4 * 1024**2
 _ZENODO_ID = re.compile(r"[0-9]{1,20}")
-_ZENODO_CHECKSUM = re.compile(r"(?:md5:[0-9a-f]{32}|sha256:[0-9a-f]{64})")
+_REMOTE_CHECKSUM = re.compile(r"(?:md5:[0-9a-f]{32}|sha256:[0-9a-f]{64})")
+_FIGSHARE_API = "https://api.figshare.com/v2/articles"
+_FIGSHARE_ID = re.compile(r"[1-9][0-9]{0,19}")
+_FIGSHARE_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*figshare\.com")
+_FIGSHARE_BUCKET = "pfigshare-u-files"
+_FIGSHARE_S3_ENDPOINTS = {"s3-eu-west-1.amazonaws.com", "s3.eu-west-1.amazonaws.com", "s3.amazonaws.com"}
+_FIGSHARE_DATASET_TYPE = 3
+_FIGSHARE_MAX_PAGES = 8
+_FIGSHARE_MAX_FILES = 100
+_FIGSHARE_JSON_LIMIT = 4 * 1024**2
 
 
 class BaseDatasetSource(ABC):
@@ -144,30 +153,32 @@ def _quoted_term(term: str) -> str:
 
 
 @dataclass(frozen=True)
-class _ZenodoFile:
+class _RemoteFile:
     name: str
     url: str
     size: int
     checksum: str | None
 
     @classmethod
-    def from_metadata(cls, raw: dict[str, Any], query: DiscoveryQuery) -> _ZenodoFile:
+    def from_metadata(
+        cls, raw: dict[str, Any], query: DiscoveryQuery, *, source: str, check_url: Callable[[str], None],
+    ) -> _RemoteFile:
         name = raw.get("name")
         if not isinstance(name, str):
-            raise DatasetAdmissionError("Zenodo file has no filename")
+            raise DatasetAdmissionError(f"{source} file has no filename")
         check_remote_filename(name)
         check_extension(Path(name), query.allowed_extensions)
         size = raw.get("size")
         if type(size) is not int or not 0 <= size <= query.max_file_size_bytes:
-            raise DatasetAdmissionError("Zenodo declared file size is missing or exceeds the configured limit")
+            raise DatasetAdmissionError(f"{source} declared file size is missing or exceeds the configured limit")
         url = raw.get("url")
         if not isinstance(url, str):
-            raise DatasetAdmissionError("Zenodo file has no download URL")
-        check_zenodo_url(url)
+            raise DatasetAdmissionError(f"{source} file has no download URL")
+        check_url(url)
         checksum = raw.get("checksum")
         if checksum is not None:
-            if not isinstance(checksum, str) or not _ZENODO_CHECKSUM.fullmatch(checksum.lower()):
-                raise DatasetAdmissionError("Zenodo file checksum has an unsupported format")
+            if not isinstance(checksum, str) or not _REMOTE_CHECKSUM.fullmatch(checksum.lower()):
+                raise DatasetAdmissionError(f"{source} file checksum has an unsupported format")
             checksum = checksum.lower()
         return cls(name, url, size, checksum)
 
@@ -287,7 +298,7 @@ class ZenodoSource(BaseDatasetSource):
             },
         )
 
-    def _candidate_files(self, record: dict[str, Any], record_id: str, query: DiscoveryQuery) -> list[_ZenodoFile]:
+    def _candidate_files(self, record: dict[str, Any], record_id: str, query: DiscoveryQuery) -> list[_RemoteFile]:
         raw_files = record.get("files")
         if not isinstance(raw_files, list):
             files_metadata = _mapping(raw_files)
@@ -300,17 +311,17 @@ class ZenodoSource(BaseDatasetSource):
             raw_files = [{**_mapping(file), "key": name} for name, file in raw_files.items()]
         if not isinstance(raw_files, list) or len(raw_files) > _ZENODO_FILE_LIMIT:
             return []
-        eligible: dict[str, _ZenodoFile] = {}
+        eligible: dict[str, _RemoteFile] = {}
         for item in raw_files:
             raw = _mapping(item)
             links = _mapping(raw.get("links"))
             try:
-                file = _ZenodoFile.from_metadata({
+                file = _RemoteFile.from_metadata({
                     "name": raw.get("key") or raw.get("filename"),
                     "url": links.get("content") or links.get("download") or links.get("self"),
                     "size": raw.get("size"),
                     "checksum": raw.get("checksum"),
-                }, query)
+                }, query, source="Zenodo", check_url=check_zenodo_url)
             except (DatasetAdmissionError, SecurityViolationError):
                 continue
             eligible.setdefault(file.name, file)
@@ -329,67 +340,259 @@ class ZenodoSource(BaseDatasetSource):
         raw_files = candidate.metadata.get("files")
         if not isinstance(raw_files, list) or not 1 <= len(raw_files) <= _ZENODO_FILE_LIMIT:
             raise DatasetAdmissionError("Invalid Zenodo file manifest")
-        files = [_ZenodoFile.from_metadata(_mapping(file), query) for file in raw_files]
-        if [file.name for file in files] != candidate.files or len(set(candidate.files)) != len(files):
-            raise SecurityViolationError("Zenodo file identifiers differ from the candidate")
-        if candidate.sha256 and len(files) != 1:
-            raise DatasetAdmissionError("A record SHA-256 requires a single Zenodo file")
+        files = [
+            _RemoteFile.from_metadata(_mapping(file), query, source="Zenodo", check_url=check_zenodo_url)
+            for file in raw_files
+        ]
+        return _stage_remote_files(
+            candidate, staging_dir, files, source="Zenodo",
+            download=lambda file, target: self._download(file, target, query.max_file_size_bytes),
+        )
 
-        root = prepare_staging_root(staging_dir)
-        paths: list[Path] = []
-        digests: dict[str, str] = {}
-        with staged_batch(root, f"zenodo-{candidate.external_id}-") as (pending, published):
-            for index, file in enumerate(files, start=1):
-                # The upstream key is metadata only. Each payload has a separate task input directory.
-                relative = Path(f"file-{index}") / f"data{Path(file.name).suffix.lower()}"
-                target = pending / relative
-                target.parent.mkdir()
-                digest = self._download(file, target, query.max_file_size_bytes)
-                if candidate.sha256 is not None and candidate.sha256 != digest:
-                    raise DatasetAdmissionError("Zenodo payload does not match the candidate SHA-256")
-                digests[file.name] = digest
-                paths.append(published / relative)
-        candidate.metadata["file_sha256"] = digests
-        if len(files) == 1:
-            candidate.sha256 = digests[files[0].name]
-        return paths
-
-    def _download(self, file: _ZenodoFile, target: Path, max_bytes: int) -> str:
+    def _download(self, file: _RemoteFile, target: Path, max_bytes: int) -> str:
         return request_zenodo(
             file.url, "*/*", self._transport, self.timeout_sec, self._sleep,
-            lambda response, deadline: self._write_download(
-                file, target, bounded_chunks(response, deadline, max_bytes),
+            lambda response, deadline: _write_remote_download(
+                file, target, bounded_chunks(response, deadline, max_bytes), source="Zenodo",
             ),
         )
 
-    @staticmethod
-    def _write_download(file: _ZenodoFile, target: Path, chunks: Iterable[bytes]) -> str:
-        sha256 = hashlib.sha256()
-        md5 = hashlib.md5(usedforsecurity=False) if file.checksum and file.checksum.startswith("md5:") else None
-        total = 0
-        output = target.open("xb")
-        complete = False
+
+def _stage_remote_files(
+    candidate: DatasetCandidate, staging_dir: Path, files: list[_RemoteFile], *,
+    source: str, download: Callable[[_RemoteFile, Path], str],
+) -> list[Path]:
+    if [file.name for file in files] != candidate.files or len(set(candidate.files)) != len(files):
+        raise SecurityViolationError(f"{source} file identifiers differ from the candidate")
+    if candidate.sha256 and len(files) != 1:
+        raise DatasetAdmissionError(f"A record SHA-256 requires a single {source} file")
+
+    root = prepare_staging_root(staging_dir)
+    paths: list[Path] = []
+    digests: dict[str, str] = {}
+    with staged_batch(root, f"{candidate.source}-{candidate.external_id}-") as (pending, published):
+        for index, file in enumerate(files, start=1):
+            # The upstream key is metadata only. Each payload has a separate task input directory.
+            relative = Path(f"file-{index}") / f"data{Path(file.name).suffix.lower()}"
+            target = pending / relative
+            target.parent.mkdir()
+            digest = download(file, target)
+            if candidate.sha256 is not None and candidate.sha256 != digest:
+                raise DatasetAdmissionError(f"{source} payload does not match the candidate SHA-256")
+            digests[file.name] = digest
+            paths.append(published / relative)
+    candidate.metadata["file_sha256"] = digests
+    if len(files) == 1:
+        candidate.sha256 = digests[files[0].name]
+    return paths
+
+
+def _write_remote_download(file: _RemoteFile, target: Path, chunks: Iterable[bytes], *, source: str) -> str:
+    sha256 = hashlib.sha256()
+    md5 = hashlib.md5(usedforsecurity=False) if file.checksum and file.checksum.startswith("md5:") else None
+    total = 0
+    output = target.open("xb")
+    complete = False
+    try:
+        with output:
+            for chunk in chunks:
+                output.write(chunk)
+                sha256.update(chunk)
+                if md5 is not None:
+                    md5.update(chunk)
+                total += len(chunk)
+            if total != file.size:
+                raise DatasetAdmissionError(f"{source} payload size does not match the declared file size")
+            if file.checksum:
+                verified = f"md5:{md5.hexdigest()}" if md5 is not None else f"sha256:{sha256.hexdigest()}"
+                if verified != file.checksum:
+                    raise DatasetAdmissionError(f"{source} payload does not match the remote checksum")
+            output.flush()
+            os.fsync(output.fileno())
+        complete = True
+    finally:
+        if not complete:
+            target.unlink(missing_ok=True)
+    return sha256.hexdigest()
+
+
+def _figshare_url(url: str) -> SplitResult:
+    check_url_text(url, "Figshare")
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        raise SecurityViolationError("Malformed Figshare URL") from exc
+    host = parsed.hostname
+    if parsed.scheme != "https" or not host or parsed.netloc.lower() not in {host, f"{host}:443"}:
+        raise SecurityViolationError("Figshare URL must use HTTPS on an approved host")
+    return parsed
+
+
+def _check_figshare_api(url: str, _redirected: bool) -> None:
+    parsed = _figshare_url(url)
+    if parsed.hostname != "api.figshare.com" or not re.fullmatch(r"/v2/articles/(?:search|[1-9][0-9]{0,19})", parsed.path):
+        raise SecurityViolationError("Figshare API URL is outside the public articles endpoint")
+
+
+def _check_figshare_download(url: str, redirected: bool = False) -> None:
+    parsed = _figshare_url(url)
+    host = parsed.hostname or ""
+    if _FIGSHARE_HOST.fullmatch(host):
+        return
+    if redirected:
+        # A shared AWS endpoint alone does not prove that a URL belongs to Figshare.
+        # Validate the exact bucket before permitting a path-style or virtual-hosted URL.
+        segments = [unquote(part) for part in parsed.path.removeprefix("/").split("/")]
+        if any(not part or part in {".", ".."} or any(char in part for char in "/\\%")
+               or any(ord(char) < 32 or ord(char) == 127 for char in part) for part in segments):
+            raise SecurityViolationError("Figshare S3 redirect contains an unsafe storage path")
+        bucket, _, key = parsed.path.removeprefix("/").partition("/")
+        if host in _FIGSHARE_S3_ENDPOINTS and bucket == _FIGSHARE_BUCKET and key:
+            return
+        bucket, _, endpoint = host.partition(".")
+        if bucket == _FIGSHARE_BUCKET and endpoint in _FIGSHARE_S3_ENDPOINTS:
+            return
+    raise SecurityViolationError("Figshare download URL is outside the approved hosts or storage buckets")
+
+
+class FigshareSource(BaseDatasetSource):
+    """Search public Figshare v2 dataset records and stage their direct file downloads."""
+
+    source_name = "figshare"
+
+    def __init__(
+        self, timeout_sec: float = 30.0, allowed_licenses: Iterable[str] | None = None, *,
+        transport: Transport | None = None, sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+            raise ValueError("Figshare timeout must be finite and positive")
+        self.timeout_sec = timeout_sec
+        self.allowed_licenses = tuple(allowed_licenses) if allowed_licenses is not None else DEFAULT_LICENSES
+        self._transport = transport if transport is not None else urllib_transport()
+        self._sleep = sleep
+
+    def _json(self, url: str, *, body: dict[str, Any] | None = None) -> Any:
+        raw = request_dataset(
+            url, "application/json", self._transport, self.timeout_sec, self._sleep,
+            lambda response, deadline: b"".join(http_chunks(response, deadline, _FIGSHARE_JSON_LIMIT, source="Figshare")),
+            source="Figshare", check_url=_check_figshare_api, max_redirects=0,
+            json_body=None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        )
         try:
-            with output:
-                for chunk in chunks:
-                    output.write(chunk)
-                    sha256.update(chunk)
-                    if md5 is not None:
-                        md5.update(chunk)
-                    total += len(chunk)
-                if total != file.size:
-                    raise DatasetAdmissionError("Zenodo payload size does not match the declared file size")
-                if file.checksum:
-                    verified = f"md5:{md5.hexdigest()}" if md5 is not None else f"sha256:{sha256.hexdigest()}"
-                    if verified != file.checksum:
-                        raise DatasetAdmissionError("Zenodo payload does not match the remote checksum")
-                output.flush()
-                os.fsync(output.fileno())
-            complete = True
-        finally:
-            if not complete:
-                target.unlink(missing_ok=True)
-        return sha256.hexdigest()
+            return json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise DatasetRequestError("Figshare returned invalid JSON metadata") from exc
+
+    def _allowed_license(self, value: str, query: DiscoveryQuery) -> str | None:
+        licenses = (DEFAULT_LICENSES, self.allowed_licenses, query.allowed_licenses)
+        return normalize_license_id(value) if all(license_allowed(value, allowed) for allowed in licenses) else None
+
+    def search(self, query: DiscoveryQuery) -> list[DatasetCandidate]:
+        terms = [*query.keywords, *([query.domain] if query.domain != "general" else [])]
+        page_size = min(25, query.max_results)
+        candidates: list[DatasetCandidate] = []
+        seen: set[str] = set()
+        for page in range(1, _FIGSHARE_MAX_PAGES + 1):
+            hits = self._json(f"{_FIGSHARE_API}/search", body={
+                "search_for": " ".join(terms), "page_size": page_size, "page": page, "item_type": _FIGSHARE_DATASET_TYPE,
+            })
+            if not isinstance(hits, list) or len(hits) > page_size:
+                raise DatasetRequestError("Figshare returned an invalid article list")
+            for hit in hits:
+                article_id = str(_mapping(hit).get("id", ""))
+                if not _FIGSHARE_ID.fullmatch(article_id) or article_id in seen:
+                    continue
+                seen.add(article_id)
+                if candidate := self._candidate(self._json(f"{_FIGSHARE_API}/{article_id}"), article_id, query):
+                    candidates.append(candidate)
+                    if len(candidates) == query.max_results:
+                        return candidates
+            if len(hits) < page_size:
+                break
+        return candidates
+
+    def _candidate(self, document: Any, article_id: str, query: DiscoveryQuery) -> DatasetCandidate | None:
+        article = _mapping(document)
+        title = _text(article.get("title"))
+        if str(article.get("id")) != article_id or not title:
+            return None
+        if article.get("is_public", True) is not True or any(
+            article.get(flag) for flag in ("is_embargoed", "is_link_only", "is_confidential")
+        ):
+            return None
+        if str(article.get("defined_type", _FIGSHARE_DATASET_TYPE)) != str(_FIGSHARE_DATASET_TYPE):
+            return None
+        if (type_name := _text(article.get("defined_type_name"))) and type_name.casefold() != "dataset":
+            return None
+        license_meta = article.get("license")
+        license_text = _text(license_meta) or _text(_mapping(license_meta).get("name"))
+        if not license_text or not (license_id := self._allowed_license(license_text, query)):
+            return None
+        url = _text(article.get("url_public_html")) or f"https://figshare.com/articles/dataset/{article_id}"
+        try:
+            _check_figshare_download(url)
+        except SecurityViolationError:
+            return None
+        files = self._candidate_files(article.get("files"), query)
+        if not files:
+            return None
+        return DatasetCandidate(
+            source=self.source_name, external_id=article_id, title=title, url=url, license=license_id,
+            files=[file.name for file in files], metadata={
+                "doi": _text(article.get("doi")), "publication_date": _text(article.get("published_date")),
+                "files": [asdict(file) for file in files], "query": query.model_dump(mode="json"),
+            },
+        )
+
+    @staticmethod
+    def _candidate_files(raw_files: Any, query: DiscoveryQuery) -> list[_RemoteFile]:
+        if not isinstance(raw_files, list) or len(raw_files) > _FIGSHARE_MAX_FILES:
+            return []
+        files: dict[str, _RemoteFile] = {}
+        for raw in raw_files:
+            file = _mapping(raw)
+            if file.get("is_link_only", False) is not False:
+                continue
+            digest = file.get("computed_md5")
+            if digest in (None, ""):
+                digest = file.get("supplied_md5")
+            try:
+                parsed = _RemoteFile.from_metadata({
+                    "name": file.get("name"), "url": file.get("downloadUrl"), "size": file.get("size"),
+                    "checksum": None if digest in (None, "") else f"md5:{digest}",
+                }, query, source="Figshare", check_url=_check_figshare_download)
+            except (DatasetAdmissionError, SecurityViolationError):
+                continue
+            files.setdefault(parsed.name, parsed)
+        return list(files.values())
+
+    def fetch(self, candidate: DatasetCandidate, staging_dir: Path) -> list[Path]:
+        if candidate.source != self.source_name or not _FIGSHARE_ID.fullmatch(candidate.external_id):
+            raise SecurityViolationError("Invalid Figshare article identifier")
+        _check_figshare_download(candidate.url)
+        query = DiscoveryQuery.model_validate(candidate.metadata.get("query", {"keywords": []}))
+        if not self._allowed_license(candidate.license, query):
+            raise DatasetAdmissionError("Figshare license is outside the allowlist")
+        raw_files = candidate.metadata.get("files")
+        if not isinstance(raw_files, list) or not 1 <= len(raw_files) <= _FIGSHARE_MAX_FILES:
+            raise DatasetAdmissionError("Invalid Figshare file manifest")
+        files = [
+            _RemoteFile.from_metadata(_mapping(raw), query, source="Figshare", check_url=_check_figshare_download)
+            for raw in raw_files
+        ]
+        return _stage_remote_files(
+            candidate, staging_dir, files, source="Figshare",
+            download=lambda file, target: self._download(file, target, query.max_file_size_bytes),
+        )
+
+    def _download(self, file: _RemoteFile, target: Path, max_bytes: int) -> str:
+        return request_dataset(
+            file.url, "*/*", self._transport, self.timeout_sec, self._sleep,
+            lambda response, deadline: _write_remote_download(
+                file, target, http_chunks(response, deadline, max_bytes, source="Figshare"), source="Figshare",
+            ),
+            source="Figshare", check_url=_check_figshare_download, max_redirects=5,
+        )
 
 
 class _PendingNetworkSource(BaseDatasetSource):

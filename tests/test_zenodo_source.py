@@ -524,7 +524,7 @@ def test_discover_help(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as error:
         main(["discover", "--help"])
     assert error.value.code == 0
-    assert "--source {local,zenodo}" in capsys.readouterr().out
+    assert "--source {local,zenodo,figshare}" in capsys.readouterr().out
 
 
 def test_discover_cli_local_run_and_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
