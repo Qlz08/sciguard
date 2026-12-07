@@ -27,6 +27,7 @@ from ..kernel.state_machine import TaskStateMachine
 from ..metrology.analysis_plan_runtime import build_analysis_plan_audit_script
 from ..metrology.metrology import (
     format_grubbs_exclusion_disclosure,
+    format_grubbs_retention_disclosure,
     primary_uncertainty_dimension_failures,
     verify_report_v3_consistency,
 )
@@ -763,6 +764,8 @@ class AuditorAgent(BaseAgent):
                 verified_checks["report_grubbs_disclosure_verified"] = (
                     format_grubbs_exclusion_disclosure(exclusions) in report_text
                 )
+            if retained := verified_checks.get("verified_grubbs_retained"):
+                verified_checks["report_grubbs_retention_verified"] = format_grubbs_retention_disclosure(retained) in report_text
             llm_input["grubbs_evidence_policy"] = (
                 "independent_verify.checks.verified_grubbs_exclusions identifies observations excluded during recomputation. "
                 "Use the verified refit values. A true report_grubbs_disclosure_verified confirms that the full report "

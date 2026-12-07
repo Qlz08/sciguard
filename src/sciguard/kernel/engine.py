@@ -585,6 +585,8 @@ class SciGuardEngine:
                     verified = iv_payload.get("checks") or {}
                     if "verified_grubbs_exclusions" in verified:
                         payload["grubbs_exclusions"] = verified["verified_grubbs_exclusions"]
+                    if verified.get("verified_grubbs_retained"):
+                        payload["grubbs_retained"] = verified["verified_grubbs_retained"]
                     sm.audit.log(
                         sop_step=SopStep.SOP_05_AUDIT_VERIFY,
                         role=Role.L2_AUDITOR,

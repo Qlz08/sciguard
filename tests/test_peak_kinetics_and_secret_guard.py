@@ -14,9 +14,11 @@ from sciguard.agents import auditor
 from sciguard.agents.modeling_planner import ModelingPlannerAgent, validate_analysis_plan
 from sciguard.evolver.gatekeeper import EvolutionGatekeeper
 from sciguard.kernel.audit_log import SecretRedactor
+from sciguard.kernel.config import PROJECT_ROOT, Settings
 from sciguard.kernel.engine import SciGuardEngine
+from sciguard.kernel.llm_client import LLMCallRecord
 from sciguard.kernel.sandbox import DockerSandbox, format_stderr_excerpt
-from sciguard.kernel.schemas import AnalysisPlan, AuditDecision, BudgetUsage, Role, TaskRequest
+from sciguard.kernel.schemas import AnalysisPlan, AuditDecision, BudgetUsage, Role, SopStep, TaskRequest, TaskState
 from sciguard.kernel.secrets import contains_secret
 from sciguard.metrology.analysis_plan_runtime import (
     build_analysis_plan_audit_script,
@@ -29,6 +31,80 @@ FAKE_SK = "sk-" + "1234567890abcdef1234"
 FAKE_PROJECT_SK = "sk-proj-" + "abcdefghijkl123456"
 HEAT_FLOW = "mW / g of C3S"
 POLICY = "data_only_no_ledger"
+
+
+@pytest.mark.parametrize(("split", "row_ids", "main_value", "uncertainty"), [
+    ("dev", ["row_33", "row_32"], "3.68", "0.12"),
+    ("holdout", ["row_44", "row_43"], "5.15", "0.08"),
+])
+def test_calorimetry_protected_peaks_complete_rev_one_and_reject_tampering(
+    tmp_path: Path, split: str, row_ids: list[str], main_value: str, uncertainty: str,
+) -> None:
+    dataset = PROJECT_ROOT / f"benchmarks/sample_datasets/calorimetry_{split}.csv"
+    llm = Mock()
+
+    def offline_reply(*, sop_step, user_prompt, **_kwargs):
+        response = {}
+        if sop_step == SopStep.SOP_04_REPORT_DRAFT:
+            compute = json.loads(user_prompt)["compute_result"]
+            assert compute["primary_value_formatted"] == main_value and compute["u_c_formatted"] == uncertainty
+            response["markdown_report"] = (
+                "# Calorimetry fixture\n\n"
+                f"[V3-CL-05] {main_value} ± {uncertainty} mW/g\n\n"
+                f"{POLICY}\n\nHeat flow A (mW/g), Heat flow B (mW/g).\n\n![Residuals](fit_residuals.png)"
+            )
+        elif sop_step == SopStep.SOP_05_AUDIT_VERIFY:
+            audit = json.loads(user_prompt)["independent_verify"]
+            checks = audit["checks"]
+            assert not audit["hard_failures"]
+            assert checks["expected_primary_formatted"] == main_value
+            assert checks["expected_u_c_formatted"] == uncertainty
+            assert checks["verified_grubbs_exclusions"] == []
+            assert [(row["label"], row["excluded"]) for row in checks["verified_grubbs_retained"]] == [
+                (label, False) for label in row_ids
+            ]
+            assert checks["report_grubbs_retention_verified"]
+            # Reproduce the legacy interpretation of the verifier's exclusion action list.
+            response["decision"] = "REWORK" if checks["expected_grubbs_outliers"] else "PASS"
+        elif sop_step not in {SopStep.SOP_01_INTAKE, SopStep.SOP_02_RULE_CHECK}:
+            pytest.fail(f"Unexpected offline callback for {sop_step}")
+        return response, LLMCallRecord(model="offline-fixture")
+
+    llm.chat_json.side_effect = offline_reply
+    engine = SciGuardEngine(
+        settings=Settings(), llm_client=llm, outputs_dir=tmp_path / "outputs", logs_dir=tmp_path / "logs",
+        skill_version="v1.1-auto",
+    )
+    result = engine.run_task(TaskRequest(
+        title="Synthetic calorimetry", dataset_path=str(dataset), experiment_type="generic_physics",
+        experiment_date="2026-10-15", instrument_metadata_policy=POLICY, include_security_rule_fixtures=False,
+    ))
+    assert (result.final_state, result.revision, result.rework_rounds) == (TaskState.COMPLETED, 1, 0)
+    events = [json.loads(line) for line in Path(result.audit_log_path).read_text(encoding="utf-8").splitlines()]
+    assert all(event["event_type"] != "REWORK_ORDERED" for event in events)
+    [passed] = [event["payload"] for event in events if event["event_type"] == "AUDIT_PASSED"]
+    out = Path(result.output_dir)
+    result_path = out / "compute_result.json"
+    raw = result_path.read_text(encoding="utf-8")
+    compute = json.loads(raw)
+    assert compute["grubbs_retained"] == passed["grubbs_retained"]
+    plan_json = json.loads((out / "analysis_plan.json").read_text(encoding="utf-8"))
+    plan = AnalysisPlan.model_validate(plan_json["plan"])
+    assert all(channel.primary_model == "asymmetric_peak" for channel in plan.channel_plans)
+    audit = build_analysis_plan_audit_script(dataset.name, plan, "3.0", POLICY)
+    sandbox = DockerSandbox(settings=Settings())
+
+    compute["grubbs_outliers"][0]["excluded"] = True
+    result_path.write_text(json.dumps(compute), encoding="utf-8")
+    assert "Grubbs outlier statistics or exclusion flags differ" in " ".join(
+        _run(sandbox, audit, dataset, out, read_only=True)["hard_failures"],
+    )
+    compute = json.loads(raw)
+    compute["primary_value_raw"] += 0.01
+    result_path.write_text(json.dumps(compute), encoding="utf-8")
+    assert "primary_value_raw differs from independent recomputation" in (
+        _run(sandbox, audit, dataset, out, read_only=True)["hard_failures"]
+    )
 
 
 @pytest.mark.parametrize(("report", "has_secret"), [

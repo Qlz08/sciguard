@@ -26,6 +26,7 @@ from ..kernel.state_machine import TaskStateMachine
 from ..metrology.metrology import (
     GRUBBS_REPORT_DETAIL_LIMIT,
     format_grubbs_exclusion_disclosure,
+    format_grubbs_retention_disclosure,
     grubbs_report_examples,
 )
 from ..tools.report_tools import report_read_upstream, report_write_draft
@@ -44,6 +45,7 @@ _CONTRADICTORY_DEVICE_RE = re.compile(
 
 def _summarize_compute_for_report(compute: dict[str, Any]) -> dict[str, Any]:
     outliers = compute.get("grubbs_outliers") or compute.get("grubbs_exclusions") or []
+    retained = compute.get("grubbs_retained") or []
     summarize = len(outliers) > GRUBBS_REPORT_DETAIL_LIMIT
 
     def compact(value):
@@ -54,12 +56,19 @@ def _summarize_compute_for_report(compute: dict[str, Any]) -> dict[str, Any]:
         omitted = {"residuals", "residual_record_ids"}
         if summarize:
             omitted.update({"outliers", "grubbs_outliers", "grubbs_exclusions"})
+        if len(retained) > GRUBBS_REPORT_DETAIL_LIMIT:
+            omitted.add("grubbs_retained")
         result = {key: compact(item) for key, item in value.items() if key not in omitted}
         if summarize and "outliers" in value:
             result["outlier_count"] = len(value["outliers"] or [])
         return result
 
     prompt = compact(compute)
+    if len(retained) > GRUBBS_REPORT_DETAIL_LIMIT:
+        prompt["grubbs_retained_examples"] = {
+            "artifact": "compute_result.json#grubbs_retained", "count": len(retained),
+            "top_by_absolute_G": grubbs_report_examples(retained),
+        }
     if summarize:
         counts = Counter(record["channel_name"] for record in (compute.get("grubbs_exclusions") or []))
         by_channel = compute.get("grubbs_summary") or {}
@@ -591,7 +600,9 @@ class ReportAgent(BaseAgent):
 
         if exclusions:
             markdown_report += "\n\n" + format_grubbs_exclusion_disclosure(exclusions) + "\n"
-        if residual_warnings:
+        if retained := compute_data.get("grubbs_retained"):
+            markdown_report += "\n\n" + format_grubbs_retention_disclosure(retained) + "\n"
+        elif residual_warnings:
             markdown_report += "\n\n## Significant residuals retained\n\n" + "\n".join(
                 f"- {name}: {warning}" for name, warning in residual_warnings.items()
             ) + "\n"

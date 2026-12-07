@@ -1201,6 +1201,17 @@ def _isolated_peak_deviation(xs, ys, indices, index):
     return abs(current - np.median([left, current, right])) > 4 * neighbor_steps
 
 
+def _grubbs_retained_records(channel, check):
+    reason = check.get("remaining_residual_warning")
+    if not reason:
+        return []
+    diagnostic = check.get("final_test", check)
+    return [
+        {**record, "channel_name": channel, "n": diagnostic["n"], "excluded": False, "reason": reason}
+        for record in diagnostic["outliers"]
+    ]
+
+
 def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_col, *, refit):
     all_indices = list(range(len(xs)))
 
@@ -2511,6 +2522,8 @@ result_payload = {
     "missing_metadata_records": [],
     "grubbs_outliers": all_grubbs_outliers,
     "grubbs_exclusions": [outlier for outlier in all_grubbs_outliers if outlier.get("excluded")],
+    "grubbs_retained": [record for ch in channel_results for record in
+                        _grubbs_retained_records(ch["channel_name"], ch["grubbs_check"])],
     "grubbs_summary": grubbs_summary,
     "unit_warnings": sorted(set(all_unit_warnings)),
     "channel_results": channel_results,
@@ -2702,7 +2715,8 @@ for exp_ch in expected_channels_full:
     exp_pf = exp_ch["primary_fit"]
     act_pf = act_ch.get("primary_fit") or {}
     fit_fields = {
-        "asymmetric_peak": ("params", "minimum_fitted_value", "smoothing_method", "r2", "rmse", "residual_std", "u_a_value"),
+        "asymmetric_peak": ("params", "minimum_fitted_value", "smoothing_method", "r2", "rmse", "residual_std",
+                            "u_a_value", "primary_param", "primary_param_formatted"),
         "piecewise_spline": ("params", "smoothing_method", "r2", "rmse", "residual_std", "u_a_value"),
         "multi_peak_spectrum": ("params", "peaks", "fit_method", *_DOMINANT_PEAK_FIELDS, "peak_area_basis",
                                 "primary_value_raw", "primary_unit", "u_a_value", "u_c_unit", "rmse"),
@@ -2881,6 +2895,10 @@ for key, expected in (("primary_value_raw", exp_primary_raw), ("u_c_raw", exp_u_
 expected_exclusions = [outlier for outlier in expected_grubbs_outliers if outlier.get("excluded")]
 if compute_res.get("grubbs_exclusions") != expected_exclusions:
     hard_failures.append("Grubbs exclusions differ from independent recomputation")
+expected_retained = [record for ch in expected_channels_full for record in
+                     _grubbs_retained_records(ch["channel_name"], ch["grubbs_check"])]
+if compute_res.get("grubbs_retained") != expected_retained:
+    hard_failures.append("Grubbs retained observations differ from independent recomputation")
 
 # Verify top-level Grubbs outlier summary consistency
 act_outliers = compute_res.get("grubbs_outliers") or []
@@ -2888,6 +2906,8 @@ exp_outlier_keys = sorted((str(o.get("channel_name")), str(o.get("label"))) for 
 act_outlier_keys = sorted((str(o.get("channel_name")), str(o.get("label"))) for o in act_outliers if isinstance(o, dict))
 if exp_outlier_keys != act_outlier_keys:
     hard_failures.append(f"Grubbs outlier mismatch: got {act_outlier_keys}, expected {exp_outlier_keys}")
+elif act_outliers != expected_grubbs_outliers:
+    hard_failures.append("Grubbs outlier statistics or exclusion flags differ from independent recomputation")
 
 # Verify chart annotations (no R²=1.0000 and no generic parameter/value axes)
 for ann in (compute_res.get("plot_annotations") or []):
@@ -3033,8 +3053,10 @@ checks = {
         if exp_indirect_results
         else None
     ),
-    "expected_grubbs_outliers": exp_outlier_keys,
+    # The legacy action list contains only rows that the recomputation actually removed.
+    "expected_grubbs_outliers": sorted((o["channel_name"], o["label"]) for o in expected_exclusions),
     "verified_grubbs_exclusions": expected_exclusions,
+    "verified_grubbs_retained": expected_retained,
     "grubbs_retention": {
         ch["channel_name"]: {key: ch["grubbs_check"][key] for key in _GRUBBS_CAP_FIELDS}
         for ch in expected_channels_full if ch["grubbs_check"].get("remaining_residual_warning")

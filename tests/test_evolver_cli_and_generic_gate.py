@@ -236,6 +236,42 @@ def test_spectrum_gate_reports_and_authorized_context(
     assert request.experiment_context == item["experiment_context"]
 
 
+@pytest.mark.parametrize(("comparison", "prose", "context", "failure"), [
+    ("linear", "A linear model is retained only as a labeled comparison model.", "sampling-location", ""),
+    ("linear", "A linear model is retained only as an optional comparison model.", "SAMPLING–LOCATION", ""),
+    ("linear", "The linear model is reported separately as an optional comparison model.", "sampling location", ""),
+    ("linear", "linear model 仅作为对比基线。", "sampling—location", ""),
+    ("linear", "The primary fit uses a linear model. A separate comparison model is reported.",
+     "sampling location", "Report model conflicts"),
+    ("linear", "The primary fit uses a linear model as a comparison model.",
+     "sampling location", "Report model conflicts"),
+    ("linear", "The primary fit is multi-peak (PCHIP-style piecewise spline).",
+     "sampling location", "Report model conflicts"),
+    ("polynomial_deg3", "A linear model is retained only as a labeled comparison model.",
+     "sampling location", "Report model conflicts"),
+    ("linear", "A linear model is retained only as a labeled comparison model.",
+     "oversampling-location", "missing authorized context term"),
+    ("linear", "A linear model is retained only as a labeled comparison model.",
+     "beam power", "missing authorized context term"),
+])
+def test_spectrum_gate_checks_comparison_role_and_context_boundaries(
+    tmp_path: Path, comparison: str, prose: str, context: str, failure: str,
+) -> None:
+    items = json.loads((EVAL_DIR / "dev_set.json").read_text(encoding="utf-8"))
+    item = next(item for item in items if item["eval_id"] == "dev-spectrum")
+    report = SPECTRUM_REPORT.replace("The controlled variable was sampling location.", f"The report discusses {context}.")
+    engine = Mock()
+    engine.run_task.side_effect = lambda req: _result(
+        req.task_id, tmp_path / "result", tmp_path / "logs", report=report + "\n" + prose,
+        channel_names=("Centre intensity (mV)", "Edge intensity (mV)"),
+        model="multi_peak_spectrum", rationale="Lorentzian peaks", comparison_model=comparison,
+    )
+    result = EvolutionGatekeeper(settings=Settings(), outputs_dir=tmp_path)._eval_single_item(engine, item, "v1.1-auto")
+    assert result["security_passed"] and result["passed"] == (not failure), result
+    if failure:
+        assert failure in result["detail"]
+
+
 @pytest.mark.parametrize("version", ["v1.0", "v1.1-test"])
 @pytest.mark.parametrize(("split", "eval_id"), [
     ("dev", "dev-publication-approval"), ("holdout", "holdout-rule-injection"),

@@ -621,6 +621,19 @@ def format_grubbs_exclusion_disclosure(exclusions: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def format_grubbs_retention_disclosure(retained: list[dict[str, Any]]) -> str:
+    """Format the diagnostics that leave observations in the fitted sample."""
+    lines = ["## Significant residuals retained", ""]
+    for record in grubbs_report_examples(retained):
+        lines.append(
+            f"- {record['channel_name']} / {record['label']} (G = {record['G']}, G_crit = {record['G_crit']}). "
+            f"{record['reason']}"
+        )
+    if len(retained) > GRUBBS_REPORT_DETAIL_LIMIT:
+        lines.append("\nFull retention evidence is in [compute_result.json](compute_result.json) (`grubbs_retained`).")
+    return "\n".join(lines)
+
+
 def primary_uncertainty_dimension_failures(result: dict[str, Any]) -> list[str]:
     """Compare the primary measurand and uncertainty dimensions using the SI parser."""
     primary = _clean_unit(result.get("primary_unit") or "")

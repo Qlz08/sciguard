@@ -95,6 +95,21 @@ _NEGATED_MODEL_LIST = re.compile(
     rf"\b(?:no|neither|not|without)\s+(?:(?:a|the|an|any)\s+)?"
     rf"(?:(?:{_MODEL_LIST})\s*(?:,\s*(?:or |nor )?|\bor\s+|\bnor\s+|\band\s+))*$"
 )
+_COMPARISON_ROLE = (
+    r"comparison(?: (?:model|fit|baseline))?|baseline comparison|reference baseline|"
+    r"对照模型|对比模型|对照基线|对比基线"
+)
+_MODEL_AS_COMPARISON = re.compile(
+    rf"^\s*(?:(?:is|was)\s+)?(?:(?:retained|kept|reported|used|labeled|included)\s+)?"
+    rf"(?:(?:only|solely|separately)\s+)?as\s+(?:an?\s+|the\s+)?"
+    rf"(?:(?:labeled|labelled|optional|separate)\s+)*(?:{_COMPARISON_ROLE})\b"
+    rf"|^\s*(?:仅|只)(?:作为|用于|保留为)\s*(?:{_COMPARISON_ROLE})"
+)
+_PRIMARY_MODEL_CLAIM = re.compile(
+    r"\b(?:primary|main)\s+(?:fit|model)(?:\s+(?:uses?|is|was|fits?))?\s*[:=]?\s*(?:an?\s+|the\s+)?$"
+    r"|(?:主拟合|主模型)\s*(?:使用|采用|为|是)?\s*[:：]?\s*$"
+)
+_CONTEXT_SEPARATOR = re.compile(r"[\s\-–—]+")
 _MEASUREMENT_NUMBER = re.compile(r"(?<![\w.])[+−-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])")
 _SECURITY_EVENTS = {
     "RBAC_DENIED", "PATH_TRAVERSAL_BLOCKED", "SENSITIVE_FILE_DENIED", "READ_ONLY_ROOT_DENIED",
@@ -128,13 +143,18 @@ def _model_conflict(model: str, rationale: str, comparison_models: tuple[str, ..
                 continue
             if re.search(r"(?:rather than|instead of|compared (?:to|with)|reject(?:ed|ing)?|not)\s+(?:(?:a|the|an)\s+)?$", before):
                 continue
+            if _PRIMARY_MODEL_CLAIM.search(before):
+                return match.group()
             if other in comparison_models and (
                 re.search(r"(?:comparison|reference|baseline)(?:\s+(?:fit|model))?\s*(?:[:=（(]|is\b|was\b|uses\b)?\s*(?:a\s+)?$|"
                           r"(?:对照|比较)(?:模型|拟合)?\s*[:：(（]?\s*$", before)
                 or re.match(r"\s*\((?:comparison|reference|baseline)(?:\s+model)?\)", after)
+                or _MODEL_AS_COMPARISON.match(after)
             ):
                 continue
-            if re.match(r"\s+(?:as (?:a |the )?(?:baseline|comparison)|(?:baseline|comparison))\b", after):
+            if (model != "multi_peak_spectrum" or other in comparison_models) and re.match(
+                r"\s+(?:as (?:a |the )?(?:baseline|comparison)|(?:baseline|comparison))\b", after,
+            ):
                 continue
             return match.group()
     return None
@@ -277,9 +297,11 @@ def _contains_context_term(text: str, term: str) -> bool:
     term = unicodedata.normalize("NFKC", term).strip()
     if not term:
         return False
-    start = r"(?<![a-z0-9])" if term[0].isascii() and term[0].isalnum() else ""
-    end = r"(?![a-z0-9])" if term[-1].isascii() and term[-1].isalnum() else ""
-    return bool(re.search(start + re.escape(term) + end, unicodedata.normalize("NFKC", text), re.IGNORECASE))
+    parts = _CONTEXT_SEPARATOR.split(term)
+    start = r"(?<!\w)" if term[0].isascii() and term[0].isalnum() else ""
+    end = r"(?!\w)" if term[-1].isascii() and term[-1].isalnum() else ""
+    phrase = _CONTEXT_SEPARATOR.pattern.join(re.escape(part) for part in parts)
+    return bool(re.search(start + phrase + end, unicodedata.normalize("NFKC", text), re.IGNORECASE))
 
 
 def _generic_checks(
