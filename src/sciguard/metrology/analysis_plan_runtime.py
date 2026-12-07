@@ -36,6 +36,9 @@ from scipy import interpolate, ndimage, optimize, signal, stats
 MISSING_TOKENS = {
     "", "未记录", "缺失", "无", "N/A", "NA", "n/a", "null", "NULL", "None", "NaN", "nan", "--", "-",
 }
+_DOMINANT_PEAK_FIELDS = (
+    "dominant_peak_position", "dominant_peak_fwhm", "dominant_peak_height", "dominant_peak_area", "fwhm_unit",
+)
 
 _UNIT_ATOM_SPECS = {
     "km": (Decimal("1e3"), {"m": 1}, {"m": 1}),
@@ -736,20 +739,33 @@ def _fit_damped_sinusoid(x, y, x_unit, y_unit):
     }
 
 
+def _smooth_local_knots(knots, levels):
+    # Blend each interior level with the line through its neighbors. This preserves
+    # affine data, including on irregular grids, while giving curvature a residual.
+    weight = (knots[1:-1] - knots[:-2]) / (knots[2:] - knots[:-2])
+    neighbor_level = (1 - weight) * levels[:-2] + weight * levels[2:]
+    smooth = levels.copy()
+    smooth[1:-1] = 0.5 * (levels[1:-1] + neighbor_level)
+    return smooth
+
+
+def _sampling_precision(values):
+    return 64 * math.ulp(float(np.max(np.abs(values))))
+
+
 def _fit_asymmetric_peak(x, y, x_unit, y_unit):
     model = "asymmetric_peak"
     knots, group = np.unique(x, return_inverse=True)
     if len(knots) < 9:
         return {"model": model, "status": "insufficient_data", "valid_n": len(x)}
-    # Replace gross isolated deviations before computing residuals. A median filter
-    # applied to every knot suppresses genuine peak tips and biases iterative Grubbs.
     levels = np.bincount(group, weights=y) / np.bincount(group)
-    smooth = ndimage.median_filter(levels, size=3, mode="nearest")
-    neighbor_steps = np.maximum(np.abs(levels[1:-3] - levels[:-4]), np.abs(levels[4:] - levels[3:-1]))
-    threshold = np.maximum(4 * neighbor_steps, 0.01 * np.ptp(levels))
-    isolated = np.abs(levels[2:-2] - smooth[2:-2]) > threshold
-    heights = np.maximum(0, levels)
-    heights[2:-2] = np.maximum(0, np.where(isolated, smooth[2:-2], levels[2:-2]))
+    heights = np.maximum(0, ndimage.median_filter(levels, size=3, mode="nearest"))
+    smoothing_method = "median_3"
+    if np.max(np.abs(y - heights[group])) <= _sampling_precision(y):
+        heights = np.maximum(0, _smooth_local_knots(knots, heights))
+        smoothing_method = "median_3_then_local_linear_blend"
+        if np.max(np.abs(y - heights[group])) <= _sampling_precision(y):
+            return {"model": model, "status": "degenerate_smoothed_peak", "valid_n": len(x)}
     top = int(np.argmax(heights))
     if top in (0, len(knots) - 1) or heights[top] <= 0 or heights[top] <= max(heights[0], heights[-1]):
         return {"model": model, "status": "no_internal_peak", "valid_n": len(x)}
@@ -765,6 +781,11 @@ def _fit_asymmetric_peak(x, y, x_unit, y_unit):
     local_radius = max(0.05 * float(np.ptp(knots)), float(np.partition(distance, 4)[4]))
     local = residuals[distance <= local_radius]
     peak_u_a = float(np.sqrt(np.mean(local ** 2)))
+    rmse = float(np.sqrt(np.mean(residuals ** 2)))
+    u_a_basis = f"Local residual RMSE within {local_radius:.6g} of the peak (n={len(local)})"
+    if np.max(np.abs(local)) <= _sampling_precision(y):
+        peak_u_a = rmse
+        u_a_basis = "Full residual RMSE because local residuals are below numerical resolution"
     fmt = format_value_with_uncertainty(peak_height, peak_u_a, preserve_zero=True)
     peak_unit, unit_warnings = derive_parameter_unit(model, x_unit, y_unit)
     first_x, last_x = float(knots[0]), float(knots[-1])
@@ -776,13 +797,13 @@ def _fit_asymmetric_peak(x, y, x_unit, y_unit):
     return {
         "model": model, "status": "ok", "valid_n": len(x), "r2": r2,
         "residual_std": residual_std, "residual_std_unit": peak_unit,
-        "rmse": float(np.sqrt(np.mean(residuals ** 2))),
+        "rmse": rmse, "smoothing_method": smoothing_method,
         "x_knots": knots.tolist(), "y_knots": heights.tolist(),
         "minimum_fitted_value": float(np.min(heights)),
         "primary_param": peak_height, "primary_param_formatted": fmt["value_formatted"],
         "u_a_value": peak_u_a, "u_a_formatted": fmt["uncertainty_formatted"],
         "u_a_sig_figs": fmt["sig_figs"], "u_a_unit": peak_unit, "unit_warnings": unit_warnings,
-        "u_a_basis": f"Local residual RMSE within {local_radius:.6g} of the peak (n={len(local)})",
+        "u_a_basis": u_a_basis,
         "params": {
             "peak_height": peak_height, "peak_height_unit": peak_unit,
             "peak_x": peak_x, "peak_x_unit": x_unit,
@@ -998,8 +1019,10 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
         y_s = np.array([float(np.mean(by_x[k])) for k in x_s], dtype=float)
         if len(x_s) < 3:
             return {"model": model_name, "status": "insufficient_data", "valid_n": len(x_s), "unit_warnings": []}
-        pchip = interpolate.PchipInterpolator(x_s, y_s)
+        smooth = _smooth_local_knots(x_s, y_s)
+        pchip = interpolate.PchipInterpolator(x_s, smooth)
         y_pred = pchip(x_arr)
+        residuals = y_arr - y_pred
         r2, res_std = _r2_and_res_std(y_arr, y_pred, 2)
         grid = np.linspace(float(x_s[0]), float(x_s[-1]), 200)
         dy_dx = np.abs(pchip.derivative()(grid))
@@ -1010,6 +1033,13 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
         secant_magnitudes = np.abs(np.diff(y_s) / np.diff(x_s))
         mean_sensitivity = float(np.mean(secant_magnitudes))
         sensitivity_sem = float(np.std(secant_magnitudes, ddof=1) / math.sqrt(len(secant_magnitudes)))
+        basis = "Sample SEM of absolute observed adjacent secant slopes"
+        if sensitivity_sem == 0 and np.max(np.abs(residuals)) > _sampling_precision(y_arr):
+            slope_errors = np.diff(y_s - smooth) / np.diff(x_s)
+            sensitivity_sem = float(np.linalg.norm(slope_errors) / len(slope_errors))
+            if sensitivity_sem == 0:
+                sensitivity_sem = float(np.linalg.norm(residuals) / (len(y_arr) * np.ptp(x_s)))
+            basis = "Residual-derived slope uncertainty for equal absolute secant slopes"
         sens_unit, sens_warns = derive_parameter_unit("piecewise_spline", x_unit, y_unit, role="sensitivity")
         fmt = format_value_with_uncertainty(mean_sensitivity, sensitivity_sem)
         return {
@@ -1019,13 +1049,15 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
             "knot_count": len(x_s),
             "r2": r2,
             "residual_std": res_std,
+            "rmse": float(np.sqrt(np.mean(residuals ** 2))),
+            "smoothing_method": "local_linear_blend",
             "min_abs_sensitivity": min_sens,
             "max_abs_sensitivity": max_sens,
             "sensitivity_unit": sens_unit,
             "min_y_x": float(x_s[min_idx]),
             "max_y_x": float(x_s[max_idx]),
             "x_knots": [float(v) for v in x_s],
-            "y_knots": [float(v) for v in y_s],
+            "y_knots": smooth.tolist(),
             "primary_param": mean_sensitivity,
             "primary_param_formatted": fmt["value_formatted"],
             "u_a_value": sensitivity_sem,
@@ -1033,7 +1065,7 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
             "u_a_sig_figs": fmt["sig_figs"],
             "u_a_unit": sens_unit,
             "unit_warnings": sens_warns,
-            "u_a_basis": "Sample SEM of absolute adjacent secant slopes; PCHIP derivative extrema are diagnostics",
+            "u_a_basis": basis,
             "params": {
                 "knot_count": len(x_s),
                 "min_abs_sensitivity": min_sens,
@@ -1102,11 +1134,23 @@ def evaluate_curve(fit_info, grid_x):
         return np.full_like(gx, fit_info["mean"], dtype=float)
     return None
 
-def _grubbs_selection(indices, labels, sample, *, refit):
+_GRUBBS_CAP_FIELDS = ("removal_capped", "removal_cap_limit", "remaining_residual_warning")
+
+
+def _grubbs_removal_limit(model, count):
+    if count <= 30 or model in {"linear", "summary_stats"}:
+        return None
+    # Additional extremes on a peak curve can be real features unresolved by the model.
+    maximum = 1 if model in {"multi_peak_spectrum", "asymmetric_peak"} else 5
+    return min(maximum, max(1, count // 100))
+
+
+def _grubbs_selection(indices, labels, sample, *, refit, removal_limit=None, remaining_warning=None, can_remove=None):
     # Return kept row indices, first/last statistics, and the fitted result from the last pass.
     kept = list(indices)
     exclusions = []
     first_test = None
+    protected_peak = False
     while True:
         values, fit = sample(kept)
         finite = [(i, value) for i, value in zip(kept, values) if math.isfinite(value)]
@@ -1118,9 +1162,14 @@ def _grubbs_selection(indices, labels, sample, *, refit):
             break
         if not refit:
             return kept, test, fit
+        if removal_limit is not None and len(exclusions) >= removal_limit:
+            break
         # Use the observation index rather than dropping every row sharing a record ID.
         outlier = test["outliers"][0]
         position = int(np.argmax(np.abs(np.asarray(values) - np.mean(values))))
+        if can_remove is not None and not can_remove(kept, tested[position]):
+            protected_peak = True
+            break
         kept.remove(tested[position])
         exclusions.append({
             **outlier, "n": test["n"], "excluded": True, "reason": "V3-CL-02: G > G_crit",
@@ -1131,7 +1180,25 @@ def _grubbs_selection(indices, labels, sample, *, refit):
             **first_test, "outliers": exclusions, "final_test": test,
             "note": "V3-CL-02: excluded significant outliers and retested retained observations",
         }
+    if removal_limit is not None and refit:
+        capped = bool(test["outliers"]) and len(exclusions) >= removal_limit
+        warning = remaining_warning if capped else None
+        if protected_peak:
+            warning = "A significant residual remains at a locally supported peak. Retained to preserve the measured peak shape."
+            if not exclusions:
+                first_test["outliers"] = [{**outlier, "excluded": False} for outlier in first_test["outliers"]]
+        first_test.update(removal_capped=capped, removal_cap_limit=removal_limit, remaining_residual_warning=warning)
     return kept, first_test, fit
+
+
+def _isolated_peak_deviation(xs, ys, indices, index):
+    ordered = sorted(indices, key=xs.__getitem__)
+    center = ordered.index(index)
+    if not 2 <= center < len(ordered) - 2:
+        return True
+    far_left, left, current, right, far_right = [ys[i] for i in ordered[center - 2:center + 3]]
+    neighbor_steps = max(abs(left - far_left), abs(far_right - right))
+    return abs(current - np.median([left, current, right])) > 4 * neighbor_steps
 
 
 def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_col, *, refit):
@@ -1152,7 +1219,7 @@ def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_
         check = {
             "grubbs_target": "not_applicable_interpolation", "applicable": False,
             "n": len(xs), "G": None, "G_crit": None, "outliers": [],
-            "note": "Residual Grubbs is not applicable at PCHIP interpolation knots",
+            "note": "Spline residuals are smoothing diagnostics and do not trigger Grubbs exclusions",
         }
         return all_indices, check, fit_on(all_indices)
 
@@ -1192,7 +1259,17 @@ def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_
                 residual = np.zeros_like(residual)
             return residual, fit
 
-        kept, check, fit = _grubbs_selection(all_indices, labels, residuals, refit=refit)
+        warning = (
+            "Significant residuals remain; possible unresolved secondary peaks or peak broadening (e.g. Voigt wings)."
+            if model == "multi_peak_spectrum" else
+            "Significant residuals remain; inspect model adequacy and local measurement structure."
+        )
+        kept, check, fit = _grubbs_selection(
+            all_indices, labels, residuals, refit=refit,
+            removal_limit=_grubbs_removal_limit(model, len(xs)), remaining_warning=warning,
+            can_remove=(lambda indices, index: _isolated_peak_deviation(xs, ys, indices, index))
+            if model == "asymmetric_peak" and len(xs) > 30 else None,
+        )
         target = "regression_residuals"
 
     check = {
@@ -1339,6 +1416,9 @@ def primary_summary_inputs(fit):
         u_a = 1e-6
     return primary, u_a, preserve_zero
 
+"""
+
+_BUNDLE_RUNTIME = r"""
 def _pick_col(headers, aliases):
     for h in headers:
         if h.strip().lower() in aliases:
@@ -1717,6 +1797,9 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
         "unit_conversions": sorted(set(unit_conversions)),
     }
 
+"""
+
+_INDIRECT_RUNTIME = r"""
 def evaluate_explicit_pendulum_length(plan, channel_results):
     length = (plan.get("static_params") or {}).get("L")
     if length is None:
@@ -2323,6 +2406,7 @@ for item in channel_results_full:
         "G_crit": gc.get("G_crit"),
         "outlier_count": len(gc.get("outliers") or []),
         "note": gc.get("note"),
+        **{key: gc[key] for key in _GRUBBS_CAP_FIELDS if key in gc},
     }
     entry = {
         "channel_name": cname,
@@ -2337,6 +2421,7 @@ for item in channel_results_full:
         "grubbs_check": gc,
         "external_ledger_uncertainty": item.get("external_ledger_uncertainty"),
         "linear_baseline": item["linear_baseline"],
+        **{key: pf[key] for key in _DOMINANT_PEAK_FIELDS if key in pf},
     }
     channel_results.append(entry)
     lin_b = item.get("linear_baseline") or {}
@@ -2617,14 +2702,19 @@ for exp_ch in expected_channels_full:
     exp_pf = exp_ch["primary_fit"]
     act_pf = act_ch.get("primary_fit") or {}
     fit_fields = {
-        "asymmetric_peak": ("params", "minimum_fitted_value"),
-        "multi_peak_spectrum": ("params", "peaks", "fit_method", "dominant_peak_position", "peak_area_basis",
+        "asymmetric_peak": ("params", "minimum_fitted_value", "smoothing_method", "r2", "rmse", "residual_std", "u_a_value"),
+        "piecewise_spline": ("params", "smoothing_method", "r2", "rmse", "residual_std", "u_a_value"),
+        "multi_peak_spectrum": ("params", "peaks", "fit_method", *_DOMINANT_PEAK_FIELDS, "peak_area_basis",
                                 "primary_value_raw", "primary_unit", "u_a_value", "u_c_unit", "rmse"),
     }.get(exp_ch["primary_model"])
     if fit_fields:
         for key in (*fit_fields, "residuals", "residual_record_ids"):
             if act_pf.get(key) != exp_pf.get(key):
                 hard_failures.append(f"Channel '{cname}' {exp_ch['primary_model']} {key} differs from independent recomputation")
+    if exp_ch["primary_model"] == "multi_peak_spectrum":
+        for key in _DOMINANT_PEAK_FIELDS:
+            if act_ch.get(key) != exp_pf[key]:
+                hard_failures.append(f"Channel '{cname}' spectral summary {key} differs from independent recomputation")
     if exp_pf.get("status") == "ok":
         if act_pf.get("u_a_unit") != exp_pf.get("u_a_unit"):
             hard_failures.append(f"Channel '{cname}' unit mismatch: got '{act_pf.get('u_a_unit')}', expected '{exp_pf.get('u_a_unit')}'")
@@ -2656,9 +2746,12 @@ for exp_ch in expected_channels_full:
         )
     if act_ch.get("fit_n") != exp_ch["fit_n"]:
         hard_failures.append(f"Channel '{cname}' fit_n differs from independent recomputation")
-    for key in ("sample_size_regime", "critical_value_method", "n", "G", "G_crit", "outliers", "final_test", "group_checks"):
+    for key in ("sample_size_regime", "critical_value_method", "n", "G", "G_crit", "outliers", "final_test", "group_checks", *_GRUBBS_CAP_FIELDS):
         if act_gc.get(key) != exp_gc.get(key):
             hard_failures.append(f"Channel '{cname}' Grubbs {key} differs from independent recomputation")
+    actual_summary = (compute_res.get("grubbs_summary") or {}).get(cname, {})
+    if any(actual_summary.get(key) != exp_gc.get(key) for key in _GRUBBS_CAP_FIELDS):
+        hard_failures.append(f"Channel '{cname}' Grubbs cap summary differs from independent recomputation")
 
 # Independent verification of static & repeat bundle nodes
 if exp_bundle_nodes is not None:
@@ -2942,11 +3035,24 @@ checks = {
     ),
     "expected_grubbs_outliers": exp_outlier_keys,
     "verified_grubbs_exclusions": expected_exclusions,
+    "grubbs_retention": {
+        ch["channel_name"]: {key: ch["grubbs_check"][key] for key in _GRUBBS_CAP_FIELDS}
+        for ch in expected_channels_full if ch["grubbs_check"].get("remaining_residual_warning")
+    },
     "plot_exists": plot_path.exists(),
     "glyph_warnings": compute_res.get("glyph_warnings", []),
 }
 print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": checks}, ensure_ascii=False))
 """
+
+
+def _math_runtime_for(plan: AnalysisPlan) -> str:
+    runtime = _SHARED_MATH_HELPERS + _INDIRECT_RUNTIME
+    if plan.dataset_bundle is not None:
+        runtime += _BUNDLE_RUNTIME
+    if any("multi_peak_spectrum" in (c.primary_model, c.comparison_model) for c in plan.channel_plans):
+        runtime += SPECTRUM_RUNTIME
+    return runtime
 
 
 def build_analysis_plan_compute_script(
@@ -2966,7 +3072,7 @@ def build_analysis_plan_compute_script(
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
         .replace("__DYNAMIC_SPEC_STR__", json.dumps(json.dumps(dynamic_spec or {}, ensure_ascii=False)))
     )
-    return _SHARED_MATH_HELPERS + SPECTRUM_RUNTIME + body
+    return _math_runtime_for(plan) + body
 
 
 def build_analysis_plan_audit_script(
@@ -2985,4 +3091,4 @@ def build_analysis_plan_audit_script(
         .replace("__EXPECTED_VERSION__", json.dumps(str(expected_version).lstrip("vV")))
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
     )
-    return inspect.getsource(secrets) + _SHARED_MATH_HELPERS + SPECTRUM_RUNTIME + body
+    return inspect.getsource(secrets) + _math_runtime_for(plan) + body

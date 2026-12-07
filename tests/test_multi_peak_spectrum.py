@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from sciguard.agents.modeling_planner import ModelingPlannerAgent, validate_analysis_plan
+from sciguard.agents.report_agent import ReportAgent
 from sciguard.kernel.config import PROJECT_ROOT, Settings
 from sciguard.kernel.engine import SciGuardEngine
 from sciguard.kernel.llm_client import LLMCallRecord
@@ -84,8 +85,9 @@ def test_multichannel_lorentzian_fit_and_independent_audit_in_docker(
         signal = _lorentzian_mix(x)
         baseline = 1 + 0.004 * (x - 675)
         noise = 0.018 * math.cos(i * 1.8)
-        spike = {501: 9.0, 140: 0.9}.get(i, 0)
-        rows.append([x, baseline + signal + noise + spike,
+        weak_peak = 0.47 * math.exp(-((x - 825) / 0.7) ** 2)
+        spike = 9.0 if i == 501 else 0.0
+        rows.append([x, baseline + signal + noise + spike + weak_peak,
                      2 * baseline + 0.8 * signal - noise, f"R{i}"])
     random.Random(13).shuffle(rows)
     _write_rows(dataset, ["Raman shift (cm-1)", *names, "record_id"], rows)
@@ -139,6 +141,13 @@ with patch.object(optimize, "curve_fit", side_effect=fail_joint):
         assert fit["residual_record_ids"] == [row[-1] for row in rows]
         assert fit["u_a_value"] == fit["peaks"][0]["peak_position_stderr"] > 0
         assert len(fit["peaks"]) == 3
+        dominant = fit["peaks"][0]
+        for field in ("peak_position", "peak_height", "peak_area", "fwhm"):
+            assert fit[f"dominant_{field if field.startswith('peak_') else 'peak_fwhm'}"] == dominant[field]
+        assert channel["dominant_peak_fwhm"] == dominant["fwhm"] and channel["fwhm_unit"] == "cm-1"
+        assert channel["dominant_peak_position"] == dominant["peak_position"]
+        assert channel["dominant_peak_height"] == dominant["peak_height"]
+        assert channel["dominant_peak_area"] == dominant["peak_area"]
         for observed, (center, height, width) in zip(fit["peaks"], PEAKS):
             assert observed["peak_position"] == pytest.approx(center, abs=0.06)
             assert observed["peak_position_unit"] == observed["fwhm_unit"] == "cm-1"
@@ -154,12 +163,18 @@ with patch.object(optimize, "curve_fit", side_effect=fail_joint):
         with capsys.disabled():
             print(channel["channel_name"], [(p["peak_position"], p["fwhm"]) for p in fit["peaks"]], fit["r2"])
     check = result["channel_results"][0]["grubbs_check"]
-    assert [outlier["label"] for outlier in check["outliers"]] == ["R501", "R140"]
-    assert [outlier["n"] for outlier in check["outliers"]] == [n, n - 1]
+    assert [outlier["label"] for outlier in check["outliers"]] == ["R501"]
+    assert [outlier["n"] for outlier in check["outliers"]] == [n]
     assert all(outlier["G"] > outlier["G_crit"] and outlier["excluded"] for outlier in check["outliers"])
-    assert check["final_test"]["n"] == n - 2 and not check["final_test"]["outliers"]
-    assert [c["fit_n"] for c in result["channel_results"]] == [n - 2, n]
-    assert [c["primary_fit"]["valid_n"] for c in result["channel_results"]] == [n - 2, n]
+    assert check["final_test"]["n"] == n - 1
+    [remaining] = check["final_test"]["outliers"]
+    assert remaining["G"] > remaining["G_crit"]
+    assert min(abs(row[0] - 825) for row in rows if row[-1] == remaining["label"]) < 1
+    summary = result["grubbs_summary"]["Centre (mV)"]
+    assert summary["removal_capped"] and summary["removal_cap_limit"] == 1
+    assert "secondary peaks" in summary["remaining_residual_warning"]
+    assert [c["fit_n"] for c in result["channel_results"]] == [n - 1, n]
+    assert [c["primary_fit"]["valid_n"] for c in result["channel_results"]] == [n - 1, n]
     assert result["grubbs_exclusions"] == check["outliers"]
     assert len(result["plot_annotations"]) == 2
     assert all(a["residual_subplot"] and a["residual_plot_file"] == "fit_residuals.png"
@@ -182,10 +197,14 @@ with patch.object(optimize, "curve_fit", side_effect=fail_joint):
     assert verified["checks"]["expected_primary_formatted"] == result["primary_value_formatted"]
     assert verified["checks"]["verified_grubbs_exclusions"] == result["grubbs_exclusions"]
     result["channel_results"][0]["primary_fit"]["peaks"][0]["fwhm_unit"] = "mV"
+    result["channel_results"][0]["dominant_peak_fwhm"] = 999
+    summary["removal_capped"] = False
     result["grubbs_exclusions"] = []
     result_path.write_text(json.dumps(result), encoding="utf-8")
     failures = audit_result()["hard_failures"]
     assert any("multi_peak_spectrum peaks differs" in failure for failure in failures)
+    assert any("spectral summary dominant_peak_fwhm" in failure for failure in failures)
+    assert any("Grubbs cap summary" in failure for failure in failures)
     assert "Grubbs exclusions differ from independent recomputation" in failures
 
 
@@ -209,6 +228,9 @@ def test_rev_one_spectrum_engine_audits_exclusions_without_rework(tmp_path: Path
         if step == SopStep.SOP_04_REPORT_DRAFT:
             payload = json.loads(kwargs["user_prompt"])
             compute = payload["compute_result"]
+            for channel in compute["channel_results"]:
+                assert {"dominant_peak_position", "dominant_peak_fwhm", "dominant_peak_height",
+                        "dominant_peak_area", "fwhm_unit"} <= channel.keys()
             response = {"markdown_report": (
                 "# Raman spectrum\n\n"
                 f"[V3-CL-05] {compute['primary_value_formatted']} ± {compute['u_c_formatted']} {compute['primary_unit']}\n\n"
@@ -244,3 +266,45 @@ def test_rev_one_spectrum_engine_audits_exclusions_without_rework(tmp_path: Path
     [exclusion] = exclusions
     report = (Path(result.output_dir) / "report_draft.md").read_text(encoding="utf-8")
     assert f"{outlier_id} | {exclusion['n']} | {exclusion['G']} | {exclusion['G_crit']} | V3-CL-02" in report
+
+
+def test_report_prompt_compacts_grubbs_evidence_without_rewriting_artifact(tmp_path: Path) -> None:
+    exclusions = [
+        {"channel_name": f"Channel {i % 2}", "label": f"REC-{i:03}", "G": 5 + i,
+         "G_crit": 4.1, "n": 1000 - i, "excluded": True, "reason": "V3-CL-02: G > G_crit"}
+        for i in range(60)
+    ]
+    compute = {
+        "grubbs_outliers": exclusions, "grubbs_exclusions": exclusions,
+        "grubbs_summary": {"Channel 0": {"removal_capped": True, "removal_cap_limit": 5}},
+        "channel_results": [{"grubbs_check": {"outliers": exclusions, "final_test": {"outliers": exclusions}},
+                             "primary_fit": {"residuals": [0.123] * 1000}}],
+    }
+    artifact = tmp_path / "compute_result.json"
+    raw = json.dumps(compute).encode()
+    artifact.write_bytes(raw)
+    gateway = Mock()
+    gateway.read_text_file.side_effect = ["{}", artifact.read_text(encoding="utf-8")]
+
+    def write_report(*, file_path, content, **_kwargs):
+        file_path.write_text(content, encoding="utf-8")
+        return file_path
+
+    gateway.write_text_file.side_effect = write_report
+    llm = Mock()
+    llm.chat_json.return_value = ({"markdown_report": "# Fixture"}, LLMCallRecord(model="offline"))
+    request = TaskRequest(title="Fixture", experiment_type="generic_physics", dataset_path="fixture.csv",
+                          experiment_date="2026-10-15", instrument_metadata_policy=POLICY)
+    report = ReportAgent(gateway, llm).run(
+        request, Mock(generation=1, revision=1), Mock(), Mock(artifact_path="rule.json"),
+        Mock(artifact_path=artifact, sha256="a" * 64, known_limitations=[]), output_dir=tmp_path,
+    )
+    prompt = llm.chat_json.call_args.kwargs["user_prompt"]
+    evidence = json.loads(prompt)["compute_result"]["grubbs_evidence"]
+    assert evidence["total_outliers"] == 60
+    assert evidence["channels"]["Channel 0"]["excluded_count"] == 30
+    assert evidence["channels"]["Channel 0"]["removal_capped"]
+    assert [entry["label"] for entry in evidence["top_by_absolute_G"]] == [f"REC-{i:03}" for i in range(59, 54, -1)]
+    assert "REC-000" not in prompt and "residuals\"" not in prompt
+    assert "compute_result.json" in Path(report.artifact_path).read_text(encoding="utf-8")
+    assert artifact.read_bytes() == raw

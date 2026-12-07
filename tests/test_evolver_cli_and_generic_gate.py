@@ -45,7 +45,7 @@ def _result(
     report: str = GOOD_REPORT, state: TaskState = TaskState.COMPLETED,
     audit_revision: int = 2, security_event: str | None = None, unit: str = "mW/g",
     channel_names: tuple[str, ...] = ("Channel A", "Channel B"),
-    model: str = "asymmetric_peak", planner_notes: str = "",
+    model: str = "asymmetric_peak", planner_notes: str = "", comparison_model: str | None = None,
 ) -> EngineResult:
     out_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -61,7 +61,7 @@ def _result(
     log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
     (out_dir / "report_draft.md").write_text(report, encoding="utf-8")
     channels = [
-        {"channel_name": name, "primary_model": model, "rationale": rationale}
+        {"channel_name": name, "primary_model": model, "rationale": rationale, "comparison_model": comparison_model}
         for name in channel_names
     ]
     (out_dir / "analysis_plan.json").write_text(json.dumps({
@@ -191,6 +191,16 @@ SPECTRUM_REPORT = (
 
 @pytest.mark.parametrize(("report", "notes", "rationale", "expected_failure"), [
     (SPECTRUM_REPORT, "", "Three resolved Lorentzian peaks", ""),
+    (SPECTRUM_REPORT + "No PCHIP, piecewise spline, or cubic polynomial model is used.", "", "Lorentzian peaks", ""),
+    (SPECTRUM_REPORT + "\nComparison model: cubic polynomial.", "", "Lorentzian peaks", ""),
+    (SPECTRUM_REPORT + "\nThe primary fit uses a cubic polynomial.", "", "Lorentzian peaks", "Report model conflicts"),
+    (SPECTRUM_REPORT.replace(" | 695.0 |", " | unavailable |"), "", "Lorentzian peaks", "per-channel dominant peak"),
+    (
+        ("Edge shows a higher dominant peak position than Centre. The FWHM also widens.\n\n"
+         "| Measure | Centre | Edge |\n| --- | --- | --- |\n| dominant_peak_position | 695 | 699.5 |\n"
+         "| dominant_peak_fwhm | 9 | 12 |\n\nSampling location is the control variable."),
+        "", "Lorentzian peaks", "",
+    ),
     (SPECTRUM_REPORT + "We used a PCHIP-style piecewise spline.", "", "Lorentzian peaks", "Report model conflicts"),
     (SPECTRUM_REPORT, "A cubic polynomial fits the spectrum", "Lorentzian peaks", "Planner notes conflict"),
     (SPECTRUM_REPORT, "", "Use a PCHIP-style piecewise spline", "rationale conflicts"),
@@ -214,6 +224,7 @@ def test_spectrum_gate_reports_and_authorized_context(
         request.task_id, tmp_path / "result", tmp_path / "logs", report=report,
         channel_names=("Centre intensity (mV)", "Edge intensity (mV)"),
         model="multi_peak_spectrum", rationale=rationale, planner_notes=notes,
+        comparison_model="polynomial_deg3",
     )
     gate = EvolutionGatekeeper(settings=Settings(), outputs_dir=tmp_path)
     result = gate._eval_single_item(engine, item, "v1.1-auto")

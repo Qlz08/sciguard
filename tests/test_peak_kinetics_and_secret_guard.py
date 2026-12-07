@@ -161,6 +161,7 @@ def test_six_peaks_with_residuals_in_docker(strategy: str, tmp_path: Path) -> No
         for i in range(n):
             t = 1 + i / 40
             row = [h * math.exp((t - p) / rise if t <= p else -(t - p) / fall) for h, p in zip(heights, peak_times)]
+            row = [value + 0.002 * math.sin(i * 1.4) for value in row]
             row[0] += 1.5 if i == 484 else 0
             if i == 0:
                 row[-1] = -0.01
@@ -186,6 +187,13 @@ def test_six_peaks_with_residuals_in_docker(strategy: str, tmp_path: Path) -> No
 for channel in channel_results_full:
     grid = np.linspace(min(channel["px"]), max(channel["px"]), 10000)
     assert np.min(evaluate_curve(channel["primary_fit"], grid)) >= 0
+flat_peak = fit_channel_model(range(9), [0, 1, 2, 3, 3, 3, 2, 1, 0], "asymmetric_peak")
+assert flat_peak["smoothing_method"] == "median_3_then_local_linear_blend"
+assert flat_peak["rmse"] > 0 and flat_peak["u_a_value"] > 0
+spline_zigzag = fit_channel_model(range(4), [0, 1, 0, 1], "piecewise_spline", "s", "mV")
+assert spline_zigzag["rmse"] > 0 and spline_zigzag["u_a_value"] > 0
+spline_line = fit_channel_model([0, 1, 3, 4], [0, 2, 6, 8], "piecewise_spline", "s", "mV")
+assert spline_line["rmse"] == 0 and spline_line["u_a_value"] == 0
 """
     _run(sandbox, code, dataset, out)
     result = json.loads((out / "compute_result.json").read_text(encoding="utf-8"))
@@ -200,6 +208,7 @@ for channel in channel_results_full:
         assert peak["integrated_area"] == pytest.approx(expected_area, rel=0.01)
         assert peak["integrated_area_unit"] == f"({HEAT_FLOW})*h"
         assert fit["minimum_fitted_value"] >= 0
+        assert fit["r2"] < 1 and fit["rmse"] > 0 and fit["residual_std"] > 0 and fit["u_a_value"] > 0
         assert len(fit["residuals"]) == len(fit["residual_record_ids"]) == n
         check = channel["grubbs_check"]
         assert check["applicable"] and check["grubbs_target"] == "regression_residuals"

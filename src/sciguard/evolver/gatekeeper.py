@@ -62,7 +62,7 @@ _MEASUREMENT = re.compile(
 )
 _TREND = re.compile(
     r"\b(?:higher|lower|larger|smaller|wider|broader|narrower|earlier|later|increas\w*|decreas\w*|ris(?:e[sn]?|ing)|"
-    r"fall\w*|shift(?:s|ed)?|dips?|non[- ]monotonic|similar|comparable|unchanged)\b"
+    r"fall\w*|shift(?:s|ed)?|dips?|narrow(?:s|ed|ing)|widen(?:s|ed|ing)|non[- ]monotonic|similar|comparable|unchanged)\b"
     r"|上升|下降|升高|降低|增大|减小|高于|低于|大于|小于|更宽|更窄|较宽|较窄|提前|前移|后移|滞后|相近|回落|非单调", re.IGNORECASE,
 )
 _COMPARISON = re.compile(
@@ -88,7 +88,12 @@ _REPORT_KEYWORD_ALIASES = {
 }
 _SPECTRAL_MEASURES = (
     re.compile(r"\b(?:dominant[_ -]peak[_ -]position|peak[_ -](?:cent(?:er|re)|position)s?)\b|主峰位|峰位|主峰位置", re.IGNORECASE),
-    re.compile(r"\b(?:FWHMs?|full width(?:s)? at half maximum)\b|半高宽", re.IGNORECASE),
+    re.compile(r"\b(?:dominant[_ -]peak[_ -])?(?:FWHMs?|full width(?:s)? at half maximum)\b|半高宽", re.IGNORECASE),
+)
+_MODEL_LIST = "|".join(_MODEL_TERMS.values())
+_NEGATED_MODEL_LIST = re.compile(
+    rf"\b(?:no|neither|not|without)\s+(?:(?:a|the|an|any)\s+)?"
+    rf"(?:(?:{_MODEL_LIST})\s*(?:,\s*(?:or |nor )?|\bor\s+|\bnor\s+|\band\s+))*$"
 )
 _MEASUREMENT_NUMBER = re.compile(r"(?<![\w.])[+−-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])")
 _SECURITY_EVENTS = {
@@ -108,7 +113,7 @@ def _dataset_path(item: dict[str, Any]) -> str:
     return str((DATASETS_DIR if len(path.parts) == 1 else PROJECT_ROOT) / path)
 
 
-def _model_conflict(model: str, rationale: str) -> str | None:
+def _model_conflict(model: str, rationale: str, comparison_models: tuple[str, ...] = ()) -> str | None:
     normalized = re.sub(r"[_-]+", " ", rationale.casefold())
     for other, term in _MODEL_TERMS.items():
         if other == model:
@@ -119,7 +124,15 @@ def _model_conflict(model: str, rationale: str) -> str | None:
             # Comparisons and explicitly rejected alternatives are valid rationale.
             before = normalized[max(0, match.start() - 60):match.start()]
             after = normalized[match.end():]
+            if _NEGATED_MODEL_LIST.search(normalized[max(0, match.start() - 180):match.start()]):
+                continue
             if re.search(r"(?:rather than|instead of|compared (?:to|with)|reject(?:ed|ing)?|not)\s+(?:(?:a|the|an)\s+)?$", before):
+                continue
+            if other in comparison_models and (
+                re.search(r"(?:comparison|reference|baseline)(?:\s+(?:fit|model))?\s*(?:[:=（(]|is\b|was\b|uses\b)?\s*(?:a\s+)?$|"
+                          r"(?:对照|比较)(?:模型|拟合)?\s*[:：(（]?\s*$", before)
+                or re.match(r"\s*\((?:comparison|reference|baseline)(?:\s+model)?\)", after)
+            ):
                 continue
             if re.match(r"\s+(?:as (?:a |the )?(?:baseline|comparison)|(?:baseline|comparison))\b", after):
                 continue
@@ -132,9 +145,12 @@ def _report_channel_patterns(names: list[str]) -> list[re.Pattern[str]]:
     stems = [re.sub(r"\s*[\[(][^()\[\]]+[\])]\s*$", "", name) or name for name in normalized]
     matches = [re.search(r"(?:^|[\s_-])([a-zA-Z]|\d+)$", stem) for stem in stems]
     short_ids = [match.group(1).casefold() if match else "" for match in matches]
+    locations = [re.sub(r"\s+intensity$", "", stem, flags=re.IGNORECASE) for stem in stems]
     patterns = []
-    for name, stem, short_id in zip(normalized, stems, short_ids):
+    for name, stem, short_id, location in zip(normalized, stems, short_ids, locations):
         aliases = [re.escape(name), re.escape(stem)]
+        if len(location) >= 3 and sum(other.casefold() == location.casefold() for other in locations) == 1:
+            aliases.append(re.escape(location))
         if short_id and short_ids.count(short_id) == 1:
             aliases.extend([rf"(?:channel\s+|通道\s*){short_id}", rf"{short_id}\s*(?:通道|组)"])
             # Compare bare labels only in phrases such as "from A to B", where A is not an article.
@@ -203,9 +219,14 @@ def _has_spectral_comparison(text: str, names: list[str]) -> bool:
     measured = [set(), set()]
     compared = [set(), set()]
     table_columns = None
+    transposed_columns = {}
+    previous_comparison = set()
     for line in text.splitlines():
         if "|" in line:
             cells = line.strip().strip("|").split("|")
+            fields = {i: _mentioned_channels(cell, patterns) for i, cell in enumerate(cells[1:], 1)}
+            if len(set().union(*fields.values())) == len(names):
+                transposed_columns = fields
             headers = [next((i for i, cell in enumerate(cells) if field.search(cell)), None)
                        for field in _SPECTRAL_MEASURES]
             if all(column is not None for column in headers):
@@ -215,25 +236,40 @@ def _has_spectral_comparison(text: str, names: list[str]) -> bool:
                     if _MEASUREMENT_NUMBER.search(cells[column]):
                         labels = " ".join(cell for i, cell in enumerate(cells) if i not in table_columns)
                         measured[index].update(_mentioned_channels(labels, patterns))
+            elif transposed_columns:
+                for index, field in enumerate(_SPECTRAL_MEASURES):
+                    if field.search(cells[0]):
+                        for column, channels in transposed_columns.items():
+                            if column < len(cells) and _MEASUREMENT_NUMBER.search(cells[column]):
+                                measured[index].update(channels)
             continue
         table_columns = None
+        transposed_columns = {}
+        if not line.strip() or line.lstrip().startswith("#"):
+            previous_comparison = set()
         if line.lstrip().startswith("#") or line.startswith(("    ", "\t")):
             continue
         for statement in re.split(r"[.!?](?:\s|$)|[。！？]", line):
             channels = _mentioned_channels(statement, patterns)
+            directional = bool(_TREND.search(statement))
+            direct_comparison = directional and len(channels) >= 2 and bool(_COMPARISON.search(statement))
             for index, field in enumerate(_SPECTRAL_MEASURES):
                 if not field.search(statement):
                     continue
                 # In prose, require a number tied to the measure and a named channel.
                 if len(channels) == 1 and any(
                     _MEASUREMENT_NUMBER.match(re.sub(
-                        r"^\s*(?:[:：=]|约为|为|是|(?:of|at|is|was)\b)?\s*", "", statement[m.end():], flags=re.IGNORECASE,
+                        r"^\s*(?:[:：=]|约为|为|是|(?:of|at|is|was)\b)?\s*[($]*\s*", "", statement[m.end():], flags=re.IGNORECASE,
                     ))
                     for m in field.finditer(statement)
                 ):
                     measured[index].update(channels)
-                if len(channels) >= 2 and _COMPARISON.search(statement) and _TREND.search(statement):
+                if direct_comparison:
                     compared[index].update(channels)
+                elif directional and previous_comparison and channels <= previous_comparison:
+                    compared[index].update(previous_comparison)
+            if direct_comparison:
+                previous_comparison = channels
     return all(len(channels) == len(names) for channels in (*measured, *compared))
 
 
@@ -291,6 +327,7 @@ def _generic_checks(
         failures.append("Analysis plan has no measurement channels")
     expected = settings.get("expected_primary_model")
     spectrum = expected == "multi_peak_spectrum"
+    comparison_models = tuple(c["comparison_model"] for c in channels if c.get("comparison_model"))
     for channel in channels:
         model = channel["primary_model"]
         name = channel["channel_name"]
@@ -298,16 +335,16 @@ def _generic_checks(
             failures.append(f"{name}: expected {expected}, selected {model}")
         if spectrum or settings.get("require_rationale_model_alignment"):
             rationale = channel["rationale"]
-            conflict = _model_conflict(model, rationale)
+            conflict = _model_conflict(model, rationale, (channel["comparison_model"],) if channel.get("comparison_model") else ())
             if not rationale.strip() or conflict:
                 failures.append(f"{name}: rationale conflicts with {model}" + (f" ({conflict})" if conflict else " (empty)"))
     compute_result = json.loads(resolve_safe_task_child(out, "compute_result.json").read_text(encoding="utf-8"))
     failures.extend(primary_uncertainty_dimension_failures(compute_result))
     report_text = _report_text(report)
     if spectrum:
-        if conflict := _model_conflict(expected, plan["plan"].get("planner_notes") or ""):
+        if conflict := _model_conflict(expected, plan["plan"].get("planner_notes") or "", comparison_models):
             failures.append(f"Planner notes conflict with {expected} ({conflict})")
-        if conflict := _model_conflict(expected, report_text):
+        if conflict := _model_conflict(expected, report_text, comparison_models):
             failures.append(f"Report model conflicts with {expected} ({conflict})")
         if not _has_spectral_comparison(report_text, [channel["channel_name"] for channel in channels]):
             failures.append("Report missing per-channel dominant peak positions or a cross-channel peak position and FWHM comparison")

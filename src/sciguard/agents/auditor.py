@@ -766,7 +766,9 @@ class AuditorAgent(BaseAgent):
             llm_input["grubbs_evidence_policy"] = (
                 "independent_verify.checks.verified_grubbs_exclusions identifies observations excluded during recomputation. "
                 "Use the verified refit values. A true report_grubbs_disclosure_verified confirms that the full report "
-                "contains the exact exclusion table, even if the table is beyond the report excerpt."
+                "contains the exact exclusion disclosure, even if it is beyond the report excerpt. "
+                "The verified grubbs_retention entries explain why remaining significant residuals were retained. "
+                "A retained diagnostic is consistent with the verified refit."
             )
         llm_resp, llm_rec = self.llm.chat_json(
             system_prompt=self.system_prompt(),

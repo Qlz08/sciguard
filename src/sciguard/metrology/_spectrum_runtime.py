@@ -148,6 +148,8 @@ def _fit_multi_peak_spectrum(x, y, x_unit, y_unit):
         "model": model, "status": "ok", "valid_n": len(x), "r2": r2,
         "fit_method": method, "peaks": peaks, "peak_area_basis": "Full baseline-subtracted Lorentzian component",
         "dominant_peak_position": primary, "primary_param": primary, "primary_value_raw": primary,
+        "dominant_peak_fwhm": dominant["fwhm"], "fwhm_unit": dominant["fwhm_unit"],
+        "dominant_peak_height": dominant["peak_height"], "dominant_peak_area": dominant["peak_area"],
         "primary_unit": position_unit, "u_c_unit": position_unit,
         "primary_param_formatted": fmt["value_formatted"], "u_a_value": u_a,
         "u_a_formatted": fmt["uncertainty_formatted"], "u_a_sig_figs": fmt["sig_figs"],

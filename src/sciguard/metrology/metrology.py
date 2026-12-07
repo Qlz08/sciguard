@@ -591,6 +591,15 @@ def compute_ols_slope_u_b(
     return u_b_slope, basis
 
 
+GRUBBS_REPORT_DETAIL_LIMIT = 10
+
+
+def grubbs_report_examples(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(records) <= GRUBBS_REPORT_DETAIL_LIMIT:
+        return records
+    return sorted(records, key=lambda record: -abs(float(record.get("G") or 0)))[:5]
+
+
 def format_grubbs_exclusion_disclosure(exclusions: list[dict[str, Any]]) -> str:
     """Render the V3-CL-02 evidence table shared by reporting and audit."""
     lines = [
@@ -601,10 +610,14 @@ def format_grubbs_exclusion_disclosure(exclusions: list[dict[str, Any]]) -> str:
         "| Channel | Record ID | n | G | G_crit | Reason |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
-    for exclusion in exclusions:
+    examples = grubbs_report_examples(exclusions)
+    for exclusion in examples:
         cells = [str(exclusion[key]).replace("|", r"\|").replace("\n", " ").replace("\r", " ")
                  for key in ("channel_name", "label", "n", "G", "G_crit", "reason")]
         lines.append("| " + " | ".join(cells) + " |")
+    if len(examples) < len(exclusions):
+        lines.extend(["", (f"Showing {len(examples)} of {len(exclusions)} exclusions by absolute G. "
+                           "Full records are in [compute_result.json](compute_result.json) (`grubbs_exclusions`).")])
     return "\n".join(lines)
 
 

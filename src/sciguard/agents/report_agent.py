@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,11 @@ from ..kernel.schemas import (
     validate_experiment_semantics,
 )
 from ..kernel.state_machine import TaskStateMachine
-from ..metrology.metrology import format_grubbs_exclusion_disclosure
+from ..metrology.metrology import (
+    GRUBBS_REPORT_DETAIL_LIMIT,
+    format_grubbs_exclusion_disclosure,
+    grubbs_report_examples,
+)
 from ..tools.report_tools import report_read_upstream, report_write_draft
 from .base import EXPERIMENT_SEMANTICS_POLICY, BaseAgent
 
@@ -35,6 +40,39 @@ _CONTRADICTORY_DEVICE_RE = re.compile(
     r"未检测到\s*`?device_id`?\s*为空|device_id\s*无缺失|所有(?:记录|样本)均(?:包含|具有)\s*`?device_id`?",
     re.IGNORECASE,
 )
+
+
+def _summarize_compute_for_report(compute: dict[str, Any]) -> dict[str, Any]:
+    outliers = compute.get("grubbs_outliers") or compute.get("grubbs_exclusions") or []
+    summarize = len(outliers) > GRUBBS_REPORT_DETAIL_LIMIT
+
+    def compact(value):
+        if isinstance(value, list):
+            return [compact(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        omitted = {"residuals", "residual_record_ids"}
+        if summarize:
+            omitted.update({"outliers", "grubbs_outliers", "grubbs_exclusions"})
+        result = {key: compact(item) for key, item in value.items() if key not in omitted}
+        if summarize and "outliers" in value:
+            result["outlier_count"] = len(value["outliers"] or [])
+        return result
+
+    prompt = compact(compute)
+    if summarize:
+        counts = Counter(record["channel_name"] for record in (compute.get("grubbs_exclusions") or []))
+        by_channel = compute.get("grubbs_summary") or {}
+        prompt["grubbs_evidence"] = {
+            "artifact": "compute_result.json#grubbs_outliers",
+            "total_outliers": len(outliers),
+            "channels": {name: {"excluded_count": counts[name], **{
+                key: by_channel.get(name, {}).get(key) for key in
+                ("removal_capped", "removal_cap_limit", "remaining_residual_warning")
+            }} for name in dict.fromkeys([*by_channel, *counts])},
+            "top_by_absolute_G": grubbs_report_examples(outliers),
+        }
+    return prompt
 
 
 class ReportAgent(BaseAgent):
@@ -125,6 +163,8 @@ class ReportAgent(BaseAgent):
             gc_val = f"{float(gc['G_crit']):.4f}" if gc.get("G_crit") is not None else "N/A"
             outliers = gc.get("outliers") or []
             out_txt = ", ".join(f"{o.get('label')} (G={o.get('G')})" for o in outliers) if outliers else "无"
+            if not outliers and gc.get("outlier_count"):
+                out_txt = f"{gc['outlier_count']} 条，见 compute_result.json"
             lines.append(
                 f"| `{cr['channel_name']}` | `{tgt}` | {n_val} | {g_val} | {gc_val} | {out_txt} | {gc.get('note', '')} |"
             )
@@ -379,11 +419,26 @@ class ReportAgent(BaseAgent):
         if request.experiment_type == "generic_physics":
             mandatory_disclosures.append("Mode: Generic Physics (Statistical & Integrity Audit)")
         exclusions = compute_data.get("grubbs_exclusions") or []
+        prompt_compute = _summarize_compute_for_report(compute_data)
         if exclusions:
             mandatory_disclosures.append(
                 "V3-CL-02: Grubbs exclusions were applied before recomputing the reported results. "
-                "Use grubbs_exclusions as the authoritative records and disclose the channel, record ID, G, G_crit, and reason. "
                 "Use each channel's fit_n as the final fitted sample size."
+            )
+            mandatory_disclosures.append(
+                "Summarize exclusions using grubbs_evidence and cite its artifact for the complete records."
+                if "grubbs_evidence" in prompt_compute else
+                "Disclose the channel, record ID, G, G_crit, and reason from grubbs_exclusions."
+            )
+        residual_warnings = {name: check["remaining_residual_warning"] for name, check in
+                             (compute_data.get("grubbs_summary") or {}).items() if check.get("remaining_residual_warning")}
+        if residual_warnings:
+            mandatory_disclosures.append("Report each remaining_residual_warning. The verified fit retains those observations.")
+        if any(channel.get("primary_model") == "multi_peak_spectrum" for channel in compute_data.get("channel_results", [])):
+            mandatory_disclosures.append(
+                "For each multi_peak_spectrum channel, report dominant_peak_position, dominant_peak_fwhm, fwhm_unit, "
+                "dominant_peak_height, and dominant_peak_area from its channel summary. Explicitly compare the dominant "
+                "peak positions and FWHM across named channels. Label optional comparison models separately."
             )
 
         explicit_title = (
@@ -427,7 +482,7 @@ class ReportAgent(BaseAgent):
             "mandatory_disclosures": mandatory_disclosures,
             "mandatory_v3_cl_05_verbatim": mandatory_v3_cl_05_verbatim,
             "rule_summary": compact_rule,
-            "compute_result": compute_data,
+            "compute_result": prompt_compute,
             "rework_order": rework_order.model_dump(mode="json") if rework_order else None,
         }
 
@@ -490,7 +545,7 @@ class ReportAgent(BaseAgent):
                 or missing_grubbs_targets
                 or ("Grubbs 异常值检验明细" not in markdown_report)
             ):
-                markdown_report += self._build_verified_channel_ua_appendix(compute_data)
+                markdown_report += self._build_verified_channel_ua_appendix(prompt_compute)
 
         has_bundle_nodes = bool(
             compute_data.get("static_param_results")
@@ -536,6 +591,10 @@ class ReportAgent(BaseAgent):
 
         if exclusions:
             markdown_report += "\n\n" + format_grubbs_exclusion_disclosure(exclusions) + "\n"
+        if residual_warnings:
+            markdown_report += "\n\n## Significant residuals retained\n\n" + "\n".join(
+                f"- {name}: {warning}" for name, warning in residual_warnings.items()
+            ) + "\n"
 
         if request.experiment_type == "generic_physics" and "Mode: Generic Physics (Statistical & Integrity Audit)" not in markdown_report:
             markdown_report = "> **Mode: Generic Physics (Statistical & Integrity Audit)**\n\n" + markdown_report
