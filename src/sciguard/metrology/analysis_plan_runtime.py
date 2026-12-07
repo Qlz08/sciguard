@@ -14,6 +14,7 @@ from typing import Any
 
 from ..kernel import secrets
 from ..kernel.schemas import AnalysisPlan
+from ._spectrum_runtime import SPECTRUM_RUNTIME
 from .metrology import _divide_units, _group_unit, derive_parameter_unit
 
 _SHARED_MATH_HELPERS = r"""
@@ -793,6 +794,8 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
         return _fit_damped_sinusoid(x_arr, y_arr, x_unit, y_unit)
     if model_name == "asymmetric_peak":
         return _fit_asymmetric_peak(x_arr, y_arr, x_unit, y_unit)
+    if model_name == "multi_peak_spectrum":
+        return _fit_multi_peak_spectrum(x_arr, y_arr, x_unit, y_unit)
 
     if model_name == "linear":
         if np.ptp(x_arr) <= 1e-30:
@@ -1083,6 +1086,8 @@ def evaluate_curve(fit_info, grid_x):
     if m == "asymmetric_peak":
         pchip = interpolate.PchipInterpolator(fit_info["x_knots"], fit_info["y_knots"], extrapolate=False)
         return np.maximum(0, pchip(gx))
+    if m == "multi_peak_spectrum":
+        return _evaluate_multi_peak_spectrum(fit_info, gx)
     if m == "summary_stats":
         return np.full_like(gx, fit_info["mean"], dtype=float)
     return None
@@ -1111,7 +1116,9 @@ def compute_u_a_entries_and_channels(rows, plan):
                 p_labels.append(rec_lbl)
 
         primary_fit = fit_channel_model(px, py, spec["primary_model"], x_unit=x_unit, y_unit=y_unit)
-        if spec["primary_model"] in {"damped_sinusoid", "asymmetric_peak", "polynomial_deg2", "polynomial_deg3"}:
+        if spec["primary_model"] in {
+            "damped_sinusoid", "asymmetric_peak", "multi_peak_spectrum", "polynomial_deg2", "polynomial_deg3",
+        }:
             if primary_fit["status"] != "ok":
                 raise ValueError(f"{spec['primary_model'].upper()}_FIT_FAILED: {ch!r} ({primary_fit['status']})")
         comp_fit = None
@@ -1132,7 +1139,9 @@ def compute_u_a_entries_and_channels(rows, plan):
                 "outliers": [],
                 "note": "分段保单调插值 (PCHIP) 在观测节点处残差恒为 0，不适用残差 Grubbs 检验",
             }
-        elif grouping != "per_channel" and spec["primary_model"] not in {"damped_sinusoid", "asymmetric_peak"}:
+        elif grouping != "per_channel" and spec["primary_model"] not in {
+            "damped_sinusoid", "asymmetric_peak", "multi_peak_spectrum",
+        }:
             grp_vals = {}
             grp_lbls = {}
             for xv, yv, rl in zip(px, py, p_labels):
@@ -1175,7 +1184,7 @@ def compute_u_a_entries_and_channels(rows, plan):
                 y_hat = evaluate_curve(primary_fit, px)
                 if y_hat is not None:
                     resids_raw = np.asarray(py, dtype=float) - np.asarray(y_hat, dtype=float)
-                    if spec["primary_model"] == "asymmetric_peak":
+                    if spec["primary_model"] in {"asymmetric_peak", "multi_peak_spectrum"}:
                         primary_fit["residuals"] = resids_raw.tolist()
                         primary_fit["residual_record_ids"] = p_labels
                     finite_mask = np.isfinite(resids_raw)
@@ -1994,11 +2003,25 @@ def _format_param_box(p_fit, x_unit, y_unit):
         return f"knots={p_fit.get('knot_count')}, max|dy/dx|={p_fit.get('max_abs_sensitivity'):.3g} {su}"
     if m == "asymmetric_peak":
         return f"peak={p_fit['primary_param_formatted']} {u}, x_peak={p_fit['params']['peak_x']:.4g} {x_unit}"
+    if m == "multi_peak_spectrum":
+        return f"Peak center={p_fit['primary_param_formatted']} {u}, FWHM={p_fit['peaks'][0]['fwhm']:.4g} {u}"
     if m == "damped_sinusoid":
         return f"T={p_fit['primary_param_formatted']} {u}, RMSE={p_fit['rmse']:.3g}"
     if m == "summary_stats":
         return f"mean={p_fit.get('primary_param_formatted')} {u}"
     return ""
+
+def _fit_plot_grid(ax, x, fit):
+    if fit["model"] == "multi_peak_spectrum" and fit["status"] == "ok":
+        peak = fit["peaks"][0]
+        center, width = peak["peak_position"], peak["fwhm"]
+        baseline = fit["params"]
+        half_height = (baseline["baseline_intercept"] + baseline["baseline_slope"] *
+                       (center - baseline["baseline_x_origin"]) + peak["peak_height"] / 2)
+        ax.axvline(center, color="#9467bd", linestyle=":", label="Dominant peak center")
+        ax.hlines(half_height, center - width / 2, center + width / 2, color="#9467bd", label="FWHM")
+        return np.sort(np.concatenate((x, np.linspace(np.min(x), np.max(x), 600))))
+    return np.linspace(np.min(x), np.max(x), 200)
 
 def _plot_residuals(ax, ch_res, x_label):
     x = np.asarray(ch_res["px"], dtype=float)
@@ -2045,6 +2068,8 @@ with warnings.catch_warnings(record=True) as wlist:
     warnings.simplefilter("always")
     n_ch = len(channel_results_full)
     strat = PLAN.get("plot_strategy", "multi_subplot_per_channel")
+    if n_ch > 1 and any(ch["primary_model"] == "multi_peak_spectrum" for ch in channel_results_full):
+        strat = "multi_subplot_per_channel"
     x_col = PLAN["x_column"]
     x_unit_plan = _clean_unit(PLAN.get("x_unit_literal", ""))
     x_lbl = _axis_label(x_col, x_unit_plan)
@@ -2071,7 +2096,7 @@ with warnings.catch_warnings(record=True) as wlist:
 
             ax.scatter(px, py, s=18, color="#1f77b4", zorder=3, label="Observed")
             if len(px) >= 2:
-                grid_x = np.linspace(float(np.min(px)), float(np.max(px)), 200)
+                grid_x = _fit_plot_grid(ax, px, p_fit)
                 if p_fit.get("status") == "ok":
                     y_curve = evaluate_curve(p_fit, grid_x)
                     if y_curve is not None:
@@ -2181,7 +2206,7 @@ with warnings.catch_warnings(record=True) as wlist:
         fig, axes = plt.subplots(2, 1, figsize=(8.2, 6.4), constrained_layout=True)
         axes[0].scatter(px, py, s=30, color="#1f77b4", zorder=3, label="Observed")
         if len(px) >= 2 and p_fit.get("status") == "ok":
-            gx = np.linspace(float(np.min(px)), float(np.max(px)), 200)
+            gx = _fit_plot_grid(axes[0], px, p_fit)
             gy = evaluate_curve(p_fit, gx)
             if gy is not None:
                 axes[0].plot(gx, gy, color="#d62728", linewidth=2.0, label=f"{p_fit['model']} ({r2_badge})")
@@ -2345,7 +2370,7 @@ result_payload = {
     "plan_sha256": PLAN_SHA256,
     "uncertainty_grouping": PLAN["uncertainty_grouping"],
     "expected_u_a_count": PLAN["expected_u_a_count"],
-    "plot_strategy": PLAN["plot_strategy"],
+    "plot_strategy": strat,
     "x_column": PLAN["x_column"],
     "x_unit_literal": _clean_unit(PLAN.get("x_unit_literal", "")),
     "y_columns": [c["channel_name"] for c in PLAN["channel_plans"]],
@@ -2544,10 +2569,15 @@ for exp_ch in expected_channels_full:
 
     exp_pf = exp_ch["primary_fit"]
     act_pf = act_ch.get("primary_fit") or {}
-    if exp_ch["primary_model"] == "asymmetric_peak":
-        for key in ("params", "minimum_fitted_value", "residuals", "residual_record_ids"):
+    fit_fields = {
+        "asymmetric_peak": ("params", "minimum_fitted_value"),
+        "multi_peak_spectrum": ("params", "peaks", "fit_method", "dominant_peak_position", "peak_area_basis",
+                                "primary_value_raw", "primary_unit", "u_a_value", "u_c_unit", "rmse"),
+    }.get(exp_ch["primary_model"])
+    if fit_fields:
+        for key in (*fit_fields, "residuals", "residual_record_ids"):
             if act_pf.get(key) != exp_pf.get(key):
-                hard_failures.append(f"Channel '{cname}' asymmetric_peak {key} differs from independent recomputation")
+                hard_failures.append(f"Channel '{cname}' {exp_ch['primary_model']} {key} differs from independent recomputation")
     if exp_pf.get("status") == "ok":
         if act_pf.get("u_a_unit") != exp_pf.get("u_a_unit"):
             hard_failures.append(f"Channel '{cname}' unit mismatch: got '{act_pf.get('u_a_unit')}', expected '{exp_pf.get('u_a_unit')}'")
@@ -2719,6 +2749,7 @@ for ann in (compute_res.get("plot_annotations") or []):
         hard_failures.append(f"Generic axis label found on channel '{ann.get('channel_name')}': xlabel='{xl}', ylabel='{yl}'")
 
 annotations = {ann["channel_name"]: ann for ann in compute_res.get("plot_annotations") or []}
+spectrum_plot = any(ch["primary_model"] == "multi_peak_spectrum" for ch in expected_channels_full)
 for channel in expected_channels_full:
     if channel["primary_fit"]["status"] != "ok":
         continue
@@ -2726,6 +2757,7 @@ for channel in expected_channels_full:
     filename = ann.get("residual_plot_file") or ""
     if (
         not ann.get("residual_subplot") or
+        (spectrum_plot and filename != "fit_residuals.png") or
         not re.fullmatch(r"fit_residuals(?:_panel(?:_[0-9]+)?)?\.png", filename) or
         filename not in (compute_res.get("plot_files") or []) or
         not (out_dir / filename).is_file()
@@ -2874,7 +2906,7 @@ def build_analysis_plan_compute_script(
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
         .replace("__DYNAMIC_SPEC_STR__", json.dumps(json.dumps(dynamic_spec or {}, ensure_ascii=False)))
     )
-    return _SHARED_MATH_HELPERS + body
+    return _SHARED_MATH_HELPERS + SPECTRUM_RUNTIME + body
 
 
 def build_analysis_plan_audit_script(
@@ -2893,4 +2925,4 @@ def build_analysis_plan_audit_script(
         .replace("__EXPECTED_VERSION__", json.dumps(str(expected_version).lstrip("vV")))
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
     )
-    return inspect.getsource(secrets) + _SHARED_MATH_HELPERS + body
+    return inspect.getsource(secrets) + _SHARED_MATH_HELPERS + SPECTRUM_RUNTIME + body

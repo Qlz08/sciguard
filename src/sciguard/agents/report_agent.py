@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -377,9 +378,14 @@ class ReportAgent(BaseAgent):
         if request.experiment_type == "generic_physics":
             mandatory_disclosures.append("Mode: Generic Physics (Statistical & Integrity Audit)")
 
+        explicit_title = (
+            semantics.get("experiment_name")
+            if request.metadata.get("experiment_name_source") != "manifest_title"
+            else None
+        )
         llm_input = {
             "task_id": request.task_id,
-            "title": request.title,
+            "title": explicit_title or request.title,
             "experiment_type": request.experiment_type,
             "experiment_date": request.experiment_date,
             "instrument_metadata_policy": request.instrument_metadata_policy,
@@ -433,6 +439,13 @@ class ReportAgent(BaseAgent):
         markdown_report = str(llm_resp.get("markdown_report", "")).strip()
         if not markdown_report:
             raise ValueError("ReportAgent LLM returned empty markdown_report")
+        if explicit_title:
+            title_text = escape(" ".join(explicit_title.split()), quote=False)
+            title_text = re.sub(r"([\\`*_\[\]#])", r"\\\1", title_text)
+            first_line, _, body = markdown_report.partition("\n")
+            if not re.match(r"^#\s", first_line):
+                body = markdown_report
+            markdown_report = f"# {title_text}\n\n{body.lstrip()}".rstrip()
 
         if request.instrument_metadata_policy == "data_only_no_ledger":
             markdown_report = _CONTRADICTORY_DEVICE_RE.sub(
@@ -550,7 +563,7 @@ class ReportAgent(BaseAgent):
             evidence_refs=evidence_refs,
             known_limitations=list(compute_artifact.known_limitations),
             summary_data={
-                "report_title": llm_resp.get("report_title", request.title),
+                "report_title": explicit_title or llm_resp.get("report_title", request.title),
                 "cited_clauses": llm_resp.get("cited_clauses", []),
                 "llm_record": llm_rec.model_dump(),
             },

@@ -61,6 +61,8 @@ def derive_parameter_unit(
 
     if m == "damped_sinusoid":
         return (xu, []) if xu else ("", ["Missing x_unit for damped_sinusoid period."])
+    if m == "multi_peak_spectrum":
+        return xu or "dimensionless", []
 
     if m in {
         "asymmetric_peak",

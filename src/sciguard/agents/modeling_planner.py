@@ -49,6 +49,7 @@ _ALLOWED_FIT_MODELS: set[str] = {
     "piecewise_spline",
     "damped_sinusoid",
     "asymmetric_peak",
+    "multi_peak_spectrum",
     "summary_stats",
 }
 
@@ -64,6 +65,7 @@ Supported `primary_model` / `comparison_model` values (STRICT whitelist):
 - `"exponential_decay_growth"`
 - `"power_law"`
 - `"piecewise_spline"` (e.g., non-monotonic or sharp switching curves like PTC thermistors with huge dynamic_range_ratio)
+- `"damped_sinusoid"`, `"asymmetric_peak"`, `"multi_peak_spectrum"` (when the corresponding probe flag is true)
 - `"summary_stats"`
 
 Strict Modeling Rules:
@@ -126,13 +128,15 @@ def _supports_damped_sinusoid(pm: dict[str, Any]) -> bool:
 def _probe_preferred_model(pm: dict[str, Any]) -> SupportedFitModel | None:
     if _supports_damped_sinusoid(pm):
         return "damped_sinusoid"
+    if pm.get("is_multi_peak_spectrum_candidate"):
+        return "multi_peak_spectrum"
     if pm.get("is_unimodal_peak_candidate"):
         return "asymmetric_peak"
     return None
 
 
 def _model_has_probe_support(model: str | None, pm: dict[str, Any]) -> bool:
-    if model in {"damped_sinusoid", "asymmetric_peak"}:
+    if model in {"damped_sinusoid", "asymmetric_peak", "multi_peak_spectrum"}:
         return model == _probe_preferred_model(pm)
     degree = {"polynomial_deg2": 2, "polynomial_deg3": 3}.get(model or "")
     if degree is not None:
@@ -247,7 +251,10 @@ def validate_analysis_plan(plan: AnalysisPlan, probe: dict[str, Any]) -> Analysi
                 for model in (ch_spec.primary_model, ch_spec.comparison_model):
                     if not _model_has_probe_support(model, pm):
                         errors.append(f"Channel '{ch_spec.channel_name}' lacks sufficient probe evidence for {model}.")
-            if pm and ch_spec.primary_model == "linear" and _needs_nonlinear_override(pm):
+            if pm and _probe_preferred_model(pm) == "multi_peak_spectrum":
+                if ch_spec.primary_model != "multi_peak_spectrum":
+                    errors.append(f"Channel '{ch_spec.channel_name}' requires multi_peak_spectrum based on its probe features.")
+            elif pm and ch_spec.primary_model == "linear" and _needs_nonlinear_override(pm):
                 errors.append(
                     f"Channel '{ch_spec.channel_name}' rejected lazy 'linear' model: "
                     f"linear_r2={pm.get('linear_r2')}, arrhenius_log_r2={pm.get('arrhenius_log_r2')}, "
@@ -484,7 +491,9 @@ class ModelingPlannerAgent(BaseAgent):
         if u_group not in {"per_channel", "per_repeat_group", "per_channel_and_group"}:
             u_group = "per_channel"
         plot_strat = str(llm_resp.get("plot_strategy") or ("multi_subplot_per_channel" if len(probe_channels) >= 2 else "single_axes"))
-        if plot_strat not in {"single_axes", "multi_subplot_per_channel", "grouped_by_unit"}:
+        if len(channel_plans) > 1 and any(c.primary_model == "multi_peak_spectrum" for c in channel_plans):
+            plot_strat = "multi_subplot_per_channel"
+        elif plot_strat not in {"single_axes", "multi_subplot_per_channel", "grouped_by_unit"}:
             plot_strat = "multi_subplot_per_channel" if len(probe_channels) >= 2 else "single_axes"
 
         try:
@@ -560,6 +569,8 @@ class ModelingPlannerAgent(BaseAgent):
             if (len(fixed_specs) < 2 or plan.plot_strategy in {"multi_subplot_per_channel", "grouped_by_unit"})
             else "multi_subplot_per_channel"
         )
+        if len(fixed_specs) > 1 and any(c.primary_model == "multi_peak_spectrum" for c in fixed_specs):
+            plot_strat = "multi_subplot_per_channel"
         return AnalysisPlan(
             experiment_type=plan.experiment_type,
             x_column=str(probe.get("x_column")),

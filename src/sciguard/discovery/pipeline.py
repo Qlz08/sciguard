@@ -241,18 +241,17 @@ class DiscoveryPipeline:
         )
         if task.static_params:
             task.metadata["static_params"] = task.model_dump(mode="json")["static_params"]
+        if task.experiment_name is not None:
+            task.metadata["experiment_name_source"] = (
+                experiment_input_source if experiment_name is not None else "manifest_title"
+            )
+        if task.experiment_context is not None:
+            task.metadata["experiment_context_source"] = experiment_input_source
         if input_root is None:
             return task
 
         canonical = render_discovery_csv(table, task.experiment_type, task.experiment_date)
         task.metadata["normalized_sha256"] = hashlib.sha256(canonical).hexdigest()
-        semantic_provenance = dict(semantics)
-        if task.experiment_name is not None:
-            semantic_provenance["experiment_name_source"] = (
-                experiment_input_source if experiment_name is not None else "manifest_title"
-            )
-        if task.experiment_context is not None:
-            semantic_provenance["experiment_context_source"] = experiment_input_source
         root = prepare_staging_root(input_root)
         with staged_batch(root, f"{task.task_id}-") as (pending, published):
             (pending / "input").mkdir()
@@ -260,7 +259,7 @@ class DiscoveryPipeline:
             (pending / "provenance.json").write_text(
                 json.dumps(
                     {
-                        **task.metadata, **semantic_provenance,
+                        **task.metadata, **semantics,
                         "raw_path": str(path), "experiment_date": task.experiment_date,
                     },
                     ensure_ascii=False, indent=2,

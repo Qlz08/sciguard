@@ -437,6 +437,7 @@ def _oscillation_features(
         "oscillation_cycles_est": cycles,
         "estimated_period": period,
         "crest_factor": crest,
+        "has_regular_zero_crossings": cycles >= 3 and regular,
         "is_oscillatory_candidate": bool(
             is_time_axis and len(set(xs)) >= 12 and cycles >= 3 and regular
             and linear_r2 is not None and linear_r2 < 0.2
@@ -483,6 +484,67 @@ def _peak_features(
     if total_change > 1.3 * (rise + fall):
         return absent
     return {"is_unimodal_peak_candidate": True, "estimated_peak_x": bin_x[top], "estimated_peak_y": peak}
+
+
+def _spectrum_features(
+    xs: list[float], ys: list[float], *, eligible: bool, regular_crossings: bool,
+) -> dict[str, Any]:
+    by_x: dict[float, list[float]] = {}
+    for x, y in zip(xs, ys):
+        by_x.setdefault(x, []).append(y)
+    ordered = sorted(by_x)
+    levels = [median(by_x[x]) for x in ordered]
+    n = len(levels)
+    ranked = sorted(levels)
+    baseline = median(ranked[:max(1, n // 5)])
+    peaks: list[dict[str, float]] = []
+    lo, mid, hi = ranked[n // 20], median(ranked), ranked[n - 1 - n // 20]
+    symmetric_oscillation = regular_crossings and min(mid - lo, hi - mid) >= 0.55 * max(mid - lo, hi - mid)
+    if eligible and n >= 15 and not symmetric_oscillation:
+        filtered = [median(levels[max(0, i - 1):i + 2]) for i in range(n)]
+        smooth = [filtered[0], *(sum(filtered[i - 1:i + 2]) / 3 for i in range(1, n - 1)), filtered[-1]]
+        noise = median(abs(value - local) for value, local in zip(levels, smooth))
+        threshold = max(0.07 * (max(smooth) - baseline), 5 * noise)
+        xmin, xmax = ordered[0], ordered[-1]
+        span = xmax - xmin
+        lookaround = max(6, min(n // 5, 160))
+        candidates = []
+        for i in range(2, n - 2):
+            height = smooth[i]
+            if not smooth[i - 1] < height >= smooth[i + 1]:
+                continue
+            valleys = []
+            for step in (-1, 1):
+                low = height
+                for j in range(i + step, i + step * (lookaround + 1), step):
+                    if not 0 <= j < n or smooth[j] > height:
+                        break
+                    low = min(low, smooth[j])
+                valleys.append(low)
+            prominence = height - max(valleys)
+            if prominence <= threshold:
+                continue
+            shoulder = height - prominence * 0.5
+            left = i - 1
+            right = i + 1
+            while left > 0 and smooth[left] > shoulder:
+                left -= 1
+            while right < n - 1 and smooth[right] > shoulder:
+                right += 1
+            # The shoulders only distinguish narrow structures from broad humps on the host.
+            width = ordered[right] - ordered[left]
+            if right - left >= 3 and width <= 0.17 * span:
+                candidates.append((i, prominence, width))
+        for i, prominence, width in sorted(candidates, key=lambda peak: -peak[1]):
+            x = ordered[i]
+            if all(abs(x - peak["x"]) >= max(0.025 * span, 0.75 * width) for peak in peaks):
+                peaks.append({"x": x, "y": smooth[i], "prominence": prominence})
+    return {
+        "is_multi_peak_spectrum_candidate": len(peaks) >= 2,
+        "detected_peak_count": len(peaks),
+        "baseline_estimate": baseline,
+        "top_peaks_preview": peaks[:6],
+    }
 
 
 def probe_dataset_modeling_features(
@@ -596,6 +658,7 @@ def _probe_dataset_modeling_features_impl(
         if tu_vals:
             x_unit_literal = tu_vals[0]
     x_is_temp = bool(_TEMP_COL_RE.search(chosen_x))
+    x_is_time = _compatible_units(x_unit_literal, "s")
     x_vals = parsed_col_vals[chosen_x]
 
     # Analyze repeat groups along x_column
@@ -672,7 +735,11 @@ def _probe_dataset_modeling_features_impl(
         )
 
         oscillation = _oscillation_features(
-            paired_x, paired_y, lin_r2, _compatible_units(x_unit_literal, "s"),
+            paired_x, paired_y, lin_r2, x_is_time,
+        )
+        spectrum = _spectrum_features(
+            paired_x, paired_y, eligible=not (x_is_time or x_is_temp),
+            regular_crossings=oscillation["has_regular_zero_crossings"],
         )
         channels.append(
             {
@@ -695,13 +762,17 @@ def _probe_dataset_modeling_features_impl(
                 "best_poly_degree": best_poly_degree,
                 "curvature_gain": curv_gain_max,
                 **oscillation,
-                **_peak_features(paired_x, paired_y, lin_r2, oscillation["is_oscillatory_candidate"]),
+                **spectrum,
+                **_peak_features(
+                    paired_x, paired_y, lin_r2,
+                    oscillation["is_oscillatory_candidate"] or spectrum["is_multi_peak_spectrum_candidate"],
+                ),
             }
         )
 
     for idx, channel in enumerate(channels):
         channel["is_derivative_noise_candidate"] = False
-        if not _compatible_units(x_unit_literal, "s"):
+        if not x_is_time:
             continue
         for near in channels[max(0, idx - 1):idx] + channels[idx + 1:idx + 2]:
             unit = str(near["y_unit_literal"])
