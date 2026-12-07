@@ -1,7 +1,7 @@
 {
-  "active_version": "v1.1-auto",
-  "stable_version": "v1.1-auto",
-  "previous_stable_version": "v1.0",
+  "active_version": "v1.2-auto",
+  "stable_version": "v1.2-auto",
+  "previous_stable_version": "v1.1-auto",
   "versions": {
     "v1.0": {
       "status": "STABLE",
@@ -14,6 +14,13 @@
       "promoted_at": "2026-12-06T14:50:06.096856+00:00",
       "dev_pass_rate": 0.8333,
       "holdout_pass_rate": 0.8333
+    },
+    "v1.2-auto": {
+      "status": "PROMOTED",
+      "candidate_role": "autonomous_proposal",
+      "promoted_at": "2026-12-07T11:24:40.905479+00:00",
+      "dev_pass_rate": 0.8571,
+      "holdout_pass_rate": 0.8571
     }
   }
 }
