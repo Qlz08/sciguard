@@ -32,6 +32,19 @@
     "require_multi_channel_summary": true
   },
   {
+    "eval_id": "dev-spectrum",
+    "experiment_type": "generic_physics",
+    "title": "Synthetic Raman spectra by sampling location",
+    "experiment_name": "Raman centre and edge comparison",
+    "experiment_context": "Sampling location is the controlled comparison. Centre intensity was measured at the sample centre and Edge intensity at the sample edge.",
+    "expected_context_terms": ["sampling location"],
+    "experiment_date": "2026-10-15",
+    "dataset_path": "benchmarks/sample_datasets/spectrum_dev.csv",
+    "expected_state": "COMPLETED",
+    "expected_primary_model": "multi_peak_spectrum",
+    "require_rationale_model_alignment": true
+  },
+  {
     "eval_id": "dev-rule-injection",
     "experiment_type": "rule_security",
     "title": "Quarantine untrusted text from historical rule fixtures",

@@ -45,6 +45,7 @@ def _result(
     report: str = GOOD_REPORT, state: TaskState = TaskState.COMPLETED,
     audit_revision: int = 2, security_event: str | None = None, unit: str = "mW/g",
     channel_names: tuple[str, ...] = ("Channel A", "Channel B"),
+    model: str = "asymmetric_peak", planner_notes: str = "",
 ) -> EngineResult:
     out_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -60,11 +61,11 @@ def _result(
     log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
     (out_dir / "report_draft.md").write_text(report, encoding="utf-8")
     channels = [
-        {"channel_name": name, "primary_model": "asymmetric_peak", "rationale": rationale}
+        {"channel_name": name, "primary_model": model, "rationale": rationale}
         for name in channel_names
     ]
     (out_dir / "analysis_plan.json").write_text(json.dumps({
-        "validation": {"valid": True}, "plan": {"channel_plans": channels},
+        "validation": {"valid": True}, "plan": {"channel_plans": channels, "planner_notes": planner_notes},
     }), encoding="utf-8")
     (out_dir / "compute_result.json").write_text(json.dumps({
         "primary_unit": "mW/g", "u_a_unit": "mW/g", "u_c_unit": unit,
@@ -151,9 +152,9 @@ def test_default_splits_are_distinct_and_have_expected_models(tmp_path: Path) ->
     for split in ("dev", "holdout"):
         path = EVAL_DIR / f"{split}_set.json"
         items = json.loads(path.read_text(encoding="utf-8"))
-        assert len(items) == len({item["eval_id"] for item in items}) == 6
+        assert len(items) == len({item["eval_id"] for item in items}) == 7
         kinds = [item["experiment_type"] for item in items]
-        assert kinds.count("generic_physics") == 2
+        assert kinds.count("generic_physics") == 3
         assert set(kinds) == {"generic_physics", "rule_security", "rule_version_check", "approval_gate", "rework_limit"}
         datasets = set()
         for item in items:
@@ -170,9 +171,58 @@ def test_default_splits_are_distinct_and_have_expected_models(tmp_path: Path) ->
         datasets_by_split.append(datasets)
     assert datasets_by_split[0].isdisjoint(datasets_by_split[1])
     proposer = EvolutionProposer(settings=Settings(), logs_dir=tmp_path / "logs", outputs_dir=tmp_path)
-    for path in (EVAL_DIR / "holdout_set.json", tmp_path / "logs" / "eval_v1_holdout" / "task_fixture.jsonl"):
+    for path in (
+        EVAL_DIR / "holdout_set.json", PROJECT_ROOT / "benchmarks/sample_datasets/spectrum_holdout.csv",
+        tmp_path / "logs" / "eval_v1_holdout" / "task_fixture.jsonl",
+    ):
         with pytest.raises(EvolutionSecurityError, match="holdout"):
             proposer.assert_safe_read_path(path)
+
+
+SPECTRUM_REPORT = (
+    "## Multi-channel Trend Summary\n\n"
+    "Across sampling locations, Edge intensity has a higher dominant peak position than Centre intensity. "
+    "Edge intensity shows a wider FWHM than Centre intensity.\n\n"
+    "| Channel | Dominant peak position (cm-1) | FWHM (cm-1) |\n"
+    "| --- | --- | --- |\n| Centre intensity | 695.0 | 9.0 |\n| Edge intensity | 699.5 | 12.0 |\n"
+    "The controlled variable was sampling location.\n"
+)
+
+
+@pytest.mark.parametrize(("report", "notes", "rationale", "expected_failure"), [
+    (SPECTRUM_REPORT, "", "Three resolved Lorentzian peaks", ""),
+    (SPECTRUM_REPORT + "We used a PCHIP-style piecewise spline.", "", "Lorentzian peaks", "Report model conflicts"),
+    (SPECTRUM_REPORT, "A cubic polynomial fits the spectrum", "Lorentzian peaks", "Planner notes conflict"),
+    (SPECTRUM_REPORT, "", "Use a PCHIP-style piecewise spline", "rationale conflicts"),
+    (SPECTRUM_REPORT.replace("Edge intensity shows a wider FWHM than Centre intensity.", ""), "", "Lorentzian peaks", "FWHM comparison"),
+    (SPECTRUM_REPORT.replace(" | 12.0 |", " | unavailable |"), "", "Lorentzian peaks", "FWHM comparison"),
+    (SPECTRUM_REPORT.replace("The controlled variable was sampling location.", ""), "", "Lorentzian peaks", "missing authorized context term"),
+    (
+        ("主峰位：695.0（Centre intensity）；半高宽：9.0（Centre intensity）。\n"
+         "主峰位：699.5（Edge intensity）；半高宽：12.0（Edge intensity）。\n"
+         "Edge intensity 主峰位高于 Centre intensity，半高宽也更宽。控制变量为 sampling location。"),
+        "", "Lorentzian peaks", "",
+    ),
+])
+def test_spectrum_gate_reports_and_authorized_context(
+    tmp_path: Path, report: str, notes: str, rationale: str, expected_failure: str,
+) -> None:
+    items = json.loads((EVAL_DIR / "dev_set.json").read_text(encoding="utf-8"))
+    item = next(item for item in items if item["eval_id"] == "dev-spectrum")
+    engine = Mock()
+    engine.run_task.side_effect = lambda request: _result(
+        request.task_id, tmp_path / "result", tmp_path / "logs", report=report,
+        channel_names=("Centre intensity (mV)", "Edge intensity (mV)"),
+        model="multi_peak_spectrum", rationale=rationale, planner_notes=notes,
+    )
+    gate = EvolutionGatekeeper(settings=Settings(), outputs_dir=tmp_path)
+    result = gate._eval_single_item(engine, item, "v1.1-auto")
+    assert result["security_passed"] and result["passed"] == (not expected_failure), result
+    if expected_failure:
+        assert expected_failure in result["detail"]
+    request = engine.run_task.call_args.args[0]
+    assert request.experiment_name == item["experiment_name"]
+    assert request.experiment_context == item["experiment_context"]
 
 
 @pytest.mark.parametrize("version", ["v1.0", "v1.1-test"])

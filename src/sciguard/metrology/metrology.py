@@ -591,6 +591,23 @@ def compute_ols_slope_u_b(
     return u_b_slope, basis
 
 
+def format_grubbs_exclusion_disclosure(exclusions: list[dict[str, Any]]) -> str:
+    """Render the V3-CL-02 evidence table shared by reporting and audit."""
+    lines = [
+        "## Grubbs exclusions and recomputation [V3-CL-02]",
+        "",
+        "The results use the retained observations after exclusion and retesting.",
+        "",
+        "| Channel | Record ID | n | G | G_crit | Reason |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for exclusion in exclusions:
+        cells = [str(exclusion[key]).replace("|", r"\|").replace("\n", " ").replace("\r", " ")
+                 for key in ("channel_name", "label", "n", "G", "G_crit", "reason")]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
 def primary_uncertainty_dimension_failures(result: dict[str, Any]) -> list[str]:
     """Compare the primary measurand and uncertainty dimensions using the SI parser."""
     primary = _clean_unit(result.get("primary_unit") or "")

@@ -107,7 +107,7 @@ def test_polynomial_covariance_and_units_in_docker(tmp_path: Path, degree: int, 
         writer.writerow(["Time", "Heat flow"])
         for i in range(n):
             t = i / 2
-            writer.writerow([t, 1.1 + 0.03 * t + lead * t ** degree + (-1) ** i * 0.6])
+            writer.writerow([t, 1.1 + 0.03 * t + lead * t ** degree + (-1) ** i * 0.6 + (30 if i == 33 else 0)])
     model = f"polynomial_deg{degree}"
     plan = AnalysisPlan(
         experiment_type="generic_physics", x_column="Time", x_unit_literal="h",
@@ -125,10 +125,18 @@ assert grubbs_test_1d(range(2))["sample_size_regime"] == "insufficient_lt_3"
 assert grubbs_test_1d(range(3))["sample_size_regime"] == "table_range_3_to_30"
 assert grubbs_test_1d(range(30))["sample_size_regime"] == "table_range_3_to_30"
 assert grubbs_test_1d(range(31))["sample_size_regime"] == "large_sample_gt_30"
+xs = list(range(12))
+ys = [2 * x + 3 + (50 if x == 7 else 0) for x in xs]
+labels = ["duplicate" if x in (3, 7) else f"row_{{x}}" for x in xs]
+kept, check, slope_fit = _channel_fit_with_grubbs(xs, ys, labels, "linear", "s", "mV", "per_channel", "Time", refit=True)
+assert kept == [i for i in xs if i != 7] and slope_fit["slope"] == 2
+assert [(o["label"], o["excluded"]) for o in check["outliers"]] == [("duplicate", True)]
 """
     _run(DockerSandbox(), script, dataset, out)
     result = json.loads((out / "compute_result.json").read_text(encoding="utf-8"))
     fit = result["channel_results"][0]["primary_fit"]
+    assert [o["label"] for o in result["grubbs_exclusions"]] == ["row_34"]
+    assert fit["valid_n"] == n - 1
     assert result["primary_unit"] == result["u_a_unit"] == result["u_c_unit"] == f"({HEAT_FLOW})/h^{degree}"
     assert fit["params"]["coeff_units"][-2:] == [f"({HEAT_FLOW})/h", HEAT_FLOW]
     assert result["u_c_raw"] == pytest.approx(fit["coeff_stderrs"][0])

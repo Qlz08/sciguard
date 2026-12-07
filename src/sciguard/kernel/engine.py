@@ -579,7 +579,12 @@ class SciGuardEngine:
                     input_dir_override=staged_input_dir,
                 )
 
+                iv_payload = audit_details.get("independent_verify") or {}
                 if decision == AuditDecision.PASS:
+                    payload = {"revision": sm.revision, "summary": audit_details.get("audit_summary", "")}
+                    verified = iv_payload.get("checks") or {}
+                    if "verified_grubbs_exclusions" in verified:
+                        payload["grubbs_exclusions"] = verified["verified_grubbs_exclusions"]
                     sm.audit.log(
                         sop_step=SopStep.SOP_05_AUDIT_VERIFY,
                         role=Role.L2_AUDITOR,
@@ -588,12 +593,11 @@ class SciGuardEngine:
                         state_to=sm.state,
                         event_type="AUDIT_PASSED",
                         budget_used=sm.budget_used,
-                        payload={"revision": sm.revision, "summary": audit_details.get("audit_summary", "")},
+                        payload=payload,
                     )
                     break
 
                 assert next_rework is not None
-                iv_payload = audit_details.get("independent_verify") or {}
                 if iv_payload.get("status") == "insufficient_data":
                     sm.audit.log(
                         sop_step=SopStep.SOP_05_AUDIT_VERIFY,

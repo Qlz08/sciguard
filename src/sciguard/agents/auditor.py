@@ -25,7 +25,11 @@ from ..kernel.schemas import (
 )
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.analysis_plan_runtime import build_analysis_plan_audit_script
-from ..metrology.metrology import primary_uncertainty_dimension_failures, verify_report_v3_consistency
+from ..metrology.metrology import (
+    format_grubbs_exclusion_disclosure,
+    primary_uncertainty_dimension_failures,
+    verify_report_v3_consistency,
+)
 from ..tools.audit_tools import audit_read_output, audit_verify_in_sandbox
 from ..tools.db_tools import db_list_active_instruments
 from ..tools.format_tools import validate_format_mapping_plan
@@ -752,6 +756,18 @@ class AuditorAgent(BaseAgent):
             "independent_verify": independent_verify,
             "report_draft_excerpt": secrets.redact_secret_patterns(report_text)[:4000],
         }
+        verified_checks = independent_verify.get("checks") or {}
+        if "verified_grubbs_exclusions" in verified_checks:
+            exclusions = verified_checks["verified_grubbs_exclusions"]
+            if exclusions:
+                verified_checks["report_grubbs_disclosure_verified"] = (
+                    format_grubbs_exclusion_disclosure(exclusions) in report_text
+                )
+            llm_input["grubbs_evidence_policy"] = (
+                "independent_verify.checks.verified_grubbs_exclusions identifies observations excluded during recomputation. "
+                "Use the verified refit values. A true report_grubbs_disclosure_verified confirms that the full report "
+                "contains the exact exclusion table, even if the table is beyond the report excerpt."
+            )
         llm_resp, llm_rec = self.llm.chat_json(
             system_prompt=self.system_prompt(),
             user_prompt=json.dumps(llm_input, ensure_ascii=False, indent=2),

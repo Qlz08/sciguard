@@ -22,12 +22,13 @@ from ..kernel.schemas import (
     validate_experiment_semantics,
 )
 from ..kernel.state_machine import TaskStateMachine
+from ..metrology.metrology import format_grubbs_exclusion_disclosure
 from ..tools.report_tools import report_read_upstream, report_write_draft
 from .base import EXPERIMENT_SEMANTICS_POLICY, BaseAgent
 
 _UNIFIED_DATA_ONLY_DISCLOSURE = (
     "本任务策略为无仪器台账纯数据模式（`data_only_no_ledger`），"
-    "已按约定跳过 `device_id` 强制台账核验并保留全部测量点，未计入仪器台账 $u_B$（$u_B$ 置为 0），合成不确定度仅基于 $u_A$ 评估。"
+    "已按约定跳过 `device_id` 强制台账核验，未计入仪器台账 $u_B$（$u_B$ 置为 0），合成不确定度仅基于 $u_A$ 评估。"
 )
 
 _CONTRADICTORY_DEVICE_RE = re.compile(
@@ -377,6 +378,13 @@ class ReportAgent(BaseAgent):
             )
         if request.experiment_type == "generic_physics":
             mandatory_disclosures.append("Mode: Generic Physics (Statistical & Integrity Audit)")
+        exclusions = compute_data.get("grubbs_exclusions") or []
+        if exclusions:
+            mandatory_disclosures.append(
+                "V3-CL-02: Grubbs exclusions were applied before recomputing the reported results. "
+                "Use grubbs_exclusions as the authoritative records and disclose the channel, record ID, G, G_crit, and reason. "
+                "Use each channel's fit_n as the final fitted sample size."
+            )
 
         explicit_title = (
             semantics.get("experiment_name")
@@ -525,6 +533,9 @@ class ReportAgent(BaseAgent):
                 or ("SymPy 间接物理量求解" not in markdown_report)
             ):
                 markdown_report += self._build_verified_indirect_formula_appendix(compute_data)
+
+        if exclusions:
+            markdown_report += "\n\n" + format_grubbs_exclusion_disclosure(exclusions) + "\n"
 
         if request.experiment_type == "generic_physics" and "Mode: Generic Physics (Statistical & Integrity Audit)" not in markdown_report:
             markdown_report = "> **Mode: Generic Physics (Statistical & Integrity Audit)**\n\n" + markdown_report

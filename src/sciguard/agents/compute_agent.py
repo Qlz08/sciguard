@@ -246,7 +246,7 @@ class ComputeAgent(BaseAgent):
             ]
             if request.instrument_metadata_policy == "data_only_no_ledger":
                 known_limitations.append(
-                    "本数据集声明为无仪器台账纯数据表，已保留全部测量点，合成不确定度仅基于 u_A 评估，未计入仪器台账 u_B"
+                    "本数据集声明为无仪器台账纯数据表，跳过仪器元数据排除，合成不确定度仅基于 u_A 评估。"
                 )
             return self.make_artifact(
                 task_id=request.task_id,

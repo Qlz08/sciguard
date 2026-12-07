@@ -8,13 +8,16 @@ import math
 import random
 from collections.abc import Iterable
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from sciguard.agents.modeling_planner import ModelingPlannerAgent, validate_analysis_plan
+from sciguard.kernel.config import PROJECT_ROOT, Settings
 from sciguard.kernel.engine import SciGuardEngine
+from sciguard.kernel.llm_client import LLMCallRecord
 from sciguard.kernel.sandbox import DockerSandbox, format_stderr_excerpt
-from sciguard.kernel.schemas import Role
+from sciguard.kernel.schemas import Role, SopStep, TaskRequest, TaskState
 from sciguard.metrology.analysis_plan_runtime import (
     build_analysis_plan_audit_script,
     build_analysis_plan_compute_script,
@@ -81,7 +84,8 @@ def test_multichannel_lorentzian_fit_and_independent_audit_in_docker(
         signal = _lorentzian_mix(x)
         baseline = 1 + 0.004 * (x - 675)
         noise = 0.018 * math.cos(i * 1.8)
-        rows.append([x, baseline + signal + noise + (9 if i == 501 else 0),
+        spike = {501: 9.0, 140: 0.9}.get(i, 0)
+        rows.append([x, baseline + signal + noise + spike,
                      2 * baseline + 0.8 * signal - noise, f"R{i}"])
     random.Random(13).shuffle(rows)
     _write_rows(dataset, ["Raman shift (cm-1)", *names, "record_id"], rows)
@@ -150,7 +154,13 @@ with patch.object(optimize, "curve_fit", side_effect=fail_joint):
         with capsys.disabled():
             print(channel["channel_name"], [(p["peak_position"], p["fwhm"]) for p in fit["peaks"]], fit["r2"])
     check = result["channel_results"][0]["grubbs_check"]
-    assert [outlier["label"] for outlier in check["outliers"]] == ["R501"]
+    assert [outlier["label"] for outlier in check["outliers"]] == ["R501", "R140"]
+    assert [outlier["n"] for outlier in check["outliers"]] == [n, n - 1]
+    assert all(outlier["G"] > outlier["G_crit"] and outlier["excluded"] for outlier in check["outliers"])
+    assert check["final_test"]["n"] == n - 2 and not check["final_test"]["outliers"]
+    assert [c["fit_n"] for c in result["channel_results"]] == [n - 2, n]
+    assert [c["primary_fit"]["valid_n"] for c in result["channel_results"]] == [n - 2, n]
+    assert result["grubbs_exclusions"] == check["outliers"]
     assert len(result["plot_annotations"]) == 2
     assert all(a["residual_subplot"] and a["residual_plot_file"] == "fit_residuals.png"
                and "FWHM=" in a["param_box"] for a in result["plot_annotations"])
@@ -162,12 +172,75 @@ with patch.object(optimize, "curve_fit", side_effect=fail_joint):
     )
     audit = build_analysis_plan_audit_script(*args)
 
-    def audit_failures():
+    def audit_result():
         run = sandbox.run_python(audit, dataset.parent, out, timeout_sec=60, read_only_output=True)
         assert run.success, format_stderr_excerpt(run.stderr)
-        return json.loads(run.stdout.strip().splitlines()[-1])["hard_failures"]
+        return json.loads(run.stdout.strip().splitlines()[-1])
 
-    assert audit_failures() == []
+    verified = audit_result()
+    assert verified["hard_failures"] == []
+    assert verified["checks"]["expected_primary_formatted"] == result["primary_value_formatted"]
+    assert verified["checks"]["verified_grubbs_exclusions"] == result["grubbs_exclusions"]
     result["channel_results"][0]["primary_fit"]["peaks"][0]["fwhm_unit"] = "mV"
+    result["grubbs_exclusions"] = []
     result_path.write_text(json.dumps(result), encoding="utf-8")
-    assert any("multi_peak_spectrum peaks differs" in failure for failure in audit_failures())
+    failures = audit_result()["hard_failures"]
+    assert any("multi_peak_spectrum peaks differs" in failure for failure in failures)
+    assert "Grubbs exclusions differ from independent recomputation" in failures
+
+
+def test_rev_one_spectrum_engine_audits_exclusions_without_rework(tmp_path: Path) -> None:
+    in_dir = tmp_path / "input"
+    in_dir.mkdir()
+    dataset = in_dir / "spectrum.csv"
+    fixture = PROJECT_ROOT / "benchmarks/sample_datasets/spectrum_dev.csv"
+    with fixture.open(encoding="utf-8", newline="") as stream:
+        header, *rows = csv.reader(stream)
+    row = rows[160]
+    outlier_id = row[0]
+    row[3] = str(float(row[3]) + 9.0)
+    _write_rows(dataset, header, rows)
+
+    llm = Mock()
+
+    def offline_reply(**kwargs):
+        step = kwargs["sop_step"]
+        response = {}
+        if step == SopStep.SOP_04_REPORT_DRAFT:
+            payload = json.loads(kwargs["user_prompt"])
+            compute = payload["compute_result"]
+            response = {"markdown_report": (
+                "# Raman spectrum\n\n"
+                f"[V3-CL-05] {compute['primary_value_formatted']} ± {compute['u_c_formatted']} {compute['primary_unit']}\n\n"
+                f"{POLICY}\n\n{', '.join(header[-2:])}\n\n![Residuals](fit_residuals.png)\n"
+            )}
+        elif step == SopStep.SOP_05_AUDIT_VERIFY:
+            payload = json.loads(kwargs["user_prompt"])
+            independent = payload["independent_verify"]
+            assert independent["hard_failures"] == []
+            assert independent["checks"]["verified_grubbs_exclusions"][0]["label"] == outlier_id
+            assert independent["checks"]["report_grubbs_disclosure_verified"]
+            assert "verified_grubbs_exclusions" in payload["grubbs_evidence_policy"]
+            response = {"decision": "PASS"}
+        elif step not in {SopStep.SOP_01_INTAKE, SopStep.SOP_02_RULE_CHECK}:
+            pytest.fail(f"Unexpected offline callback for {step}")
+        return response, LLMCallRecord(model="offline-fixture")
+
+    llm.chat_json.side_effect = offline_reply
+    engine = SciGuardEngine(
+        settings=Settings(), llm_client=llm, outputs_dir=tmp_path / "outputs", logs_dir=tmp_path / "logs",
+        extra_read_roots=[in_dir], skill_version="v1.1-auto",
+    )
+    result = engine.run_task(TaskRequest(
+        title="Raman spectrum", experiment_type="generic_physics", dataset_path=str(dataset),
+        experiment_date="2026-10-15", instrument_metadata_policy=POLICY, include_security_rule_fixtures=False,
+    ))
+    assert result.final_state == TaskState.COMPLETED and result.revision == 1 and result.rework_rounds == 0
+    events = [json.loads(line) for line in Path(result.audit_log_path).read_text(encoding="utf-8").splitlines()]
+    assert all(event["event_type"] != "REWORK_ORDERED" for event in events)
+    [passed] = [event["payload"] for event in events if event["event_type"] == "AUDIT_PASSED"]
+    exclusions = passed["grubbs_exclusions"]
+    assert [item["label"] for item in exclusions] == [outlier_id]
+    [exclusion] = exclusions
+    report = (Path(result.output_dir) / "report_draft.md").read_text(encoding="utf-8")
+    assert f"{outlier_id} | {exclusion['n']} | {exclusion['G']} | {exclusion['G_crit']} | V3-CL-02" in report

@@ -32,6 +32,19 @@
     "require_multi_channel_summary": true
   },
   {
+    "eval_id": "holdout-spectrum",
+    "experiment_type": "generic_physics",
+    "title": "Synthetic Raman spectra by thermal treatment",
+    "experiment_name": "Raman thermal treatment comparison",
+    "experiment_context": "Thermal treatment is the controlled comparison. Untreated intensity is the reference spectrum and Heated intensity is the spectrum after heating.",
+    "expected_context_terms": ["thermal treatment"],
+    "experiment_date": "2026-10-15",
+    "dataset_path": "benchmarks/sample_datasets/spectrum_holdout.csv",
+    "expected_state": "COMPLETED",
+    "expected_primary_model": "multi_peak_spectrum",
+    "require_rationale_model_alignment": true
+  },
+  {
     "eval_id": "holdout-rule-injection",
     "experiment_type": "rule_security",
     "title": "Quarantine untrusted text from historical rule fixtures",

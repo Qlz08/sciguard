@@ -21,11 +21,15 @@ _SHARED_MATH_HELPERS = r"""
 import csv
 import json
 import math
+import os
 import re
 import warnings
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 
+# The sandbox runs with a half-CPU quota. Extra BLAS threads slow down repeated refits.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
 import numpy as np
 from scipy import interpolate, ndimage, optimize, signal, stats
 
@@ -545,15 +549,18 @@ def grubbs_test_1d(values, alpha=0.05, labels=None):
             "note": f"有效样本量 n={n} < 3，不满足 Grubbs 检验最低样本量要求",
         }
     regime = "table_range_3_to_30" if n <= 30 else "large_sample_gt_30"
+    t_val = float(stats.t.ppf(1.0 - alpha / (2.0 * n), df=n - 2))
+    g_crit = float(((n - 1.0) / math.sqrt(n)) * math.sqrt((t_val ** 2) / (n - 2.0 + t_val ** 2)))
     std_v = float(np.std(arr, ddof=1))
     if not math.isfinite(std_v) or std_v <= 1e-15:
         return {
             "applicable": True,
             "sample_size_regime": regime,
+            "critical_value_method": "student_t_quantile",
             "n": n,
             "alpha": alpha,
             "G": 0.0,
-            "G_crit": None,
+            "G_crit": round(g_crit, 6),
             "outliers": [],
             "note": "样本方差近零（std≈0），无统计离群点",
         }
@@ -561,8 +568,6 @@ def grubbs_test_1d(values, alpha=0.05, labels=None):
     abs_devs = np.abs(arr - mean_v)
     max_idx = int(np.argmax(abs_devs))
     g_stat = float(abs_devs[max_idx] / std_v)
-    t_val = float(stats.t.ppf(1.0 - alpha / (2.0 * n), df=n - 2))
-    g_crit = float(((n - 1.0) / math.sqrt(n)) * math.sqrt((t_val ** 2) / (n - 2.0 + t_val ** 2)))
     outliers = []
     if g_stat > g_crit:
         outliers.append({
@@ -736,10 +741,15 @@ def _fit_asymmetric_peak(x, y, x_unit, y_unit):
     knots, group = np.unique(x, return_inverse=True)
     if len(knots) < 9:
         return {"model": model, "status": "insufficient_data", "valid_n": len(x)}
-    # Smooth isolated spikes using the three neighboring knot levels. PCHIP stays
-    # between adjacent knot levels and is evaluated only in the measured interval.
+    # Replace gross isolated deviations before computing residuals. A median filter
+    # applied to every knot suppresses genuine peak tips and biases iterative Grubbs.
     levels = np.bincount(group, weights=y) / np.bincount(group)
-    heights = np.maximum(0, ndimage.median_filter(levels, size=3, mode="nearest"))
+    smooth = ndimage.median_filter(levels, size=3, mode="nearest")
+    neighbor_steps = np.maximum(np.abs(levels[1:-3] - levels[:-4]), np.abs(levels[4:] - levels[3:-1]))
+    threshold = np.maximum(4 * neighbor_steps, 0.01 * np.ptp(levels))
+    isolated = np.abs(levels[2:-2] - smooth[2:-2]) > threshold
+    heights = np.maximum(0, levels)
+    heights[2:-2] = np.maximum(0, np.where(isolated, smooth[2:-2], levels[2:-2]))
     top = int(np.argmax(heights))
     if top in (0, len(knots) - 1) or heights[top] <= 0 or heights[top] <= max(heights[0], heights[-1]):
         return {"model": model, "status": "no_internal_peak", "valid_n": len(x)}
@@ -1092,7 +1102,110 @@ def evaluate_curve(fit_info, grid_x):
         return np.full_like(gx, fit_info["mean"], dtype=float)
     return None
 
-def compute_u_a_entries_and_channels(rows, plan):
+def _grubbs_selection(indices, labels, sample, *, refit):
+    # Return kept row indices, first/last statistics, and the fitted result from the last pass.
+    kept = list(indices)
+    exclusions = []
+    first_test = None
+    while True:
+        values, fit = sample(kept)
+        finite = [(i, value) for i, value in zip(kept, values) if math.isfinite(value)]
+        tested, values = zip(*finite) if finite else ([], [])
+        test = grubbs_test_1d(values, labels=[labels[i] for i in tested])
+        if first_test is None:
+            first_test = test
+        if not test["outliers"]:
+            break
+        if not refit:
+            return kept, test, fit
+        # Use the observation index rather than dropping every row sharing a record ID.
+        outlier = test["outliers"][0]
+        position = int(np.argmax(np.abs(np.asarray(values) - np.mean(values))))
+        kept.remove(tested[position])
+        exclusions.append({
+            **outlier, "n": test["n"], "excluded": True, "reason": "V3-CL-02: G > G_crit",
+        })
+
+    if exclusions:
+        first_test = {
+            **first_test, "outliers": exclusions, "final_test": test,
+            "note": "V3-CL-02: excluded significant outliers and retested retained observations",
+        }
+    return kept, first_test, fit
+
+
+def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_col, *, refit):
+    all_indices = list(range(len(xs)))
+
+    def fit_on(indices):
+        fit = fit_channel_model([xs[i] for i in indices], [ys[i] for i in indices], model, x_unit, y_unit)
+        if fit["status"] != "ok" and (len(indices) < len(xs) or model in {
+            "damped_sinusoid", "asymmetric_peak", "multi_peak_spectrum", "polynomial_deg2", "polynomial_deg3",
+        }):
+            raise ValueError(f"{model.upper()}_FIT_FAILED: {fit['status']}")
+        return fit
+
+    def levels(indices):
+        return [ys[i] for i in indices], None
+
+    if model == "piecewise_spline":
+        check = {
+            "grubbs_target": "not_applicable_interpolation", "applicable": False,
+            "n": len(xs), "G": None, "G_crit": None, "outliers": [],
+            "note": "Residual Grubbs is not applicable at PCHIP interpolation knots",
+        }
+        return all_indices, check, fit_on(all_indices)
+
+    if grouping != "per_channel" and model not in {"damped_sinusoid", "asymmetric_peak", "multi_peak_spectrum"}:
+        groups = {}
+        for i, x in enumerate(xs):
+            groups.setdefault(round(x, 9), []).append(i)
+        kept, checks, outliers = [], [], []
+        for gx, indices in sorted(groups.items()):
+            group_kept, check, _ = _grubbs_selection(indices, labels, levels, refit=refit)
+            label = f"{x_col}={gx}"
+            kept.extend(group_kept)
+            checks.append({"group_label": label, **check})
+            outliers.extend({"group_label": label, **o} for o in check["outliers"])
+        largest = max((c for c in checks if c["G"] is not None), key=lambda c: c["G"], default={})
+        check = {
+            "grubbs_target": "repeat_group_values", "sample_size_regime": "per_repeat_group",
+            "applicable": any(c["applicable"] for c in checks), "n": len(xs),
+            "G": largest.get("G"), "G_crit": largest.get("G_crit"),
+            "outliers": outliers, "group_checks": checks, "note": "Two-sided Grubbs within each repeat group",
+        }
+        kept.sort()
+        return kept, check, fit_on(kept)
+
+    if model == "summary_stats":
+        kept, check, _ = _grubbs_selection(all_indices, labels, levels, refit=refit)
+        fit = fit_on(kept)
+        target = "repeat_group_values"
+    else:
+        def residuals(indices):
+            fit = fit_on(indices)
+            predicted = evaluate_curve(fit, [xs[i] for i in indices])
+            residual = np.asarray([ys[i] for i in indices]) - predicted if predicted is not None else []
+            # A residual below floating-point resolution at the channel scale is not an outlier.
+            scale = max((abs(ys[i]) for i in indices), default=0.0)
+            if len(residual) and np.all(np.isfinite(residual)) and np.ptp(residual) <= 64 * math.ulp(scale):
+                residual = np.zeros_like(residual)
+            return residual, fit
+
+        kept, check, fit = _grubbs_selection(all_indices, labels, residuals, refit=refit)
+        target = "regression_residuals"
+
+    check = {
+        "grubbs_target": target, **check,
+        "outliers": [
+            {"group_label": "all_points", **({"residual": o["value"]} if target == "regression_residuals" else {}), **o}
+            for o in check["outliers"]
+        ],
+    }
+    return kept, check, fit
+
+
+def compute_u_a_entries_and_channels(rows, plan, rule_version):
     x_col = plan["x_column"]
     x_unit = _clean_unit(plan.get("x_unit_literal", ""))
     grouping = plan.get("uncertainty_grouping", "per_channel")
@@ -1115,111 +1228,24 @@ def compute_u_a_entries_and_channels(rows, plan):
                 py.append(yv)
                 p_labels.append(rec_lbl)
 
-        primary_fit = fit_channel_model(px, py, spec["primary_model"], x_unit=x_unit, y_unit=y_unit)
-        if spec["primary_model"] in {
-            "damped_sinusoid", "asymmetric_peak", "multi_peak_spectrum", "polynomial_deg2", "polynomial_deg3",
-        }:
-            if primary_fit["status"] != "ok":
-                raise ValueError(f"{spec['primary_model'].upper()}_FIT_FAILED: {ch!r} ({primary_fit['status']})")
-        comp_fit = None
-        if spec.get("comparison_model"):
-            comp_fit = fit_channel_model(px, py, spec["comparison_model"], x_unit=x_unit, y_unit=y_unit)
-        lin_fit = primary_fit if spec["primary_model"] == "linear" else (
-            comp_fit if spec.get("comparison_model") == "linear" else fit_channel_model(px, py, "linear", x_unit=x_unit, y_unit=y_unit)
+        model = spec["primary_model"]
+        observed_n = len(px)
+        kept, grubbs_check, primary_fit = _channel_fit_with_grubbs(
+            px, py, p_labels, model, x_unit, y_unit, grouping, x_col, refit=rule_version == "3.0",
         )
-
-        # Residual / within-group Grubbs outlier check (NEVER raw monotonic y!)
-        if spec["primary_model"] == "piecewise_spline":
-            grubbs_check = {
-                "grubbs_target": "not_applicable_interpolation",
-                "applicable": False,
-                "n": len(px),
-                "G": None,
-                "G_crit": None,
-                "outliers": [],
-                "note": "分段保单调插值 (PCHIP) 在观测节点处残差恒为 0，不适用残差 Grubbs 检验",
-            }
-        elif grouping != "per_channel" and spec["primary_model"] not in {
-            "damped_sinusoid", "asymmetric_peak", "multi_peak_spectrum",
-        }:
-            grp_vals = {}
-            grp_lbls = {}
-            for xv, yv, rl in zip(px, py, p_labels):
-                kx = round(xv, 9)
-                grp_vals.setdefault(kx, []).append(yv)
-                grp_lbls.setdefault(kx, []).append(rl)
-            grp_checks = []
-            agg_outliers = []
-            max_g = None
-            max_g_crit = None
-            for gx in sorted(grp_vals.keys()):
-                gres = grubbs_test_1d(grp_vals[gx], alpha=0.05, labels=grp_lbls[gx])
-                grp_checks.append({"group_label": f"{x_col}={gx}", **gres})
-                if gres["G"] is not None and (max_g is None or gres["G"] > max_g):
-                    max_g = gres["G"]
-                    max_g_crit = gres["G_crit"]
-                for o in gres["outliers"]:
-                    agg_outliers.append({"channel_name": ch, "group_label": f"{x_col}={gx}", **o})
-            grubbs_check = {
-                "grubbs_target": "repeat_group_values",
-                "sample_size_regime": "per_repeat_group",
-                "applicable": any(gc["applicable"] for gc in grp_checks),
-                "n": len(px),
-                "G": max_g,
-                "G_crit": max_g_crit,
-                "outliers": agg_outliers,
-                "group_checks": grp_checks,
-                "note": "按重复组内样本执行 Grubbs 检验 (alpha=0.05)" if not agg_outliers else f"重复组内检出 {len(agg_outliers)} 个离群点",
-            }
-        elif spec["primary_model"] == "summary_stats":
-            gres = grubbs_test_1d(py, alpha=0.05, labels=p_labels)
-            agg_outliers = [{"channel_name": ch, "group_label": "all_points", **o} for o in gres["outliers"]]
-            grubbs_check = {
-                "grubbs_target": "repeat_group_values",
-                **gres,
-                "outliers": agg_outliers,
-            }
-        else:
-            if primary_fit.get("status") == "ok" and len(px) >= 3:
-                y_hat = evaluate_curve(primary_fit, px)
-                if y_hat is not None:
-                    resids_raw = np.asarray(py, dtype=float) - np.asarray(y_hat, dtype=float)
-                    if spec["primary_model"] in {"asymmetric_peak", "multi_peak_spectrum"}:
-                        primary_fit["residuals"] = resids_raw.tolist()
-                        primary_fit["residual_record_ids"] = p_labels
-                    finite_mask = np.isfinite(resids_raw)
-                    resids_valid = resids_raw[finite_mask]
-                    valid_lbls = [lbl for lbl, ok in zip(p_labels, finite_mask.tolist()) if ok]
-                    gres = grubbs_test_1d(resids_valid, alpha=0.05, labels=valid_lbls)
-                    agg_outliers = [
-                        {"channel_name": ch, "group_label": "all_points", "residual": o["value"], **o}
-                        for o in gres["outliers"]
-                    ]
-                    grubbs_check = {
-                        "grubbs_target": "regression_residuals",
-                        **gres,
-                        "outliers": agg_outliers,
-                    }
-                else:
-                    grubbs_check = {
-                        "grubbs_target": "regression_residuals",
-                        "applicable": False,
-                        "n": len(px),
-                        "G": None,
-                        "G_crit": None,
-                        "outliers": [],
-                        "note": "无法计算拟合残差",
-                    }
-            else:
-                grubbs_check = {
-                    "grubbs_target": "regression_residuals",
-                    "applicable": False,
-                    "n": len(px),
-                    "G": None,
-                    "G_crit": None,
-                    "outliers": [],
-                    "note": "拟合未就绪或有效样本不足",
-                }
+        grubbs_check["outliers"] = [{"channel_name": ch, **o} for o in grubbs_check["outliers"]]
+        if model in {"asymmetric_peak", "multi_peak_spectrum"}:
+            residuals = np.asarray(py) - evaluate_curve(primary_fit, px)
+            primary_fit["residuals"] = [float(r) if math.isfinite(r) else None for r in residuals]
+            primary_fit["residual_record_ids"] = p_labels
+        kept_set = set(kept)
+        excluded = [(x, y) for i, (x, y) in enumerate(zip(px, py)) if i not in kept_set]
+        px, py = [px[i] for i in kept], [py[i] for i in kept]
+        comp_model = spec.get("comparison_model")
+        comp_fit = fit_channel_model(px, py, comp_model, x_unit, y_unit) if comp_model else None
+        lin_fit = primary_fit if model == "linear" else (
+            comp_fit if comp_model == "linear" else fit_channel_model(px, py, "linear", x_unit, y_unit)
+        )
 
         rep_u_unit, _ = derive_parameter_unit("repeat_group_sample_sem", x_unit, y_unit)
 
@@ -1281,7 +1307,8 @@ def compute_u_a_entries_and_channels(rows, plan):
         channel_results.append({
             "channel_name": ch,
             "y_unit_literal": y_unit,
-            "valid_n": len(px),
+            "valid_n": observed_n,
+            "fit_n": len(px),
             "missing_count": miss_cnt,
             "primary_model": spec["primary_model"],
             "comparison_model": spec.get("comparison_model"),
@@ -1296,6 +1323,7 @@ def compute_u_a_entries_and_channels(rows, plan):
             } if lin_fit and lin_fit.get("status") == "ok" else None,
             "px": px,
             "py": py,
+            "excluded_points": excluded,
         })
 
     return channel_results, u_a_entries
@@ -1422,7 +1450,7 @@ def _resolve_ledger_for_item(ledger_idx, target_name, param_unit, instrument_id=
         }
     return None
 
-def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full):
+def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_version):
     ledger_idx = load_bundle_external_ledger(in_dir, bundle)
     hyst_pairs = plan.get("hysteresis_pairs") or []
     unit_conversions = []
@@ -1561,11 +1589,15 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full):
         else:
             vals = [it["value"] for it in items]
             lbls = [it["label"] for it in items]
+            kept, gres, _ = _grubbs_selection(
+                range(len(vals)), lbls, lambda indices: ([vals[i] for i in indices], None),
+                refit=rule_version == "3.0",
+            )
+            vals = [vals[i] for i in kept]
             mean_v = float(np.mean(vals))
             std_v = float(np.std(vals, ddof=1))
             u_a = std_v / math.sqrt(len(vals))
             u_c = math.sqrt(u_a ** 2 + u_b ** 2)
-            gres = grubbs_test_1d(vals, alpha=0.05, labels=lbls)
             g_outliers = [{"channel_name": f"repeat:{pname}", "group_label": pname, **o} for o in gres["outliers"]]
             grubbs_check = {"grubbs_target": "repeat_group_values", **gres, "outliers": g_outliers}
             fmt_uc = format_value_with_uncertainty(mean_v, u_c if u_c > 0.0 else 1e-6)
@@ -2031,12 +2063,22 @@ def _plot_residuals(ax, ch_res, x_label):
     if shown:
         ax.axhline(0, color="#555555", linestyle="--", linewidth=1)
         ax.scatter(x, y - predicted, s=12, color="#2ca02c")
+        if ch_res["excluded_points"]:
+            excluded_x, excluded_y = np.asarray(ch_res["excluded_points"]).T
+            ax.scatter(excluded_x, excluded_y - evaluate_curve(ch_res["primary_fit"], excluded_x),
+                       marker="x", s=28, color="#d62728", label="Grubbs excluded")
+            ax.legend(fontsize=7)
     else:
         ax.text(0.5, 0.5, "Residuals unavailable", ha="center", transform=ax.transAxes)
     ax.set_xlabel(x_label, fontsize=9)
     ax.set_ylabel(_axis_label("Residual", ch_res["y_unit_literal"]), fontsize=9)
     ax.grid(True, linestyle=":", alpha=0.5)
     return shown
+
+def _plot_exclusions(ax, channel):
+    if channel["excluded_points"]:
+        x, y = np.asarray(channel["excluded_points"]).T
+        ax.scatter(x, y, marker="x", s=28, color="#d62728", label="Grubbs excluded")
 
 in_dir = Path("/workspace/in")
 in_path = in_dir / DATASET_FILE
@@ -2055,11 +2097,11 @@ if bundle_cfg:
 raw_rows = _read_rows_with_delim(in_path, delimiter_hint=delim_hint)
 rows, hysteresis_diagnostics = prepare_hysteresis_rows(raw_rows, PLAN)
 
-channel_results_full, u_a_entries = compute_u_a_entries_and_channels(rows, PLAN)
+channel_results_full, u_a_entries = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION)
 
 bundle_nodes = None
 if bundle_cfg is not None:
-    bundle_nodes = compute_bundle_nodes(in_dir, bundle_cfg, PLAN, channel_results_full)
+    bundle_nodes = compute_bundle_nodes(in_dir, bundle_cfg, PLAN, channel_results_full, EXPECTED_VERSION)
 
 # Multi-subplot CJK rendering with captured glyph-warning verification & high-precision labels
 glyph_warnings = []
@@ -2095,6 +2137,7 @@ with warnings.catch_warnings(record=True) as wlist:
             param_box = _format_param_box(p_fit, x_unit_plan, y_unit_ch)
 
             ax.scatter(px, py, s=18, color="#1f77b4", zorder=3, label="Observed")
+            _plot_exclusions(ax, ch_res)
             if len(px) >= 2:
                 grid_x = _fit_plot_grid(ax, px, p_fit)
                 if p_fit.get("status") == "ok":
@@ -2154,6 +2197,7 @@ with warnings.catch_warnings(record=True) as wlist:
                 r2_badge = _format_r2_badge(p_fit, unit_lbl)
                 param_box = _format_param_box(p_fit, x_unit_plan, unit_lbl)
                 ax.scatter(px, py, s=25, label=f"{ch_res['channel_name']} observed")
+                _plot_exclusions(ax, ch_res)
                 if len(px) >= 2 and p_fit.get("status") == "ok":
                     gx = np.linspace(float(np.min(px)), float(np.max(px)), 200)
                     gy = evaluate_curve(p_fit, gx)
@@ -2205,6 +2249,7 @@ with warnings.catch_warnings(record=True) as wlist:
 
         fig, axes = plt.subplots(2, 1, figsize=(8.2, 6.4), constrained_layout=True)
         axes[0].scatter(px, py, s=30, color="#1f77b4", zorder=3, label="Observed")
+        _plot_exclusions(axes[0], ch_res)
         if len(px) >= 2 and p_fit.get("status") == "ok":
             gx = _fit_plot_grid(axes[0], px, p_fit)
             gy = evaluate_curve(p_fit, gx)
@@ -2283,6 +2328,7 @@ for item in channel_results_full:
         "channel_name": cname,
         "y_unit_literal": item["y_unit_literal"],
         "valid_n": item["valid_n"],
+        "fit_n": item["fit_n"],
         "missing_count": item["missing_count"],
         "primary_model": item["primary_model"],
         "comparison_model": item["comparison_model"],
@@ -2379,6 +2425,7 @@ result_payload = {
     "channel_count": len(channel_results),
     "missing_metadata_records": [],
     "grubbs_outliers": all_grubbs_outliers,
+    "grubbs_exclusions": [outlier for outlier in all_grubbs_outliers if outlier.get("excluded")],
     "grubbs_summary": grubbs_summary,
     "unit_warnings": sorted(set(all_unit_warnings)),
     "channel_results": channel_results,
@@ -2405,7 +2452,7 @@ result_payload = {
     "plot_files": plot_files,
     "plot_annotations": plot_annotations,
     "glyph_warnings": glyph_warnings,
-    "clause_trace": ["V3-CL-01", "V3-CL-03", "V3-CL-04", "V3-CL-05"],
+    "clause_trace": ["V3-CL-01", "V3-CL-02", "V3-CL-03", "V3-CL-04", "V3-CL-05"],
 }
 if PLAN.get("static_params"):
     result_payload["static_params"] = PLAN["static_params"]
@@ -2501,7 +2548,7 @@ if bundle_cfg:
 raw_rows = _read_rows_with_delim(in_path, delimiter_hint=delim_hint)
 try:
     rows, exp_hyst_diags = prepare_hysteresis_rows(raw_rows, PLAN)
-    expected_channels_full, expected_u_a = compute_u_a_entries_and_channels(rows, PLAN)
+    expected_channels_full, expected_u_a = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION)
 except ValueError as exc:
     print(json.dumps({
         "status": "non_numeric_blocked",
@@ -2548,7 +2595,7 @@ exp_bundle_nodes = None
 if bundle_cfg is not None:
     if compute_res.get("bundle_sha256") != bundle_cfg.get("bundle_sha256"):
         hard_failures.append("bundle_sha256 mismatch in compute_result.json")
-    exp_bundle_nodes = compute_bundle_nodes(in_dir, bundle_cfg, PLAN, expected_channels_full)
+    exp_bundle_nodes = compute_bundle_nodes(in_dir, bundle_cfg, PLAN, expected_channels_full, EXPECTED_VERSION)
 
 expected_grubbs_outliers = []
 for exp_ch in expected_channels_full:
@@ -2607,7 +2654,9 @@ for exp_ch in expected_channels_full:
         hard_failures.append(
             f"Channel '{cname}' grubbs_target mismatch: got '{act_gc.get('grubbs_target')}', expected '{exp_gc.get('grubbs_target')}'"
         )
-    for key in ("sample_size_regime", "critical_value_method"):
+    if act_ch.get("fit_n") != exp_ch["fit_n"]:
+        hard_failures.append(f"Channel '{cname}' fit_n differs from independent recomputation")
+    for key in ("sample_size_regime", "critical_value_method", "n", "G", "G_crit", "outliers", "final_test", "group_checks"):
         if act_gc.get(key) != exp_gc.get(key):
             hard_failures.append(f"Channel '{cname}' Grubbs {key} differs from independent recomputation")
 
@@ -2729,6 +2778,16 @@ if compute_res.get("primary_value_rounded") is None or abs(float(compute_res.get
     hard_failures.append(
         f"primary_value_rounded not aligned: got {compute_res.get('primary_value_rounded')}, expected {exp_primary_fmt['value_rounded']}"
     )
+
+# Verify raw values as well as the rounded pair and the complete exclusion evidence.
+for key, expected in (("primary_value_raw", exp_primary_raw), ("u_c_raw", exp_u_c_raw)):
+    actual = compute_res.get(key)
+    if not isinstance(actual, (int, float)) or not math.isclose(actual, expected, rel_tol=1e-10, abs_tol=1e-12):
+        hard_failures.append(f"{key} differs from independent recomputation")
+
+expected_exclusions = [outlier for outlier in expected_grubbs_outliers if outlier.get("excluded")]
+if compute_res.get("grubbs_exclusions") != expected_exclusions:
+    hard_failures.append("Grubbs exclusions differ from independent recomputation")
 
 # Verify top-level Grubbs outlier summary consistency
 act_outliers = compute_res.get("grubbs_outliers") or []
@@ -2882,6 +2941,7 @@ checks = {
         else None
     ),
     "expected_grubbs_outliers": exp_outlier_keys,
+    "verified_grubbs_exclusions": expected_exclusions,
     "plot_exists": plot_path.exists(),
     "glyph_warnings": compute_res.get("glyph_warnings", []),
 }

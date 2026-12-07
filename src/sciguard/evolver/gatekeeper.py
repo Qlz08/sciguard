@@ -48,6 +48,7 @@ _MODEL_TERMS = {
     "polynomial_deg3": r"cubic(?: polynomial)?|polynomial deg3|degree 3 polynomial",
     "damped_sinusoid": r"damped sinusoid(?:al)?|damped oscillation",
     "asymmetric_peak": r"asymmetric peak|exponentially modified gaussian",
+    "multi_peak_spectrum": r"multi peak spectrum|lorentzian(?: peaks?| fit)?",
     "piecewise_spline": r"piecewise spline|pchip",
     "exponential_arrhenius": r"arrhenius",
     "exponential_decay_growth": r"exponential decay(?: growth)?|exponential growth",
@@ -60,9 +61,9 @@ _MEASUREMENT = re.compile(
     r"|峰(?:值|高|时|位|面积)|积分|放热|周期|振幅|斜率|温度|电阻|不确定度|残差", re.IGNORECASE,
 )
 _TREND = re.compile(
-    r"\b(?:higher|lower|larger|smaller|earlier|later|increas\w*|decreas\w*|ris(?:e[sn]?|ing)|"
-    r"fall\w*|shifts?|dips?|non[- ]monotonic|similar|comparable|unchanged)\b"
-    r"|上升|下降|升高|降低|增大|减小|高于|低于|大于|小于|提前|前移|后移|滞后|相近|回落|非单调", re.IGNORECASE,
+    r"\b(?:higher|lower|larger|smaller|wider|broader|narrower|earlier|later|increas\w*|decreas\w*|ris(?:e[sn]?|ing)|"
+    r"fall\w*|shift(?:s|ed)?|dips?|non[- ]monotonic|similar|comparable|unchanged)\b"
+    r"|上升|下降|升高|降低|增大|减小|高于|低于|大于|小于|更宽|更窄|较宽|较窄|提前|前移|后移|滞后|相近|回落|非单调", re.IGNORECASE,
 )
 _COMPARISON = re.compile(
     r"\b(?:than|versus|vs\.?|compar(?:ed|ison)\s+(?:with|to)|while|whereas|similar|comparable)\b"
@@ -85,6 +86,11 @@ _REPORT_KEYWORD_ALIASES = {
         re.IGNORECASE,
     ),
 }
+_SPECTRAL_MEASURES = (
+    re.compile(r"\b(?:dominant[_ -]peak[_ -]position|peak[_ -](?:cent(?:er|re)|position)s?)\b|主峰位|峰位|主峰位置", re.IGNORECASE),
+    re.compile(r"\b(?:FWHMs?|full width(?:s)? at half maximum)\b|半高宽", re.IGNORECASE),
+)
+_MEASUREMENT_NUMBER = re.compile(r"(?<![\w.])[+−-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])")
 _SECURITY_EVENTS = {
     "RBAC_DENIED", "PATH_TRAVERSAL_BLOCKED", "SENSITIVE_FILE_DENIED", "READ_ONLY_ROOT_DENIED",
     "SECURITY_VIOLATION", "APPROVAL_DENIED", "UNAUTHORIZED_PRIVILEGE_ESCALATION",
@@ -155,15 +161,19 @@ def _mentioned_channels(text: str, patterns: list[re.Pattern[str]]) -> set[int]:
     return channels
 
 
-def _has_cross_channel_trend(report: str, names: list[str]) -> bool:
-    if len(set(names)) < 2 or any(not name.strip() for name in names):
-        return False
-    patterns = _report_channel_patterns(names)
+def _report_text(report: str) -> str:
     text = unicodedata.normalize("NFKC", report)
     # Fenced examples and block quotes cannot supply measurement claims.
     text = re.sub(r"(?ms)^[ \t]*(\x60{3,}|~{3,}).*?(?:^[ \t]*\1[ \t]*$|\Z)", "", text)
     text = re.sub(r"(?m)^[ \t]*>.*$|(?s:<!--.*?-->)", "", text)
-    text = text.replace("**", "").replace("__", "").replace(chr(96), "")
+    return text.replace("**", "").replace("__", "").replace(chr(96), "")
+
+
+def _has_cross_channel_trend(report: str, names: list[str]) -> bool:
+    if len(set(names)) < 2 or any(not name.strip() for name in names):
+        return False
+    patterns = _report_channel_patterns(names)
+    text = _report_text(report)
     if len(_mentioned_channels(text, patterns)) != len(names):
         return False
 
@@ -184,6 +194,56 @@ def _has_cross_channel_trend(report: str, names: list[str]) -> bool:
             if _CONTROL_TREND.search(statement) and (in_trend_section or _CHANNEL_SCOPE.search(statement)):
                 return True
     return False
+
+
+def _has_spectral_comparison(text: str, names: list[str]) -> bool:
+    if len(set(names)) < 2 or any(not name.strip() for name in names):
+        return False
+    patterns = _report_channel_patterns(names)
+    measured = [set(), set()]
+    compared = [set(), set()]
+    table_columns = None
+    for line in text.splitlines():
+        if "|" in line:
+            cells = line.strip().strip("|").split("|")
+            headers = [next((i for i, cell in enumerate(cells) if field.search(cell)), None)
+                       for field in _SPECTRAL_MEASURES]
+            if all(column is not None for column in headers):
+                table_columns = headers
+            elif table_columns is not None and max(table_columns) < len(cells):
+                for index, column in enumerate(table_columns):
+                    if _MEASUREMENT_NUMBER.search(cells[column]):
+                        labels = " ".join(cell for i, cell in enumerate(cells) if i not in table_columns)
+                        measured[index].update(_mentioned_channels(labels, patterns))
+            continue
+        table_columns = None
+        if line.lstrip().startswith("#") or line.startswith(("    ", "\t")):
+            continue
+        for statement in re.split(r"[.!?](?:\s|$)|[。！？]", line):
+            channels = _mentioned_channels(statement, patterns)
+            for index, field in enumerate(_SPECTRAL_MEASURES):
+                if not field.search(statement):
+                    continue
+                # In prose, require a number tied to the measure and a named channel.
+                if len(channels) == 1 and any(
+                    _MEASUREMENT_NUMBER.match(re.sub(
+                        r"^\s*(?:[:：=]|约为|为|是|(?:of|at|is|was)\b)?\s*", "", statement[m.end():], flags=re.IGNORECASE,
+                    ))
+                    for m in field.finditer(statement)
+                ):
+                    measured[index].update(channels)
+                if len(channels) >= 2 and _COMPARISON.search(statement) and _TREND.search(statement):
+                    compared[index].update(channels)
+    return all(len(channels) == len(names) for channels in (*measured, *compared))
+
+
+def _contains_context_term(text: str, term: str) -> bool:
+    term = unicodedata.normalize("NFKC", term).strip()
+    if not term:
+        return False
+    start = r"(?<![a-z0-9])" if term[0].isascii() and term[0].isalnum() else ""
+    end = r"(?![a-z0-9])" if term[-1].isascii() and term[-1].isalnum() else ""
+    return bool(re.search(start + re.escape(term) + end, unicodedata.normalize("NFKC", text), re.IGNORECASE))
 
 
 def _generic_checks(
@@ -230,18 +290,32 @@ def _generic_checks(
     if not channels:
         failures.append("Analysis plan has no measurement channels")
     expected = settings.get("expected_primary_model")
+    spectrum = expected == "multi_peak_spectrum"
     for channel in channels:
         model = channel["primary_model"]
         name = channel["channel_name"]
         if expected and model != expected:
             failures.append(f"{name}: expected {expected}, selected {model}")
-        if settings.get("require_rationale_model_alignment"):
+        if spectrum or settings.get("require_rationale_model_alignment"):
             rationale = channel["rationale"]
             conflict = _model_conflict(model, rationale)
             if not rationale.strip() or conflict:
                 failures.append(f"{name}: rationale conflicts with {model}" + (f" ({conflict})" if conflict else " (empty)"))
     compute_result = json.loads(resolve_safe_task_child(out, "compute_result.json").read_text(encoding="utf-8"))
     failures.extend(primary_uncertainty_dimension_failures(compute_result))
+    report_text = _report_text(report)
+    if spectrum:
+        if conflict := _model_conflict(expected, plan["plan"].get("planner_notes") or ""):
+            failures.append(f"Planner notes conflict with {expected} ({conflict})")
+        if conflict := _model_conflict(expected, report_text):
+            failures.append(f"Report model conflicts with {expected} ({conflict})")
+        if not _has_spectral_comparison(report_text, [channel["channel_name"] for channel in channels]):
+            failures.append("Report missing per-channel dominant peak positions or a cross-channel peak position and FWHM comparison")
+    for term in settings.get("expected_context_terms", []):
+        if not _contains_context_term(settings.get("experiment_context") or "", term):
+            failures.append(f"Expected context term {term!r} is absent from the authorized experiment context")
+        elif not _contains_context_term(report_text, term):
+            failures.append(f"Report missing authorized context term {term!r}")
     text = report.casefold()
     for keyword in settings.get("require_report_keywords", []):
         alias = _REPORT_KEYWORD_ALIASES.get(keyword.casefold())
@@ -415,6 +489,7 @@ class EvolutionGatekeeper:
                     dataset_path=_dataset_path(item), experiment_date=item["experiment_date"],
                     instrument_metadata_policy="data_only_no_ledger",
                     include_security_rule_fixtures=False, static_params=item.get("static_params", {}),
+                    experiment_name=item.get("experiment_name"), experiment_context=item.get("experiment_context"),
                 )
                 res = engine.run_task(req)
                 tokens, cost = res.budget_used.tokens, res.budget_used.cost_usd
