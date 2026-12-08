@@ -25,6 +25,7 @@ from .inspector import _inspect_staged, parse_discovery_table
 from .schemas import (
     DatasetCandidate,
     DiscoveredDatasetManifest,
+    DiscoveryDomain,
     DiscoveryQuery,
     DiscoveryStatus,
     TabularSuitabilityReport,
@@ -73,7 +74,7 @@ class DiscoveryPipeline:
                 candidate,
                 TabularSuitabilityReport(is_suitable=False),
                 self._metadata_alerts(candidate, candidate.files),
-                rejection=reason,
+                domain=query.domain, rejection=reason,
             )]
 
         if not isinstance(fetched, list):
@@ -117,13 +118,13 @@ class DiscoveryPipeline:
 
         return self._manifest(
             candidate, report, alerts, path=path, checksum=checksum,
-            experiment_type=experiment_type, rejection=rejection, filename=filename,
+            domain=query.domain, experiment_type=experiment_type, rejection=rejection, filename=filename,
         )
 
     @staticmethod
     def _manifest(
         candidate: DatasetCandidate, report: TabularSuitabilityReport, alerts: set[str],
-        *, path: str | None = None, checksum: str | None = None, experiment_type: str = "generic_physics",
+        *, domain: DiscoveryDomain, path: str | None = None, checksum: str | None = None, experiment_type: str = "generic_physics",
         rejection: str | None = None, filename: str | None = None,
     ) -> DiscoveredDatasetManifest:
         report.injection_alerts = sorted(alerts)
@@ -158,6 +159,7 @@ class DiscoveryPipeline:
             external_id=candidate.external_id,
             title=candidate.title,
             license=candidate.license,
+            domain=domain,
             doi=doi.strip() or None if isinstance(doi, str) else None,
             remote_md5=remote_md5,
             staged_path=path,
@@ -250,7 +252,7 @@ class DiscoveryPipeline:
                 "source": manifest.source,
                 "license": manifest.license,
                 "external_id": manifest.external_id,
-                **manifest.model_dump(include={"doi", "remote_md5"}, exclude_none=True),
+                **manifest.model_dump(include={"doi", "remote_md5", "domain"}, exclude_none=True),
                 "format_profile": table.profile.model_dump(mode="json"),
             },
         )

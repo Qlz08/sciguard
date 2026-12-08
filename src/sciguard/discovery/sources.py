@@ -46,7 +46,9 @@ _REMOTE_CHECKSUM = re.compile(r"(?:md5:[0-9a-f]{32}|sha256:[0-9a-f]{64})")
 _FIGSHARE_API = "https://api.figshare.com/v2/articles"
 _FIGSHARE_ID = re.compile(r"[1-9][0-9]{0,19}")
 _FIGSHARE_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*figshare\.com")
-_FIGSHARE_BUCKET = "pfigshare-u-files"
+_FIGSHARE_R2_HOST = "44c1cec316ec56bca76dfd65d2882b20.r2.cloudflarestorage.com"
+_FIGSHARE_R2_BUCKET = "figshare-com-storage"
+_FIGSHARE_S3_BUCKET = re.compile(r"pfigshare-u-files|pstorage-[a-z0-9-]+")
 _FIGSHARE_S3_ENDPOINTS = {"s3-eu-west-1.amazonaws.com", "s3.eu-west-1.amazonaws.com", "s3.amazonaws.com"}
 _FIGSHARE_DATASET_TYPE = 3
 _FIGSHARE_MAX_PAGES = 8
@@ -434,25 +436,39 @@ def _check_figshare_api(url: str, _redirected: bool) -> None:
         raise SecurityViolationError("Figshare API URL is outside the public articles endpoint")
 
 
+def _check_figshare_redirect_location(location: str) -> None:
+    # Check the original path before urljoin can normalize relative dot segments.
+    if any(unquote(part) in {".", ".."} for part in urlsplit(location).path.split("/")):
+        raise SecurityViolationError("Figshare redirect contains an unsafe storage path")
+
+
 def _check_figshare_download(url: str, redirected: bool = False) -> None:
     parsed = _figshare_url(url)
     host = parsed.hostname or ""
     if _FIGSHARE_HOST.fullmatch(host):
         return
     if redirected:
-        # A shared AWS endpoint alone does not prove that a URL belongs to Figshare.
-        # Validate the exact bucket before permitting a path-style or virtual-hosted URL.
-        segments = [unquote(part) for part in parsed.path.removeprefix("/").split("/")]
+        path = parsed.path.removeprefix("/")
+        segments = [unquote(part) for part in path.split("/")]
         if any(not part or part in {".", ".."} or any(char in part for char in "/\\%")
                or any(ord(char) < 32 or ord(char) == 127 for char in part) for part in segments):
-            raise SecurityViolationError("Figshare S3 redirect contains an unsafe storage path")
-        bucket, _, key = parsed.path.removeprefix("/").partition("/")
-        if host in _FIGSHARE_S3_ENDPOINTS and bucket == _FIGSHARE_BUCKET and key:
+            raise SecurityViolationError("Figshare redirect contains an unsafe storage path")
+        bucket, _, key = path.partition("/")
+        if host == _FIGSHARE_R2_HOST and bucket == _FIGSHARE_R2_BUCKET and key:
+            return
+        # Approve the bucket as well as the AWS endpoint for both addressing styles.
+        if host in _FIGSHARE_S3_ENDPOINTS and _FIGSHARE_S3_BUCKET.fullmatch(bucket) and key:
             return
         bucket, _, endpoint = host.partition(".")
-        if bucket == _FIGSHARE_BUCKET and endpoint in _FIGSHARE_S3_ENDPOINTS:
+        if endpoint in _FIGSHARE_S3_ENDPOINTS and _FIGSHARE_S3_BUCKET.fullmatch(bucket):
             return
     raise SecurityViolationError("Figshare download URL is outside the approved hosts or storage buckets")
+
+
+def _is_figshare_dataset(article: dict[str, Any]) -> bool:
+    type_id = article.get("defined_type", _FIGSHARE_DATASET_TYPE)
+    type_name = _text(article.get("defined_type_name"))
+    return str(type_id) == str(_FIGSHARE_DATASET_TYPE) and (not type_name or type_name.casefold() == "dataset")
 
 
 class FigshareSource(BaseDatasetSource):
@@ -488,19 +504,20 @@ class FigshareSource(BaseDatasetSource):
         return normalize_license_id(value) if all(license_allowed(value, allowed) for allowed in licenses) else None
 
     def search(self, query: DiscoveryQuery) -> list[DatasetCandidate]:
-        terms = [*query.keywords, *([query.domain] if query.domain != "general" else [])]
+        search_for = " ".join(query.keywords) if query.keywords else (query.domain if query.domain != "general" else "")
         page_size = min(25, query.max_results)
         candidates: list[DatasetCandidate] = []
         seen: set[str] = set()
         for page in range(1, _FIGSHARE_MAX_PAGES + 1):
             hits = self._json(f"{_FIGSHARE_API}/search", body={
-                "search_for": " ".join(terms), "page_size": page_size, "page": page, "item_type": _FIGSHARE_DATASET_TYPE,
+                "search_for": search_for, "page_size": page_size, "page": page, "item_type": _FIGSHARE_DATASET_TYPE,
             })
             if not isinstance(hits, list) or len(hits) > page_size:
                 raise DatasetRequestError("Figshare returned an invalid article list")
-            for hit in hits:
-                article_id = str(_mapping(hit).get("id", ""))
-                if not _FIGSHARE_ID.fullmatch(article_id) or article_id in seen:
+            for raw_hit in hits:
+                hit = _mapping(raw_hit)
+                article_id = str(hit.get("id", ""))
+                if not _FIGSHARE_ID.fullmatch(article_id) or article_id in seen or not _is_figshare_dataset(hit):
                     continue
                 seen.add(article_id)
                 if candidate := self._candidate(self._json(f"{_FIGSHARE_API}/{article_id}"), article_id, query):
@@ -520,9 +537,7 @@ class FigshareSource(BaseDatasetSource):
             article.get(flag) for flag in ("is_embargoed", "is_link_only", "is_confidential")
         ):
             return None
-        if str(article.get("defined_type", _FIGSHARE_DATASET_TYPE)) != str(_FIGSHARE_DATASET_TYPE):
-            return None
-        if (type_name := _text(article.get("defined_type_name"))) and type_name.casefold() != "dataset":
+        if not _is_figshare_dataset(article):
             return None
         license_meta = article.get("license")
         license_text = _text(license_meta) or _text(_mapping(license_meta).get("name"))
@@ -558,7 +573,8 @@ class FigshareSource(BaseDatasetSource):
                 digest = file.get("supplied_md5")
             try:
                 parsed = _RemoteFile.from_metadata({
-                    "name": file.get("name"), "url": file.get("downloadUrl"), "size": file.get("size"),
+                    "name": file.get("name"), "url": file.get("download_url") or file.get("downloadUrl"),
+                    "size": file.get("size"),
                     "checksum": None if digest in (None, "") else f"md5:{digest}",
                 }, query, source="Figshare", check_url=_check_figshare_download)
             except (DatasetAdmissionError, SecurityViolationError):
@@ -592,6 +608,7 @@ class FigshareSource(BaseDatasetSource):
                 file, target, http_chunks(response, deadline, max_bytes, source="Figshare"), source="Figshare",
             ),
             source="Figshare", check_url=_check_figshare_download, max_redirects=5,
+            check_location=_check_figshare_redirect_location,
         )
 
 

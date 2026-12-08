@@ -116,6 +116,7 @@ def request_dataset(
     check_url: Callable[[str, bool], None],
     max_redirects: int,
     json_body: bytes | None = None,
+    check_location: Callable[[str], None] | None = None,
 ) -> _Result:
     """Consume a response with one retry budget across status, connection, and body failures."""
     deadline = time.monotonic() + timeout
@@ -143,7 +144,12 @@ def request_dataset(
                     if json_body is not None and status in {301, 302, 303}:
                         raise SecurityViolationError(f"{source} redirect would change the request method")
                     check_url_text(location, source)
-                    url = urljoin(url, location)
+                    try:
+                        if check_location is not None:
+                            check_location(location)
+                        url = urljoin(url, location)
+                    except ValueError as exc:
+                        raise SecurityViolationError(f"Malformed {source} redirect URL") from exc
                     redirects += 1
                     continue
                 failure = f"{source} returned HTTP {status}"

@@ -64,7 +64,7 @@ sciguard discover --source figshare --query pendulum --domain mechanics --limit 
 sciguard discover --source figshare --query pendulum --domain mechanics --limit 5
 ```
 
-The first command uses bundled fixtures. Remote `--dry-run` requests metadata and previews candidates before any downloads or catalog writes. Figshare searches articles first, then fetches public article details. Direct file requests use Figshare HTTPS hosts, with up to five controlled redirects to Figshare or its approved S3 bucket. `--limit` is an alias for `--max-results`. Harvard Dataverse and OpenML remain scheduled for later phases.
+The first command uses bundled fixtures. Remote `--dry-run` requests metadata and previews candidates before any downloads or catalog writes. Figshare searches datasets, then fetches public article details. Explicit `--query` terms take priority for search. With no query, `--domain` supplies the fallback term. The catalog retains the domain in either case. Figshare downloads start on its HTTPS hosts and allow up to five checked redirects to Figshare or approved R2 and S3 storage. `--limit` is an alias for `--max-results`. Harvard Dataverse and OpenML remain scheduled for later phases.
 
 ```sh
 sciguard run --catalog benchmarks/catalog.json --dataset-id '<dataset-id>' --prepare-only

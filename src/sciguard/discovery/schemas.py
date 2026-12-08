@@ -35,6 +35,7 @@ def normalize_license_id(value: str) -> str:
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Md5 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+DiscoveryDomain = Literal["mechanics", "optics", "thermodynamics", "electromagnetism", "general"]
 Extension = Annotated[
     str,
     StringConstraints(pattern=r"^[a-z0-9]+$"),
@@ -48,7 +49,7 @@ class DiscoveryQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     keywords: list[NonBlank]
-    domain: Literal["mechanics", "optics", "thermodynamics", "electromagnetism", "general"] = "general"
+    domain: DiscoveryDomain = "general"
     allowed_extensions: list[Extension] = Field(default_factory=lambda: list(DEFAULT_EXTENSIONS), min_length=1)
     max_file_size_mb: float = Field(default=10.0, gt=0, allow_inf_nan=False, strict=True)
     allowed_licenses: list[NonBlank] = Field(default_factory=lambda: list(DEFAULT_LICENSES), min_length=1)
@@ -111,6 +112,7 @@ class DiscoveredDatasetManifest(BaseModel):
     license: NonBlank
     doi: NonBlank | None = None
     remote_md5: Md5 | None = None
+    domain: DiscoveryDomain | None = None
     staged_path: NonBlank | None = None
     sha256: Sha256 | None = None
     suitability: TabularSuitabilityReport

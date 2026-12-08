@@ -198,6 +198,25 @@
       "default": null,
       "title": "Remote Md5"
     },
+    "domain": {
+      "anyOf": [
+        {
+          "enum": [
+            "mechanics",
+            "optics",
+            "thermodynamics",
+            "electromagnetism",
+            "general"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Domain"
+    },
     "staged_path": {
       "anyOf": [
         {
