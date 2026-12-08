@@ -219,6 +219,7 @@ class MeasurementTable:
     rows: list[dict[str, str]]
     profile: TabularFormatProfile
     issues: list[str]
+    row_origins: list[tuple[int, dict[str, str]]]
 
 
 def parse_measurement_table(
@@ -237,16 +238,30 @@ def parse_measurement_table(
     delimiter = delimiter_hint or _detect_delimiter(text, preferred="\t" if suffix == ".tsv" else ",", whitespace=suffix == ".txt")
     if scan is not None and delimiter == " ":
         scan("cell", text)
-    reader = (row for row in _tabular_rows(io.StringIO(text, newline=""), delimiter) if any(c.strip() for c in row))
+    stream = io.StringIO(text, newline="")
+
+    def numbered_rows():
+        offset = line_range[0] - 1 if line_range else 0
+        if delimiter == " ":
+            yield from enumerate(_tabular_rows(stream, delimiter), start=offset + 1)
+        else:
+            csv_rows = csv.reader(stream, delimiter=delimiter, strict=True)
+            start = offset + 1
+            for row in csv_rows:
+                yield start, row
+                start = offset + csv_rows.line_num + 1
+
+    reader = ((line, row) for line, row in numbered_rows() if any(c.strip() for c in row))
     headers: list[str] = []
     rows: list[dict[str, str]] = []
+    row_origins: list[tuple[int, dict[str, str]]] = []
     unit_row: dict[str, str] = {}
     issues: list[str] = []
     decimal_mark = "."
     if encoding == "utf-8-replace" or "\x00" in text:
         issues.append("Payload is not a supported text encoding")
     try:
-        raw_headers = [cell.strip() for cell in next(reader, [])]
+        raw_headers = [cell.strip() for cell in next(reader, (0, []))[1]]
         named = [(index, header) for index, header in enumerate(raw_headers) if header]
         unnamed = [index for index, header in enumerate(raw_headers) if not header]
         headers = [header for _, header in named]
@@ -259,9 +274,9 @@ def parse_measurement_table(
         width = len(raw_headers)
         preview = list(islice(reader, 4))
         if header_ok:
-            unit_row = _detect_unit_row(raw_headers, [_prepare_tabular_row(row, width, delimiter) for row in preview])
+            unit_row = _detect_unit_row(raw_headers, [_prepare_tabular_row(row, width, delimiter) for _, row in preview])
         wide = unnamed_data = False
-        for index, row in enumerate(chain(preview, reader)):
+        for index, (line_number, row) in enumerate(chain(preview, reader)):
             if scan is not None:
                 for cell in row:
                     scan("cell", cell)
@@ -281,9 +296,12 @@ def parse_measurement_table(
                     value = prepared[position].strip()
                     if value and (position != 0 or not re.fullmatch(r"[0-9]+", value)):
                         unnamed_data = True
-                if delimiter != "," and any(position < len(row) and prepared[position] != row[position] for position, _ in named):
+                original_cells = {header: row[position] for position, header in named
+                                  if position < len(row) and prepared[position] != row[position]}
+                if delimiter != "," and original_cells:
                     decimal_mark = ","
                 rows.append({header: prepared[position] for position, header in named})
+                row_origins.append((line_number, original_cells))
         if wide:
             issues.append("Data rows must match the header width")
         if unnamed_data:
@@ -300,7 +318,7 @@ def parse_measurement_table(
         column_units={h: unit for h in headers if (unit := _extract_unit_literal(h) or unit_row.get(h))},
         empty_columns=[h for h in headers if rows and all(not row[h].strip() for row in rows)],
     )
-    return MeasurementTable(headers, rows, profile, issues)
+    return MeasurementTable(headers, rows, profile, issues, row_origins)
 
 
 def numeric_measurement_columns(table: MeasurementTable) -> tuple[dict[str, list[float | None]], bool]:

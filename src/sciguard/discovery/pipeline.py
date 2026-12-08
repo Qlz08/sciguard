@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 from typing import Literal
 
 from ..kernel.schemas import SecurityViolationError, StaticParameters, TaskRequest, validate_experiment_semantics
+from ..metrology.replay import DATASET_NAME, export_replay_input
 from ..tools.format_tools import render_discovery_csv
 from ..tools.rule_tools import find_injection_indicators
 from ._files import (
@@ -192,6 +193,7 @@ class DiscoveryPipeline:
         *, input_root: Path | None = None, static_params: StaticParameters | None = None,
         experiment_name: str | None = None, experiment_context: str | None = None,
         experiment_input_source: Literal["explicit", "cli"] = "explicit",
+        auto_format: bool = False,
     ) -> TaskRequest:
         """Verify raw bytes and optionally publish a separate, canonical task input."""
         if (
@@ -267,23 +269,36 @@ class DiscoveryPipeline:
         if input_root is None:
             return task
 
-        canonical = render_discovery_csv(table, task.experiment_type, task.experiment_date)
+        canonical, row_provenance = render_discovery_csv(
+            table, task.experiment_type, task.experiment_date, auto_format=auto_format,
+        )
         task.metadata["normalized_sha256"] = hashlib.sha256(canonical).hexdigest()
+        task.metadata["catalog_original_headers"] = table.headers
         root = prepare_staging_root(input_root)
+        auto_thermometry = auto_format and task.experiment_type == "multi_sensor_thermometry"
+        filename = DATASET_NAME if auto_thermometry else "data.csv"
         with staged_batch(root, f"{task.task_id}-") as (pending, published):
-            (pending / "input").mkdir()
-            (pending / "input" / "data.csv").write_bytes(canonical)
-            (pending / "provenance.json").write_text(
+            input_dir = pending / "input"
+            input_dir.mkdir()
+            (input_dir / filename).write_bytes(canonical)
+            provenance_path = pending / "provenance.json"
+            provenance_path.write_text(
                 json.dumps(
                     {
                         **task.metadata, **semantics,
+                        **row_provenance, "csv_sha256": task.metadata["normalized_sha256"],
                         "raw_path": str(path), "experiment_date": task.experiment_date,
                     },
                     ensure_ascii=False, indent=2,
                 ) + "\n",
                 encoding="utf-8",
             )
+            if auto_thermometry:
+                export_replay_input(
+                    input_dir, input_dir / filename, "temperature", manifest_path=provenance_path,
+                    expected_raw_sha256=manifest.sha256,
+                )
         return task.model_copy(update={
-            "dataset_path": str(published / "input" / "data.csv"),
+            "dataset_path": str(published / "input" / filename),
             "manifest_path": str(published / "provenance.json"),
         })

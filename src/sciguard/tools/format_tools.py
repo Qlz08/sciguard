@@ -82,7 +82,29 @@ def _validate_mapped_numeric_rows(
 TARGET_SCHEMAS: dict[str, dict[str, set[str]]] = get_default_registry().to_target_schemas()
 
 
-def render_discovery_csv(table: MeasurementTable, experiment_type: str, experiment_date: str) -> bytes:
+def _discovery_temperature_mapping(table: MeasurementTable, mapping: dict[str, str]) -> str | None:
+    stem = re.compile(r"^(?:t|temp(?:erature)?|温度)(?=$|[\s/_(\[])|^t℃$", re.IGNORECASE)
+    exact = next((name for name in mapping if name.casefold() == "temperature"), None)
+    candidates = [exact] if exact else [name for name in mapping if stem.search(name)]
+    if len(candidates) != 1:
+        raise FormatValidationError(f"Cannot identify one sample temperature column from {table.headers!r}")
+    temperature = candidates[0]
+    mapping[temperature] = "temperature"
+    unit_header = next((name for name in mapping if name.casefold() == "temp_unit"), None)
+    if unit_header is not None:
+        mapping[unit_header] = "temp_unit"
+        return None
+    unit = _canonicalize_unit_literal(table.profile.column_units.get(temperature, ""))
+    if unit not in {"C", "K"}:
+        unit = _infer_unit_literal_from_header(temperature, "temp_unit")
+    if unit is None:
+        raise FormatValidationError(f"Sample temperature column {temperature!r} needs an explicit Celsius or Kelvin unit")
+    return unit
+
+
+def render_discovery_csv(
+    table: MeasurementTable, experiment_type: str, experiment_date: str, *, auto_format: bool = False,
+) -> tuple[bytes, dict[str, Any]]:
     """Export an authenticated external table without changing measurements or units."""
     registry = get_default_registry()
     if not registry.has(experiment_type):
@@ -99,12 +121,18 @@ def render_discovery_csv(table: MeasurementTable, experiment_type: str, experime
                 mapping[header] = f"{header} ({unit})"
             else:
                 mapping[header] = header
+    normalize_thermometry = auto_format and experiment_type == "multi_sensor_thermometry"
+    temperature_unit = _discovery_temperature_mapping(table, mapping) if normalize_thermometry else None
+    if normalize_thermometry:
+        _validate_mapped_numeric_rows(table.rows, mapping, allows_dynamic_columns=True)
     fieldnames = list(mapping.values())
     if len({header.casefold() for header in fieldnames}) != len(fieldnames):
         raise FormatValidationError("Canonical dataset would contain duplicate column names")
     for header in required_metadata:
         if header not in fieldnames:
             fieldnames.append(header)
+    if temperature_unit is not None:
+        fieldnames.append("temp_unit")
 
     source_id = next((header for header, name in mapping.items() if name == "record_id"), "")
     used_ids = {row.get(source_id, "").strip() for row in table.rows}
@@ -112,8 +140,17 @@ def render_discovery_csv(table: MeasurementTable, experiment_type: str, experime
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=fieldnames)
     writer.writeheader()
-    for raw in table.rows:
+    source_rows = []
+    for raw, (source_line, original_cells) in zip(table.rows, table.row_origins, strict=True):
         row = {target: raw[source] for source, target in mapping.items()}
+        original_values = dict(original_cells)
+        if normalize_thermometry:
+            for source, target in mapping.items():
+                if row[target].strip() in _MISSING_TEXT_TOKENS:
+                    original_values.setdefault(source, row[target])
+                    row[target] = ""
+        if temperature_unit is not None:
+            row["temp_unit"] = temperature_unit
         if not row.get("record_id", "").strip():
             while f"REC-{sequence:06d}" in used_ids:
                 sequence += 1
@@ -122,7 +159,10 @@ def render_discovery_csv(table: MeasurementTable, experiment_type: str, experime
         if not row.get("experiment_date", "").strip():
             row["experiment_date"] = experiment_date
         writer.writerow(row)
-    return output.getvalue().encode("utf-8")
+        source_rows.append({
+            "record_id": row["record_id"], "source_row_number": source_line, "original_values": original_values,
+        })
+    return output.getvalue().encode("utf-8"), {"source_to_target": mapping, "source_rows": source_rows}
 
 
 _FORMAT_AUDIT_SYSTEM_PROMPT = """You are the SciGuard Schema Semantic Auditor.

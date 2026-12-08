@@ -16,7 +16,14 @@ from ..kernel import secrets
 from ..kernel.schemas import AnalysisPlan
 from . import curvature
 from ._spectrum_runtime import SPECTRUM_RUNTIME
-from .metrology import _divide_units, _group_unit, derive_parameter_unit, verify_residual_and_ranking_claims
+from .metrology import (
+    _divide_units,
+    _group_unit,
+    derive_parameter_unit,
+    derive_rtd_alpha,
+    temperature_scale,
+    verify_residual_and_ranking_claims,
+)
 
 _SHARED_MATH_HELPERS = r"""
 import csv
@@ -1437,6 +1444,27 @@ def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_
     return kept, check, fit_on(kept)
 
 
+def rtd_alpha_fields(plan, channel, fit, xs):
+    if not (
+        fit["model"] == "linear" and fit["status"] == "ok"
+        and (plan["experiment_type"] == "metal_resistance" and plan.get("builtin_fast_path")
+             or plan["experiment_type"] == "multi_sensor_thermometry"
+             and re.search(r"(?:^|[\W_])(?:rtd|pt1000?)(?=$|[\W_])", channel, re.IGNORECASE))
+    ):
+        return {}
+    if warning := plan.get("rtd_alpha_axis_warning"):
+        return {"derived_alpha_warning": warning}
+    derived, warning = derive_rtd_alpha(fit, xs, plan.get("x_unit_literal"))
+    if warning:
+        return {"derived_alpha_warning": warning}
+    formatted = format_value_with_uncertainty(derived["value_raw"], derived["u_a_raw"], preserve_zero=True)
+    return {"derived_alpha": {**derived, "formatted": formatted["formatted_pair"]}}
+
+
+def channel_alphas(channels):
+    return {ch["channel_name"]: ch["derived_alpha"] for ch in channels if "derived_alpha" in ch}
+
+
 def compute_u_a_entries_and_channels(rows, plan, rule_version):
     x_col = plan["x_column"]
     x_unit = _clean_unit(plan.get("x_unit_literal", ""))
@@ -1559,6 +1587,7 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version):
             "excluded_points": excluded,
             "fit_x_range": [min(px), max(px)] if px else None,
             "fit_record_ids": [p_labels[i] for i in kept],
+            **rtd_alpha_fields(plan, ch, primary_fit, px),
             "retained_suspect_outliers": _grubbs_retained_records(ch, grubbs_check),
             "sensitivity_comparison": grubbs_check.get("sensitivity_comparison", []),
         })
@@ -1585,7 +1614,33 @@ def primary_quantity(fit):
     }[fit["model"]]
 
 
+def prepare_thermometry_rows(rows, plan):
+    x_col = plan["x_column"]
+    declared = {str(row.get("temp_unit") or "").strip() for row in rows
+                if _parse_num(row.get(x_col)) is not None}
+    if not declared - {""}:
+        return rows, plan
+    scales = {temperature_scale(unit) for unit in declared if unit}
+    if None in scales or (len(scales) > 1 and "" in declared):
+        return rows, {**plan, "rtd_alpha_axis_warning": "RTD alpha requires unambiguous Celsius or Kelvin readings."}
+    if len(scales) == 1:
+        scale, = scales
+        if scale != temperature_scale(plan.get("x_unit_literal")):
+            plan = {**plan, "x_unit_literal": "℃" if scale == "C" else "K"}
+        return rows, plan
+    converted = []
+    for i, row in enumerate(rows):
+        if temperature_scale(row.get("temp_unit")) == "K":
+            value = _parse_num_strict(row.get(x_col), x_col, i)
+            row = {**row, x_col: value - 273.15 if value is not None else None, "temp_unit": "C"}
+        converted.append(row)
+    return converted, {**plan, "x_unit_literal": "℃"}
+
+
 def prepare_calibration_rows(rows, plan, policy):
+    if plan["experiment_type"] == "multi_sensor_thermometry":
+        rows, plan = prepare_thermometry_rows(rows, plan)
+        return rows, plan, []
     if not plan.get("builtin_fast_path"):
         return rows, plan, []
     pendulum = plan["experiment_type"] == "pendulum_g"
@@ -1621,22 +1676,20 @@ def calibration_summary(plan, row_data, channel, instruments):
     fit = channel["primary_fit"]
     if fit.get("status") != "ok":
         return None
-    slope, intercept = fit["slope"], fit["intercept"]
+    slope = fit["slope"]
     pendulum = plan["experiment_type"] == "pendulum_g"
-    denominator = slope if pendulum else intercept
-    if denominator == 0:
-        raise ValueError("Calibration denominator is zero")
-    value = (4 * math.pi ** 2 if pendulum else slope) / denominator
     if pendulum:
+        if slope == 0:
+            raise ValueError("Calibration denominator is zero")
+        value = 4 * math.pi ** 2 / slope
         quantity, symbol, unit, formula = "gravitational_acceleration", "g", "m/s^2", "4*pi^2 / slope"
         u_a = abs(value / slope) * fit["slope_stderr"]
     else:
-        quantity, symbol, unit, formula = "resistance_temperature_coefficient", "alpha", "℃^-1", "slope / R0"
-        xs = channel["px"]
-        # Propagate the slope and intercept jointly. OLS Cov(m, R0) = -mean(x) Var(m).
-        u_a = fit["slope_stderr"] / abs(intercept) * math.sqrt(
-            math.fsum((1 + value * x) ** 2 for x in xs) / len(xs)
-        )
+        derived = channel.get("derived_alpha")
+        if derived is None:
+            return None
+        quantity, symbol, unit, formula = "resistance_temperature_coefficient", "alpha", derived["unit"], "slope / R0"
+        value, u_a = derived["value_raw"], derived["u_a_raw"]
     fmt = format_value_with_uncertainty(value, u_a, preserve_zero=True)
     derived_fit = {
         **fit, "primary_param": value, "primary_param_formatted": fmt["value_formatted"], "u_a_value": u_a,
@@ -2692,6 +2745,8 @@ for item in channel_results_full:
     pf.pop("x_knots", None)
     pf.pop("y_knots", None)
     all_unit_warnings.extend(pf.get("unit_warnings") or [])
+    if warning := item.get("derived_alpha_warning"):
+        all_unit_warnings.append(f"{cname}: {warning}")
     cf = item.get("comparison_fit")
     if cf:
         cf = dict(cf)
@@ -2724,11 +2779,13 @@ for item in channel_results_full:
         "grubbs_check": gc,
         "external_ledger_uncertainty": item.get("external_ledger_uncertainty"),
         "linear_baseline": item["linear_baseline"],
+        **{key: item[key] for key in ("derived_alpha", "derived_alpha_warning") if key in item},
         **{key: pf[key] for key in _DOMINANT_PEAK_FIELDS if key in pf},
     }
     summary = primary_uncertainty(pf, item.get("external_ledger_uncertainty"))
     entry.update({key: summary[key] for key in (
         "primary_quantity", "u_a", "u_b", "u_b_status", "u_c_raw", "uncertainty_basis",
+        "u_a_formatted", "u_b_formatted", "u_c_formatted", "u_b_basis",
     )})
     entry.update({key: item[key] for key in ("fit_x_range", "retained_suspect_outliers", "sensitivity_comparison")})
     entry["residual_plot"] = residual_plot_metadata(item)
@@ -2835,6 +2892,8 @@ result_payload = {
     "glyph_warnings": glyph_warnings,
     "clause_trace": ["V3-CL-01", "V3-CL-02", "V3-CL-03", "V3-CL-04", "V3-CL-05"],
 }
+if derived := channel_alphas(channel_results):
+    result_payload["derived_alpha"] = derived
 if PLAN.get("static_params"):
     result_payload["static_params"] = PLAN["static_params"]
     result_payload["indirect_results"] = evaluate_explicit_pendulum_length(PLAN, channel_results_full)
@@ -2999,6 +3058,9 @@ for exp_ch in expected_channels_full:
 
     exp_pf = exp_ch["primary_fit"]
     act_pf = act_ch.get("primary_fit") or {}
+    for key in ("derived_alpha", "derived_alpha_warning"):
+        if act_ch.get(key) != exp_ch.get(key):
+            hard_failures.append(f"Channel '{cname}' {key} differs from independent recomputation")
     fit_fields = {
         "asymmetric_peak": ("params", "minimum_fitted_value", "smoothing_method", "r2", "rmse", "residual_std",
                             "u_a_value", "primary_param", "primary_param_formatted"),
@@ -3055,6 +3117,7 @@ for exp_ch in expected_channels_full:
     expected_uncertainty = primary_uncertainty(exp_pf, exp_ch.get("external_ledger_uncertainty"))
     expected_fields.update({key: expected_uncertainty[key] for key in (
         "primary_quantity", "u_a", "u_b", "u_b_status", "u_c_raw", "uncertainty_basis",
+        "u_a_formatted", "u_b_formatted", "u_c_formatted", "u_b_basis",
     )})
     for key, expected in expected_fields.items():
         if key not in act_ch or act_ch[key] != expected:
@@ -3062,6 +3125,10 @@ for exp_ch in expected_channels_full:
     actual_summary = (compute_res.get("grubbs_summary") or {}).get(cname, {})
     if any(actual_summary.get(key) != exp_gc.get(key) for key in _GRUBBS_CAP_FIELDS):
         hard_failures.append(f"Channel '{cname}' Grubbs cap summary differs from independent recomputation")
+
+expected_alphas = channel_alphas(expected_channels_full)
+if compute_res.get("derived_alpha", {}) != expected_alphas:
+    hard_failures.append("Top-level derived_alpha differs from independent recomputation")
 
 for annotation in compute_res.get("plot_annotations") or []:
     if annotation.get("residual_subplot"):
@@ -3230,6 +3297,11 @@ if not report_path.exists():
 else:
     rpt = report_path.read_text(encoding="utf-8")
     hard_failures.extend(verify_residual_and_ranking_claims(rpt, compute_res))
+    if PLAN["experiment_type"] == "multi_sensor_thermometry":
+        for name, alpha in expected_alphas.items():
+            rendered = f"{alpha['formatted']} {alpha['unit']}"
+            if not any(name in line and rendered in line for line in rpt.splitlines()):
+                hard_failures.append(f"Report omits the verified RTD alpha for '{name}'")
     if "fit_residuals.png" not in rpt:
         hard_failures.append("report_draft.md does not reference fit_residuals.png")
     if "V3-CL-" not in rpt and EXPECTED_VERSION.startswith("3"):
@@ -3325,6 +3397,7 @@ checks = {
     "result_units": {key: compute_res.get(key) for key in ("primary_unit", "u_c_unit", "u_a_unit")},
     "plan_sha256": PLAN_SHA256,
     "verified_channel_count": len(expected_channels_full),
+    "verified_derived_alpha": expected_alphas,
     "verified_u_a_count": len(expected_u_a),
     "verified_static_count": len(exp_bundle_nodes["static_param_results"]) if exp_bundle_nodes else 0,
     "verified_repeat_group_count": len(exp_bundle_nodes["repeat_group_results"]) if exp_bundle_nodes else 0,
@@ -3353,7 +3426,8 @@ print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": chec
 
 
 def _math_runtime_for(plan: AnalysisPlan) -> str:
-    runtime = _SHARED_MATH_HELPERS + inspect.getsource(curvature)
+    runtime = (_SHARED_MATH_HELPERS + inspect.getsource(curvature) + "\n"
+               + inspect.getsource(temperature_scale) + "\n" + inspect.getsource(derive_rtd_alpha))
     if plan.static_params or plan.indirect_formulas:
         runtime += _INDIRECT_RUNTIME
     if plan.dataset_bundle is not None:

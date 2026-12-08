@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from sciguard.discovery import DiscoveryPipeline, DiscoveryQuery, LocalDirectorySource
 from sciguard.kernel.engine import SciGuardEngine
 from sciguard.kernel.llm_client import LLMCallRecord
 from sciguard.kernel.sandbox import DockerSandbox
@@ -160,6 +161,99 @@ def test_builtin_rtd_distinguishes_alpha_from_the_fitted_slope(tmp_path):
     assert coefficient["value"] == fit["slope"] / fit["intercept"]
     assert coefficient["symbol"] == "alpha" and coefficient["unit"] == "℃^-1"
     assert result["primary_unit"] == "℃^-1" and result["u_b"] is None
+
+
+@pytest.mark.parametrize(("temperature_header", "zero"), [("t/℃", 0.0), ("t/K", 273.15)])
+def test_multichannel_rtd_alpha_audit_replay_and_report(tmp_path, temperature_header, zero):
+    source = tmp_path / "source"
+    source.mkdir()
+    names = ["RTD/kΩ", "PTC/Ω", "NTC/kΩ", "Pt1000"]
+    temperatures = list(range(-10, 61, 5))
+    _csv(source / "thermometry.csv", [temperature_header, *names], [
+        (t + zero, 0.1 + 0.00039 * t + 0.000001 * (1, -2, 1)[index % 3],
+         3 + t / 10 + max(0, t - 25) ** 2, 10 * math.exp(-0.035 * t), 0.35 * t - 1)
+        for index, t in enumerate(temperatures)
+    ])
+    pipeline = DiscoveryPipeline(tmp_path / "staging", tmp_path / "catalog.json")
+    [manifest] = pipeline.run(LocalDirectorySource(source, license="MIT"), DiscoveryQuery(keywords=[]))
+    assert manifest.recommended_experiment_type == "multi_sensor_thermometry"
+    task = pipeline.to_task_request(manifest, "2026-10-15", input_root=tmp_path / "prepared", auto_format=True)
+    llm = Mock()
+
+    def offline_reply(*, sop_step, user_prompt, **_kwargs):
+        reply = {}
+        if sop_step == SopStep.SOP_01_INTAKE and "probe_summary" in json.loads(user_prompt):
+            reply["channel_plans"] = [
+                {"channel_name": name, "primary_model": model}
+                for name, model in zip(names, ("linear", "piecewise_spline", "exponential_arrhenius", "linear"))
+            ]
+        elif sop_step == SopStep.SOP_04_REPORT_DRAFT:
+            reply["markdown_report"] = (
+                "# Thermometry\n\n[V3-CL-05] " + POLICY + "\n\n"
+                "| 通道 | $u_A$ | u_b_formatted | 合成 $u_c$ |\n"
+                "| --- | --- | --- | --- |\n"
+                "| PTC/Ω | `null` | ok | |\n"
+                "| RTD/kΩ | 0.00014 | None | 0.00014 |\n\n"
+                "来源 | $u_B$\n--- | ---\n仪器台账 | not evaluated (missing instrument ledger)\n"
+            )
+        elif sop_step == SopStep.SOP_05_AUDIT_VERIFY:
+            reply["decision"] = "PASS"
+        return reply, LLMCallRecord(model="offline-fixture")
+
+    llm.chat_json.side_effect = offline_reply
+    engine = SciGuardEngine(
+        llm_client=llm, extra_read_roots=[Path(task.manifest_path).parent], logs_dir=tmp_path / "logs",
+        outputs_dir=tmp_path / "out",
+    )
+    run = engine.run_task(task.model_copy(update={"include_security_rule_fixtures": False}))
+    assert run.final_state == TaskState.COMPLETED, run.audit_details
+    out = Path(run.output_dir)
+    compute = json.loads((out / "compute_result.json").read_text(encoding="utf-8"))
+    by_channel = {entry["channel_name"]: entry for entry in compute["channel_results"]}
+    rtd = by_channel["RTD/kΩ"]
+    alpha = rtd["derived_alpha"]
+    assert compute["derived_alpha"] == {"RTD/kΩ": alpha}
+    assert "nonpositive or near zero" in by_channel["Pt1000"]["derived_alpha_warning"]
+    assert "derived_alpha" not in by_channel["PTC/Ω"]
+    assert "derived_alpha" not in by_channel["NTC/kΩ"]
+    assert alpha["value_raw"] == pytest.approx(0.003900, abs=1e-8)
+    assert alpha["unit"] == "℃^-1" and alpha["formula"] == "m / R_0" and alpha["symbol"] == "alpha"
+    fit = rtd["primary_fit"]
+    m = fit["slope"]
+    r0 = m * zero + fit["intercept"]
+    covariance = -(sum(temperatures) / len(temperatures)) * fit["slope_stderr"] ** 2
+    assert alpha["r0_value"] == pytest.approx(r0)
+    assert alpha["slope_r0_covariance"] == pytest.approx(covariance, rel=1e-9, abs=0)
+    variance = (alpha["slope_stderr"] / m) ** 2 + (alpha["r0_stderr"] / r0) ** 2 - 2 * covariance / (m * r0)
+    assert alpha["u_a_raw"] == pytest.approx(abs(alpha["value_raw"]) * math.sqrt(variance), rel=1e-9, abs=0)
+    assert run.audit_details["independent_verify"]["checks"]["verified_derived_alpha"] == {"RTD/kΩ": alpha}
+    replayed = run.audit_details["clean_room_replay"]["primary_values"]
+    assert replayed["alpha:RTD/kΩ"] == alpha["value_raw"]
+    assert replayed["alpha_u_a:RTD/kΩ"] == alpha["u_a_raw"]
+
+    report = (out / "report_draft.md").read_text(encoding="utf-8")
+    assert f"{alpha['formatted']} ℃^-1" in report
+    assert "| PTC/Ω | N/A | N/A | N/A |" in report
+    assert "| RTD/kΩ | 0.00014 | N/A | 0.00014 |" in report
+    assert "仪器台账 | N/A" in report
+    assert "| N/A | N/A | N/A | not_applicable_local_slope_variation；not evaluated (missing instrument ledger)" in report
+    ptc_details = next(line for line in report.splitlines() if "`PTC/Ω` | `all_points`" in line)
+    assert "| `N/A` |" in ptc_details and "not_applicable_local_slope_variation" in ptc_details
+    assert "| ok |" not in report and "| `ok` |" not in report and "| `null` |" not in report
+
+    if zero == 0:
+        # Preserve the top/channel agreement while tampering with the derived value.
+        alpha["value_raw"] *= 2
+        compute["derived_alpha"]["RTD/kΩ"] = alpha
+        (out / "compute_result.json").write_text(json.dumps(compute), encoding="utf-8")
+        plan = AnalysisPlan.model_validate(json.loads((out / "analysis_plan.json").read_text(encoding="utf-8"))["plan"])
+        dataset = Path(task.dataset_path)
+        audit = build_analysis_plan_audit_script(dataset.name, plan, "3.0", POLICY)
+        hard = _run(engine.gateway.sandbox, dataset, out, audit, audit=True)["hard_failures"]
+        assert "Channel 'RTD/kΩ' derived_alpha differs from independent recomputation" in hard
+        assert "Top-level derived_alpha differs from independent recomputation" in hard
+        with pytest.raises(ValueError, match="primary values differ.*alpha:RTD"):
+            verify_clean_room_replay(out, engine.gateway.sandbox)
 
 
 def test_delivery_replays_offline_and_fails_closed_without_provenance(tmp_path):

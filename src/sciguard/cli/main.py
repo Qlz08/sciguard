@@ -1600,6 +1600,10 @@ def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--staging-dir", type=Path, help="Explicit root for payloads outside the catalog directory")
     parser.add_argument("--prepare-only", action="store_true", help="Prepare and check the input before model execution")
     parser.add_argument(
+        "--auto-format", action="store_true", default=argparse.SUPPRESS,
+        help="Normalize a catalog thermometry table in its prepared copy before intake",
+    )
+    parser.add_argument(
         "--static-param", action="append", default=[], metavar="NAME=VALUE:UNIT[:U_B]",
         help="Human-confirmed scalar and optional standard Type B uncertainty in the same unit (repeatable)",
     )
@@ -1665,8 +1669,10 @@ def _run_catalog_task(args: argparse.Namespace) -> int:
         request = pipeline.to_task_request(
             manifest, experiment_date, input_root=prepared_root, static_params=static_params,
             experiment_name=args.experiment_name, experiment_context=args.context, experiment_input_source="cli",
+            auto_format=args.auto_format,
         )
-        read_roots = [Path(request.dataset_path).parent]
+        assert request.manifest_path is not None
+        read_roots = [Path(request.manifest_path).parent]
         task_output = (outputs / request.task_id).resolve()
         if any(task_output.is_relative_to(root) or root.is_relative_to(task_output) for root in read_roots):
             raise SecurityViolationError("Task output overlaps the prepared input mount")
@@ -1675,7 +1681,14 @@ def _run_catalog_task(args: argparse.Namespace) -> int:
         )
         boundary = preparation.orchestrator.inspect_intake_boundaries(request)
         if boundary["hard_blocked"] or boundary["clarification_questions"]:
-            raise ValueError("SOP-01 blocked discovery input: " + ", ".join(boundary["issues"]))
+            message = "SOP-01 blocked discovery input: " + ", ".join(boundary["issues"])
+            required = get_default_registry().get(request.experiment_type).required_columns
+            if missing := sorted(required - set(boundary["fieldnames"])):
+                headers = request.metadata.get("catalog_original_headers", boundary["fieldnames"])
+                message += f" | Missing required columns: {missing!r} | Original headers: {headers!r}"
+                if not args.auto_format:
+                    message += " | Retry by adding --auto-format to the run command."
+            raise ValueError(message)
 
         print(f"Ready | dataset={manifest.dataset_id!a} | task={request.task_id} | rows={boundary['row_count']}")
         print(f"Canonical CSV: {request.dataset_path}")

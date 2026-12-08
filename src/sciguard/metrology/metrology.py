@@ -24,6 +24,48 @@ def _divide_units(numerator: str, denominator: str, power: int = 1) -> str:
     return f"{_group_unit(numerator)}/{_group_unit(denominator)}{exponent}"
 
 
+def temperature_scale(unit):
+    literal = str(unit or "").strip().casefold()
+    if literal in {"c", "℃", "°c", "degc", "celsius"}:
+        return "C"
+    if literal in {"k", "kelvin"}:
+        return "K"
+    return None
+
+
+def derive_rtd_alpha(fit, xs, x_unit):
+    """Propagate the fitted slope and the resistance at the physical Celsius zero."""
+    scale = temperature_scale(x_unit)
+    if scale is None:
+        return None, "RTD alpha requires a Celsius or Kelvin temperature axis."
+    zero = 273.15 if scale == "K" else 0.0
+    slope, intercept = fit["slope"], fit["intercept"]
+    r0 = slope * zero + intercept
+    resistance_scale = max(abs(slope * x + intercept) for x in (min(xs), max(xs)))
+    if not math.isfinite(r0) or r0 <= max(1e-30, 1e-12 * resistance_scale):
+        return None, "RTD alpha unavailable because fitted R_0 at 0 °C is nonpositive or near zero."
+
+    mean_x = math.fsum(xs) / len(xs)
+    spread = math.hypot(*(x - mean_x for x in xs)) / math.sqrt(len(xs))
+    offset = zero - mean_x
+    u_m = fit["slope_stderr"]
+    r0_stderr = u_m * math.hypot(spread, offset)
+    covariance = offset * u_m ** 2
+    alpha = slope / r0
+    # Evaluate the same covariance quadratic form in centered coordinates to avoid
+    # division by m and cancellation between the variance and covariance terms.
+    u_alpha = u_m / r0 * math.hypot(1 - alpha * offset, alpha * spread)
+    if not all(map(math.isfinite, (alpha, u_alpha, r0_stderr, covariance))):
+        return None, "RTD alpha unavailable because the OLS covariance propagation is non-finite."
+    return {
+        "symbol": "alpha", "formula": "m / R_0", "unit": "℃^-1",
+        "value_raw": alpha, "u_a_raw": u_alpha,
+        "r0_value": r0, "r0_stderr": r0_stderr, "slope_stderr": u_m,
+        "slope_r0_covariance": covariance,
+        "basis": f"OLS covariance of slope and R_0 evaluated at 0 °C ({zero:g} {scale}); Type A [V3-CL-05]",
+    }, None
+
+
 def derive_parameter_unit(
     model_name: str,
     x_unit: str = "",

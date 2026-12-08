@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 from importlib import import_module
@@ -189,6 +190,46 @@ def test_cli_rejects_missing_dataset_id(tmp_path: Path, capsys: pytest.CaptureFi
     pipeline, _ = _discover(tmp_path)
     assert main(["run", "--catalog", str(pipeline.catalog_path), "--dataset-id", "missing", "--prepare-only"]) != 0
     assert "Dataset ID not found" in capsys.readouterr().err
+
+
+def test_catalog_thermometry_auto_format_preserves_raw_input(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    payload = (
+        "t/℃,RTD/kΩ,PTC/Ω,NTC/kΩ\n"
+        "0,0.100,1,18\n\n10,0.104,2,未记录\n20,0.108,4,8\n30,0.112,10,5\n"
+    ).encode()
+    pipeline, manifest = _discover(tmp_path, payload)
+    assert manifest.status == DiscoveryStatus.VALIDATED
+    assert manifest.recommended_experiment_type == "multi_sensor_thermometry"
+    assert manifest.staged_path is not None
+    raw = Path(manifest.staged_path)
+    raw_hash = hashlib.sha256(raw.read_bytes()).hexdigest()
+    assert raw_hash == manifest.sha256
+    args = [
+        "run", "--catalog", str(pipeline.catalog_path), "--dataset-id", manifest.dataset_id, "--prepare-only",
+        "--output-dir", str(tmp_path / "results"),
+    ]
+    assert main(args) != 0
+    error = capsys.readouterr().err
+    assert "Missing required columns" in error and "temp_unit" in error and "temperature" in error
+    assert "Original headers" in error and "t/℃" in error and "--auto-format" in error
+
+    assert main([*args, "--auto-format"]) == 0
+    assert "Ready" in capsys.readouterr().out
+    [dataset] = (tmp_path / "prepared").glob("*/input/normalized_dataset.csv")
+    with dataset.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 4
+    assert rows[1]["temperature"] == "10" and rows[1]["temp_unit"] == "C" and rows[1]["NTC/kΩ"] == ""
+    mapping = json.loads(dataset.with_name("row_mapping.json").read_text(encoding="utf-8"))
+    provenance = json.loads((dataset.parent.parent / "provenance.json").read_text(encoding="utf-8"))
+    assert provenance["raw_path"] == str(raw)
+    assert mapping["raw_sha256"] == provenance["raw_sha256"] == raw_hash
+    assert mapping["source_to_target"]["t/℃"] == "temperature"
+    assert mapping["records"][1]["source_row_number"] == 4
+    assert mapping["records"][1]["original_x_value"] == "10"
+    assert mapping["dataset_sha256"] == provenance["normalized_sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
+    assert hashlib.sha256(raw.read_bytes()).hexdigest() == raw_hash
+    assert raw.read_bytes() == payload
 
 
 @pytest.mark.parametrize(("version", "expected_code"), [("v1.0", 0), ("v9.9-missing", 1), ("../v1.0", 1)])

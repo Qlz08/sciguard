@@ -27,6 +27,7 @@ def export_replay_input(
     manifest_path: Path | None = None,
     source_line_offset: int = 0,
     delimiter: str | None = None,
+    expected_raw_sha256: str | None = None,
 ) -> None:
     source_bytes = source.read_bytes()
     raw, _ = _decode_bytes(source_bytes)
@@ -44,6 +45,8 @@ def export_replay_input(
         provenance = manifest.get("source_rows") or []
         if len(provenance) != len(rows):
             raise ValueError("Clean-room export: format manifest lacks complete source row provenance")
+    if expected_raw_sha256 is not None and manifest.get("raw_sha256") != expected_raw_sha256:
+        raise ValueError("Clean-room export: provenance does not match the original catalog SHA-256")
     original_x = next((src for src, target in mapping.items() if target == x_column), x_column)
     seen = {row["record_id"] for row in rows if row.get("record_id")}
     if "record_id" not in columns:
@@ -60,10 +63,11 @@ def export_replay_input(
         origin = provenance[i] if provenance else {}
         if origin.get("record_id") and origin["record_id"] != record_id:
             raise ValueError("Clean-room export: record IDs differ from the format manifest")
+        original_values = {**origin.get("original_missing_cells", {}), **origin.get("original_values", {})}
         records.append({
             "record_id": record_id,
             "source_row_number": origin.get("source_row_number", lines[i] + source_line_offset),
-            "original_x_value": origin.get("original_missing_cells", {}).get(original_x, row[x_column]),
+            "original_x_value": original_values.get(original_x, row[x_column]),
             "normalized_x_value": row[x_column],
         })
     with (delivery / DATASET_NAME).open("w", newline="", encoding="utf-8") as stream:
@@ -74,6 +78,7 @@ def export_replay_input(
         "source_to_target": mapping, "x_column": x_column, "original_x_column": original_x,
         "normalized_columns": columns, "records": records,
         "dataset_sha256": hashlib.sha256((delivery / DATASET_NAME).read_bytes()).hexdigest(),
+        **({"raw_sha256": manifest["raw_sha256"]} if "raw_sha256" in manifest else {}),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -127,11 +132,18 @@ def _replay_values(result: dict[str, Any]) -> dict[str, float | None]:
         return number
 
     values = {"main": value(result["primary_value_raw"])}
+    derived = {}
     for channel in result.get("channel_results") or []:
         name = channel["channel_name"]
         if f"channel:{name}" in values:
             raise ValueError(f"Clean-room replay: duplicate channel {name!r}")
         values[f"channel:{name}"] = value(channel["primary_fit"].get("primary_param"))
+        if alpha := channel.get("derived_alpha"):
+            derived[name] = alpha
+            values[f"alpha:{name}"] = value(alpha["value_raw"])
+            values[f"alpha_u_a:{name}"] = value(alpha["u_a_raw"])
+    if result.get("derived_alpha", {}) != derived:
+        raise ValueError("Clean-room replay: inconsistent derived_alpha summaries")
     if not any(number is not None for number in values.values()):
         raise ValueError("Clean-room replay: no numerical primary value")
     return values
