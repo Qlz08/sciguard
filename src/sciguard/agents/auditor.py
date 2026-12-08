@@ -31,6 +31,7 @@ from ..metrology.metrology import (
     primary_uncertainty_dimension_failures,
     verify_report_v3_consistency,
 )
+from ..metrology.replay import DATASET_NAME
 from ..tools.audit_tools import audit_read_output, audit_verify_in_sandbox
 from ..tools.db_tools import db_list_active_instruments
 from ..tools.format_tools import validate_format_mapping_plan
@@ -675,8 +676,8 @@ class AuditorAgent(BaseAgent):
 
         sandbox_in_dir = input_dir_override or Path(dataset_path).parent
         staged_dataset_file = Path(dataset_path).name
-        if analysis_plan is not None and not analysis_plan.builtin_fast_path:
-            if analysis_plan.dataset_bundle is not None and analysis_plan.primary_series_table_id:
+        if analysis_plan is not None:
+            if staged_dataset_file != DATASET_NAME and analysis_plan.dataset_bundle is not None and analysis_plan.primary_series_table_id:
                 for tbl in analysis_plan.dataset_bundle.tables:
                     if tbl.table_id == analysis_plan.primary_series_table_id:
                         staged_dataset_file = tbl.staged_filename or Path(tbl.source_path).name
@@ -687,6 +688,7 @@ class AuditorAgent(BaseAgent):
                 expected_version=expected_version,
                 instrument_policy=request.instrument_metadata_policy,
                 dynamic_spec=request.dynamic_spec,
+                instruments=instruments_map,
             )
         else:
             verify_script = (

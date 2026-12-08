@@ -34,8 +34,8 @@ POLICY = "data_only_no_ledger"
 
 
 @pytest.mark.parametrize(("split", "row_ids", "main_value", "uncertainty"), [
-    ("dev", ["row_33", "row_32"], "3.68", "0.12"),
-    ("holdout", ["row_44", "row_43"], "5.15", "0.08"),
+    ("dev", ["REC-0033", "REC-0032"], "3.68", "0.12"),
+    ("holdout", ["REC-0044", "REC-0043"], "5.15", "0.08"),
 ])
 def test_calorimetry_protected_peaks_complete_rev_one_and_reject_tampering(
     tmp_path: Path, split: str, row_ids: list[str], main_value: str, uncertainty: str,
@@ -91,6 +91,7 @@ def test_calorimetry_protected_peaks_complete_rev_one_and_reject_tampering(
     plan_json = json.loads((out / "analysis_plan.json").read_text(encoding="utf-8"))
     plan = AnalysisPlan.model_validate(plan_json["plan"])
     assert all(channel.primary_model == "asymmetric_peak" for channel in plan.channel_plans)
+    dataset = out / "normalized_dataset.csv"
     audit = build_analysis_plan_audit_script(dataset.name, plan, "3.0", POLICY)
     sandbox = DockerSandbox(settings=Settings())
 
@@ -205,8 +206,9 @@ xs = list(range(12))
 ys = [2 * x + 3 + (50 if x == 7 else 0) for x in xs]
 labels = ["duplicate" if x in (3, 7) else f"row_{{x}}" for x in xs]
 kept, check, slope_fit = _channel_fit_with_grubbs(xs, ys, labels, "linear", "s", "mV", "per_channel", "Time", refit=True)
-assert kept == [i for i in xs if i != 7] and slope_fit["slope"] == 2
-assert [(o["label"], o["excluded"]) for o in check["outliers"]] == [("duplicate", True)]
+assert kept == xs and slope_fit["slope"] != 2
+assert check["sensitivity_comparison"][0]["without_point"]["primary_param"] == 2
+assert [(o["label"], o["excluded"]) for o in check["outliers"]] == [("duplicate", False)]
 """
     _run(DockerSandbox(), script, dataset, out)
     result = json.loads((out / "compute_result.json").read_text(encoding="utf-8"))
@@ -267,9 +269,9 @@ flat_peak = fit_channel_model(range(9), [0, 1, 2, 3, 3, 3, 2, 1, 0], "asymmetric
 assert flat_peak["smoothing_method"] == "median_3_then_local_linear_blend"
 assert flat_peak["rmse"] > 0 and flat_peak["u_a_value"] > 0
 spline_zigzag = fit_channel_model(range(4), [0, 1, 0, 1], "piecewise_spline", "s", "mV")
-assert spline_zigzag["rmse"] > 0 and spline_zigzag["u_a_value"] > 0
+assert spline_zigzag["rmse"] > 0 and spline_zigzag["u_a_value"] is None
 spline_line = fit_channel_model([0, 1, 3, 4], [0, 2, 6, 8], "piecewise_spline", "s", "mV")
-assert spline_line["rmse"] == 0 and spline_line["u_a_value"] == 0
+assert spline_line["rmse"] == 0 and spline_line["u_a_value"] is None
 """
     _run(sandbox, code, dataset, out)
     result = json.loads((out / "compute_result.json").read_text(encoding="utf-8"))

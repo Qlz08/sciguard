@@ -25,6 +25,7 @@ from ..kernel.schemas import (
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.analysis_plan_runtime import build_analysis_plan_compute_script
 from ..metrology.metrology import format_value_with_uncertainty
+from ..metrology.replay import DATASET_NAME
 from ..tools.compute_tools import compute_read_dataset, compute_run_sandbox
 from ..tools.db_tools import db_list_active_instruments
 from .base import BaseAgent
@@ -149,7 +150,7 @@ class ComputeAgent(BaseAgent):
             policy_notes.append(
                 "POLICY = data_only_no_ledger: Do NOT drop or exclude rows for empty device_id / timer_id / therm_id! "
                 "Keep ALL measurement rows (missing_metadata_records=[]). Compute Type A uncertainty u_a only, "
-                "set u_b = 0.0 and u_c_raw = u_a, and write 'instrument_metadata_policy': 'data_only_no_ledger' and "
+                "set u_b = null, u_b_status = not_evaluated and u_c_raw = u_a, and write 'instrument_metadata_policy': 'data_only_no_ledger' and "
                 "'policy_warning': '本数据集声明为无仪器台账纯数据表，已保留全部测量点，合成不确定度仅基于 u_A 评估，未计入仪器台账 u_B。' in compute_result.json."
             )
 
@@ -186,11 +187,11 @@ class ComputeAgent(BaseAgent):
         result_path = target_out_dir / "compute_result.json"
         plot_path = target_out_dir / "fit_residuals.png"
 
-        # Deterministic AnalysisPlan execution path for multi-channel, repeat-group, bundle, & generic datasets
-        if analysis_plan is not None and not analysis_plan.builtin_fast_path:
+        # The engine always supplies a validated plan for deterministic execution.
+        if analysis_plan is not None:
             sandbox_in_dir = input_dir_override or Path(dataset_path).parent
             staged_dataset_file = dataset_filename
-            if analysis_plan.dataset_bundle is not None and analysis_plan.primary_series_table_id:
+            if dataset_filename != DATASET_NAME and analysis_plan.dataset_bundle is not None and analysis_plan.primary_series_table_id:
                 for tbl in analysis_plan.dataset_bundle.tables:
                     if tbl.table_id == analysis_plan.primary_series_table_id:
                         staged_dataset_file = tbl.staged_filename or Path(tbl.source_path).name
@@ -201,6 +202,7 @@ class ComputeAgent(BaseAgent):
                 expected_version=str(rule_bundle.get("selected_version", "3.0")),
                 instrument_policy=request.instrument_metadata_policy,
                 dynamic_spec=request.dynamic_spec,
+                instruments={row["device_id"]: row for row in instruments},
             )
             planned_script = self._ensure_matplotlib_cjk_preamble(planned_script)
             sbx_res = compute_run_sandbox(
@@ -304,6 +306,12 @@ class ComputeAgent(BaseAgent):
 
             if sbx_res.success and result_path.exists() and plot_path.exists():
                 parsed_result = json.loads(result_path.read_text(encoding="utf-8"))
+                if request.instrument_metadata_policy == "data_only_no_ledger":
+                    parsed_result.update(
+                        u_b=None, u_b_status="not_evaluated", u_b_formatted=None,
+                        u_b_basis="not evaluated (missing instrument ledger)", uncertainty_basis="type_a_only",
+                    )
+                    result_path.write_text(json.dumps(parsed_result, ensure_ascii=False, indent=2), encoding="utf-8")
                 # Enforce deterministic V3-CL-05 Decimal rounding & aligned formatting strings
                 p_raw = parsed_result.get("primary_value_raw")
                 uc_raw = parsed_result.get("u_c_raw")

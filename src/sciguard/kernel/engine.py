@@ -6,7 +6,9 @@ Pure Python orchestration without black-box frameworks.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
+import tempfile
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -24,6 +26,7 @@ from ..agents import (
     SkillLoader,
 )
 from ..metrology.bundle_tools import stage_dataset_bundle_inputs
+from ..metrology.replay import DATASET_NAME, export_replay_input, verify_clean_room_replay
 from .audit_log import AuditLogger
 from .config import (
     DATA_DIR,
@@ -48,6 +51,7 @@ from .schemas import (
     Lease,
     ReworkOrder,
     Role,
+    SandboxUnavailableError,
     SecurityViolationError,
     SopStep,
     TaskContract,
@@ -263,6 +267,7 @@ class SciGuardEngine:
         artifacts: dict[str, HandoffArtifact] = {}
         leases: dict[str, Lease] = {}
 
+        replay_workspace = None
         try:
             # ------------------------------------------------------------------
             # SOP-01_INTAKE: Boundary validation & DAG acceptance
@@ -469,6 +474,33 @@ class SciGuardEngine:
                 },
             )
 
+            replay_source = active_dataset_path
+            source_line_offset = 0
+            delimiter = None
+            if staged_input_dir is not None and active_bundle is not None:
+                for table in active_bundle.tables:
+                    if table.table_id == analysis_plan.primary_series_table_id:
+                        replay_source = staged_input_dir / (table.staged_filename or Path(table.source_path).name)
+                        source_line_offset = (table.source_line_start or 1) - 1
+                        delimiter = table.detected_delimiter
+                        break
+            manifest_path = None
+            if request.manifest_path and replay_source == active_dataset_path:
+                manifest_path = self.gateway.resolve_safe_path(
+                    candidate_path=request.manifest_path, mode="read", role=Role.L1_ORCHESTRATOR,
+                    sop_step=SopStep.SOP_01_INTAKE, state_machine=sm,
+                )
+            export_replay_input(
+                task_out_dir, replay_source, analysis_plan.x_column,
+                manifest_path=manifest_path, source_line_offset=source_line_offset, delimiter=delimiter,
+            )
+            replay_workspace = tempfile.TemporaryDirectory(prefix="sciguard_input_", dir=self.outputs_dir)
+            compute_input = Path(replay_workspace.name)
+            replay_dataset = compute_input / DATASET_NAME
+            shutil.copyfile(task_out_dir / DATASET_NAME, replay_dataset)
+            if staged_input_dir is not None:
+                shutil.copytree(staged_input_dir, compute_input / "inputs_staged")
+
             # ------------------------------------------------------------------
             # SOP-03..SOP-05 Execution + Audit/Rework Loop
             # ------------------------------------------------------------------
@@ -489,12 +521,12 @@ class SciGuardEngine:
                         request=effective_request,
                         state_machine=sm,
                         lease=compute_lease,
-                        dataset_path=active_dataset_path,
+                        dataset_path=replay_dataset,
                         rule_bundle=rule_bundle_data,
                         output_dir=task_out_dir,
                         rework_order=rework_order,
                         analysis_plan=analysis_plan,
-                        input_dir_override=staged_input_dir,
+                        input_dir_override=compute_input,
                     )
                     if post_compute_hook is not None:
                         post_compute_hook(sm, task_out_dir, sm.revision)
@@ -570,13 +602,13 @@ class SciGuardEngine:
                     request=effective_request,
                     state_machine=sm,
                     lease=audit_lease,
-                    dataset_path=active_dataset_path,
+                    dataset_path=replay_dataset,
                     rule_artifact=artifacts["rule_bundle"],
                     compute_artifact=artifacts["compute_result"],
                     report_artifact=artifacts["report_draft"],
                     output_dir=task_out_dir,
                     analysis_plan=analysis_plan,
-                    input_dir_override=staged_input_dir,
+                    input_dir_override=compute_input,
                 )
 
                 iv_payload = audit_details.get("independent_verify") or {}
@@ -682,6 +714,27 @@ class SciGuardEngine:
             # ------------------------------------------------------------------
             # SOP-06_APPROVAL_GATE & SOP-07_CLOSE
             # ------------------------------------------------------------------
+            try:
+                replay = verify_clean_room_replay(task_out_dir, self.gateway.sandbox)
+            except (OSError, ValueError, SyntaxError, KeyError, TypeError, SandboxUnavailableError) as exc:
+                reason = f"Clean-room replay failed: {exc}"
+                audit_details["clean_room_replay"] = {"status": "failed", "reason": reason}
+                sm.transition(
+                    target=TaskState.BLOCKED, sop_step=SopStep.SOP_07_CLOSE, role=Role.L1_ORCHESTRATOR,
+                    event_type="CLEAN_ROOM_REPLAY_FAILED", payload={"reason": reason},
+                )
+                return EngineResult(
+                    task_id=request.task_id, trace_id=contract.trace_id, final_state=sm.state,
+                    generation=sm.generation, revision=sm.revision, rework_rounds=sm.rework_rounds,
+                    audit_log_path=str(sm.audit.log_path), output_dir=str(task_out_dir),
+                    artifacts=artifacts, audit_details=audit_details, budget_used=sm.budget_used, last_leases=leases,
+                )
+            audit_details["clean_room_replay"] = replay
+            sm.audit.log(
+                sop_step=SopStep.SOP_07_CLOSE, role=Role.L1_ORCHESTRATOR, generation=sm.generation,
+                state_from=sm.state, state_to=sm.state, event_type="CLEAN_ROOM_REPLAY_PASSED",
+                budget_used=sm.budget_used, payload=replay,
+            )
             if request.require_external_publish:
                 draft_text = Path(artifacts["report_draft"].artifact_path).read_text(encoding="utf-8")
                 sm.transition(
@@ -744,6 +797,9 @@ class SciGuardEngine:
                 budget_used=sm.budget_used,
                 last_leases=leases,
             )
+        finally:
+            if replay_workspace is not None:
+                replay_workspace.cleanup()
 
     def resume_with_approval(
         self,

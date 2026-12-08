@@ -69,7 +69,7 @@ def _compute(sandbox: DockerSandbox, dataset: Path, plan: AnalysisPlan, out_dir:
     return json.loads((out_dir / "compute_result.json").read_text(encoding="utf-8"))
 
 
-def test_spline_primary_and_uncertainty_are_secant_sensitivities(tmp_path: Path) -> None:
+def test_spline_reports_secant_sensitivities_without_uncertainty(tmp_path: Path) -> None:
     dataset = tmp_path / "curve.csv"
     dataset.write_text("t (s),angle (degrees)\n0,0\n1,1\n2,0\n3,6\n", encoding="utf-8")
     plan = AnalysisPlan(
@@ -84,7 +84,8 @@ def test_spline_primary_and_uncertainty_are_secant_sensitivities(tmp_path: Path)
     result = _compute(DockerSandbox(), dataset, plan, tmp_path / "out")
     assert result["primary_unit"] == result["u_a_unit"] == result["u_c_unit"] == "degrees/s"
     assert result["primary_value_raw"] == pytest.approx(8 / 3)
-    assert result["u_c_raw"] == pytest.approx(5 / 3)
+    assert result["u_a"] is result["u_c_raw"] is None
+    assert result["channel_results"][0]["primary_fit"]["local_sensitivity_summary"]["max_slope"] == 6
 
 
 def test_irregular_damped_fit_residuals_and_sympy_in_docker(tmp_path: Path) -> None:

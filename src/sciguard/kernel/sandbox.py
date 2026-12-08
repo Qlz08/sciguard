@@ -192,6 +192,8 @@ class DockerSandbox:
         output_dir: Path,
         timeout_sec: int | None = None,
         read_only_output: bool = False,
+        *,
+        delivered: bool = False,
     ) -> SandboxResult:
         """Execute Python code inside a disposable, hardened Docker container."""
         self.ensure_docker_ready()
@@ -227,6 +229,11 @@ class DockerSandbox:
                 output_dir=resolved_out,
                 read_only_output=read_only_output,
             )
+            if delivered:
+                # Run the actual packaged script. The delivery is the only input mount.
+                script_mount = cmd.index(f"{self._format_docker_volume_path(script_path)}:/workspace/run_script.py:ro")
+                del cmd[script_mount - 1:script_mount + 1]
+                cmd[-1:] = ["/workspace/in/compute_script.py", "--output-dir", "/workspace/out"]
 
             try:
                 proc = subprocess.run(

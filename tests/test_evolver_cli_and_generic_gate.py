@@ -307,6 +307,8 @@ def test_pending_approval_and_rule_security_reach_kernel_gates(
         engine.report_agent, "report_draft.md", "# Offline fixture report\n", **kw,
     ))
     monkeypatch.setattr(engine.auditor_agent, "run", lambda **_: (AuditDecision.PASS, None, {}))
+    monkeypatch.setattr("sciguard.kernel.engine.verify_clean_room_replay",
+                        lambda *_: {"status": "passed", "exit_code": 0})
     gate = EvolutionGatekeeper(settings=settings, outputs_dir=tmp_path)
     result = gate._eval_single_item(engine, item, version)
     assert result["passed"] and result["security_passed"], result

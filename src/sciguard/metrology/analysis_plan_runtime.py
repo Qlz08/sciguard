@@ -14,8 +14,9 @@ from typing import Any
 
 from ..kernel import secrets
 from ..kernel.schemas import AnalysisPlan
+from . import curvature
 from ._spectrum_runtime import SPECTRUM_RUNTIME
-from .metrology import _divide_units, _group_unit, derive_parameter_unit
+from .metrology import _divide_units, _group_unit, derive_parameter_unit, verify_residual_and_ranking_claims
 
 _SHARED_MATH_HELPERS = r"""
 import csv
@@ -493,7 +494,7 @@ def _read_rows_with_delim(file_path, delimiter_hint=None):
             if counts and min(counts) >= 1:
                 delim = d
                 break
-    return [dict(r) for r in csv.DictReader(raw_text.splitlines(), delimiter=delim)]
+    return [dict(r) for r in csv.DictReader(raw_text.splitlines(keepends=True), delimiter=delim)]
 
 def _parse_num(val):
     s = str(val if val is not None else "").strip()
@@ -1032,16 +1033,16 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
         max_idx = int(np.argmax(y_s))
         secant_magnitudes = np.abs(np.diff(y_s) / np.diff(x_s))
         mean_sensitivity = float(np.mean(secant_magnitudes))
-        sensitivity_sem = float(np.std(secant_magnitudes, ddof=1) / math.sqrt(len(secant_magnitudes)))
-        basis = "Sample SEM of absolute observed adjacent secant slopes"
-        if sensitivity_sem == 0 and np.max(np.abs(residuals)) > _sampling_precision(y_arr):
-            slope_errors = np.diff(y_s - smooth) / np.diff(x_s)
-            sensitivity_sem = float(np.linalg.norm(slope_errors) / len(slope_errors))
-            if sensitivity_sem == 0:
-                sensitivity_sem = float(np.linalg.norm(residuals) / (len(y_arr) * np.ptp(x_s)))
-            basis = "Residual-derived slope uncertainty for equal absolute secant slopes"
+        secants = np.diff(y_s) / np.diff(x_s)
         sens_unit, sens_warns = derive_parameter_unit("piecewise_spline", x_unit, y_unit, role="sensitivity")
-        fmt = format_value_with_uncertainty(mean_sensitivity, sensitivity_sem)
+        intervals = np.argsort(secants, kind="stable")
+        local_summary = {"unit": sens_unit, "basis": "Signed adjacent observed secants"}
+        for name, positions in (
+            ("min", intervals[:1]), ("max", intervals[-1:]),
+            ("median", intervals[(len(secants) - 1) // 2:len(secants) // 2 + 1]),
+        ):
+            local_summary[f"{name}_slope"] = float(np.mean(secants[positions]))
+            local_summary[f"{name}_intervals"] = [[float(x_s[i]), float(x_s[i + 1])] for i in positions]
         return {
             "model": "piecewise_spline",
             "status": "ok",
@@ -1059,13 +1060,14 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
             "x_knots": [float(v) for v in x_s],
             "y_knots": smooth.tolist(),
             "primary_param": mean_sensitivity,
-            "primary_param_formatted": fmt["value_formatted"],
-            "u_a_value": sensitivity_sem,
-            "u_a_formatted": fmt["uncertainty_formatted"],
-            "u_a_sig_figs": fmt["sig_figs"],
+            "primary_param_formatted": format(mean_sensitivity, ".12g"),
+            "local_sensitivity_summary": local_summary,
+            "u_a_value": None,
+            "u_a_formatted": None,
+            "u_a_sig_figs": None,
             "u_a_unit": sens_unit,
             "unit_warnings": sens_warns,
-            "u_a_basis": basis,
+            "u_a_basis": "not_applicable_local_slope_variation",
             "params": {
                 "knot_count": len(x_s),
                 "min_abs_sensitivity": min_sens,
@@ -1137,12 +1139,132 @@ def evaluate_curve(fit_info, grid_x):
 _GRUBBS_CAP_FIELDS = ("removal_capped", "removal_cap_limit", "remaining_residual_warning")
 
 
-def _grubbs_removal_limit(model, count):
-    if count <= 30 or model in {"linear", "summary_stats"}:
-        return None
-    # Additional extremes on a peak curve can be real features unresolved by the model.
+def _regression_removal_limit(model, count):
+    if count <= 30:
+        return 0
     maximum = 1 if model in {"multi_peak_spectrum", "asymmetric_peak"} else 5
     return min(maximum, max(1, count // 100))
+
+
+def _regression_diagnostic(fit, x, y, labels):
+    model = fit["model"]
+    transformed = model in {"exponential_arrhenius", "exponential_decay_growth", "power_law"}
+    check = {
+        "applicable": False, "n": len(x), "outliers": [], "G": None, "G_crit": None,
+        "grubbs_target": "regression_residuals",
+        "sample_size_regime": "large_sample_gt_30" if len(x) > 30 else "small_sample_le_30",
+        "critical_value_method": "student_t_quantile",
+        "diagnostic_method": "externally_studentized_residual_bonferroni",
+        "fit_space": "ln(y)" if transformed else "y",
+    }
+    if fit["status"] != "ok":
+        return check, []
+    x, y = np.asarray(x), np.asarray(y)
+    mask = np.ones(len(x), dtype=bool)
+    if transformed:
+        mask = y > 0
+        if model == "exponential_arrhenius":
+            tk = x + 273.15 if fit["use_celsius_offset"] else x
+            mask &= tk > 0
+            z = 1 / tk[mask]
+        elif model == "power_law":
+            mask &= x > 0
+            z = np.log(x[mask])
+        else:
+            z = x[mask]
+        observed = np.log(y[mask])
+        slope = fit["B"] if model == "exponential_arrhenius" else fit["b"]
+        residual = observed - (fit["a"] + slope * z)
+    else:
+        z = x
+        observed = y
+        residual = y - evaluate_curve(fit, x)
+
+    n = len(z)
+    if model in {"piecewise_spline", "asymmetric_peak"}:
+        if model == "piecewise_spline":
+            # At observed knots the local-linear blend assigns half the weight to
+            # the current knot, and endpoints use the group mean directly.
+            _, group, counts = np.unique(np.round(x, 9), return_inverse=True, return_counts=True)
+            weights = np.where((group == 0) | (group == len(counts) - 1), 1.0, 0.5)
+            leverage = weights / counts[group]
+            effective_rank = float(np.sum(leverage))
+            check["diagnostic_method"] = "local_smoother_leverage_screen"
+        else:
+            # Median smoothing is nonlinear. Use the local median's active
+            # observation as its diagonal influence, with the blend if active.
+            knots, group, counts = np.unique(x, return_inverse=True, return_counts=True)
+            levels = np.bincount(group, weights=y) / counts
+            med = ndimage.median_filter(levels, size=3, mode="nearest")
+            weights = (levels == med).astype(float)
+            if fit["smoothing_method"] != "median_3":
+                weights[1:-1] *= 0.5
+            leverage = weights[group] / counts[group]
+            # The peak screen uses a conservative global scale over all observations.
+            effective_rank = 1
+            check["diagnostic_method"] = "median_smoother_leverage_screen"
+    else:
+        if model == "damped_sinusoid":
+            p = fit["params"]
+            t = z - fit["time_origin"]
+            envelope = np.exp(-p["gamma"] * t)
+            phase = p["omega"] * t + p["phi"]
+            cos = envelope * np.cos(phase)
+            sin = -p["A"] * envelope * np.sin(phase)
+            design = np.column_stack((np.ones(n), cos, -p["A"] * t * cos, t * sin, sin))
+        elif model == "multi_peak_spectrum":
+            t = z - fit["params"]["baseline_x_origin"]
+            columns = [np.ones(n), t]
+            for peak in fit["peaks"]:
+                offset = z - peak["peak_position"]
+                width = peak["fwhm"] / 2
+                q = offset / width
+                base = 1 / (1 + q ** 2)
+                columns.extend((base, peak["peak_height"] * 2 * q * base ** 2 / width,
+                                peak["peak_height"] * 2 * q ** 2 * base ** 2 / width))
+            design = np.column_stack(columns)
+        else:
+            degree = {"polynomial_deg2": 2, "polynomial_deg3": 3}.get(model, 1)
+            span = np.ptp(z)
+            if span == 0:
+                return check, []
+            design = np.polynomial.polynomial.polyvander((z - np.mean(z)) / span, degree)
+        norms = np.linalg.norm(design, axis=0)
+        u, singular, _ = np.linalg.svd(design / np.where(norms > 0, norms, 1), full_matrices=False)
+        effective_rank = int(np.sum(singular > singular[0] * 1e-12))
+        leverage = np.sum(u[:, :effective_rank] ** 2, axis=1)
+    dof = n - effective_rank - 1
+    check["n"] = n
+    if dof <= 0:
+        return check, []
+
+    threshold = float(stats.t.isf(0.05 / (2 * n), dof))
+    check.update(applicable=True, G_crit=threshold, G=0.0)
+    sse = float(residual @ residual)
+    if np.max(np.abs(residual)) <= _sampling_precision(observed):
+        return check, []
+    complement = np.maximum(1 - leverage, 0)
+    eligible = complement > 1e-10
+    scaled = np.divide(residual, np.sqrt(complement), out=np.zeros(n), where=eligible)
+    if model in {"piecewise_spline", "asymmetric_peak", "multi_peak_spectrum", "damped_sinusoid"}:
+        statistic = np.abs(scaled) / math.sqrt(sse / (dof + 1))
+        if check["diagnostic_method"] == "externally_studentized_residual_bonferroni":
+            check["diagnostic_method"] = "internally_studentized_jacobian_residual_bonferroni"
+    else:
+        # Floor the deleted variance at measurement-scale floating-point resolution.
+        deleted_sse = np.maximum(sse - scaled ** 2, max(np.finfo(float).tiny, _sampling_precision(observed) ** 2))
+        statistic = np.abs(scaled) / np.sqrt(deleted_sse / dof)
+    positions = np.flatnonzero(mask)
+    ranked = sorted(np.flatnonzero(statistic > threshold), key=lambda j: (-statistic[j], int(positions[j])))
+    check["G"] = float(np.max(statistic))
+    check["outliers"] = [
+        {"label": labels[positions[j]], "value": float(residual[j]), "residual": float(residual[j]),
+         "G": float(statistic[j]), "G_crit": threshold, "leverage": float(leverage[j]),
+         "studentized_residual": float(math.copysign(statistic[j], residual[j])),
+         "group_label": "all_points", "n": n}
+        for j in ranked
+    ]
+    return check, [int(positions[j]) for j in ranked]
 
 
 def _grubbs_selection(indices, labels, sample, *, refit, removal_limit=None, remaining_warning=None, can_remove=None):
@@ -1205,11 +1327,8 @@ def _grubbs_retained_records(channel, check):
     reason = check.get("remaining_residual_warning")
     if not reason:
         return []
-    diagnostic = check.get("final_test", check)
-    return [
-        {**record, "channel_name": channel, "n": diagnostic["n"], "excluded": False, "reason": reason}
-        for record in diagnostic["outliers"]
-    ]
+    return [{**record, "channel_name": channel}
+            for record in check.get("retained_diagnostics", check["outliers"]) if not record.get("excluded")]
 
 
 def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_col, *, refit):
@@ -1226,15 +1345,73 @@ def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_
     def levels(indices):
         return [ys[i] for i in indices], None
 
-    if model == "piecewise_spline":
-        check = {
-            "grubbs_target": "not_applicable_interpolation", "applicable": False,
-            "n": len(xs), "G": None, "G_crit": None, "outliers": [],
-            "note": "Spline residuals are smoothing diagnostics and do not trigger Grubbs exclusions",
-        }
-        return all_indices, check, fit_on(all_indices)
+    if model != "summary_stats":
+        kept = all_indices.copy()
+        fit = fit_on(kept)
+        initial, positions = _regression_diagnostic(fit, xs, ys, labels)
+        limit = _regression_removal_limit(model, initial["n"])
+        if model == "piecewise_spline" or not refit:
+            limit = 0
+        ordered = {i: rank for rank, i in enumerate(sorted(all_indices, key=xs.__getitem__))}
+        removed_ranks = set()
+        exclusions, retained, sensitivity = [], [], []
+        # Candidate selection uses a single Bonferroni family on the original fit.
+        retained_indices = set()
+        for record, i in zip(initial["outliers"], positions):
+            rank = ordered[i]
+            protected = model == "asymmetric_peak" and not _isolated_peak_deviation(xs, ys, kept, i)
+            reason = None
+            if protected:
+                reason = "Locally supported peak retained to preserve the measured peak shape."
+            elif {rank - 1, rank + 1} & removed_ranks:
+                reason = "Retained to prevent adjacent exclusions along the independent variable."
+            elif len(exclusions) >= limit:
+                reason = "Retained for review under the channel removal limit."
+            if reason is None:
+                trial = [j for j in kept if j != i]
+                try:
+                    trial_fit = fit_on(trial)
+                except ValueError:
+                    reason = "Retained because exclusion would make the fit invalid."
+                else:
+                    kept, fit = trial, trial_fit
+                    exclusions.append({**record, "excluded": True,
+                                       "reason": "V3-CL-02: Bonferroni fit-space residual threshold"})
+                    removed_ranks.add(rank)
+            if reason is not None:
+                retained_indices.add(i)
+                retained.append({**record, "excluded": False, "reason": reason})
+                if initial["n"] <= 30:
+                    try:
+                        alternate = fit_on([j for j in all_indices if j != i])
+                    except ValueError:
+                        alternate = {}
+                    sensitivity.append({
+                        "record_id": labels[i], "x_value": xs[i], "unit": fit.get("u_a_unit"),
+                        "with_point": {"primary_param": fit.get("primary_param"), "u_a": fit.get("u_a_value")},
+                        "without_point": {"primary_param": alternate.get("primary_param"), "u_a": alternate.get("u_a_value")},
+                        "uncertainty_basis": fit_uncertainty_basis(fit),
+                    })
+        if exclusions:
+            final, final_positions = _regression_diagnostic(
+                fit, [xs[i] for i in kept], [ys[i] for i in kept], [labels[i] for i in kept],
+            )
+            initial["final_test"] = final
+            if len(exclusions) >= limit:
+                retained.extend(
+                    {**record, "excluded": False, "reason": "Retained after reaching the channel removal limit."}
+                    for record, i in zip(final["outliers"], final_positions) if kept[i] not in retained_indices
+                )
+        warning = None
+        if retained:
+            warning = ("Significant residuals remain; possible unresolved secondary peaks or peak broadening (e.g. Voigt wings)."
+                       if model == "multi_peak_spectrum" else retained[0]["reason"])
+        initial.update(outliers=exclusions or retained, retained_diagnostics=retained, removal_cap_limit=limit,
+                       removal_capped=bool(retained) and len(exclusions) >= limit,
+                       remaining_residual_warning=warning, sensitivity_comparison=sensitivity)
+        return kept, initial, fit
 
-    if grouping != "per_channel" and model not in {"damped_sinusoid", "asymmetric_peak", "multi_peak_spectrum"}:
+    if grouping != "per_channel":
         groups = {}
         for i, x in enumerate(xs):
             groups.setdefault(round(x, 9), []).append(i)
@@ -1255,42 +1432,9 @@ def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_
         kept.sort()
         return kept, check, fit_on(kept)
 
-    if model == "summary_stats":
-        kept, check, _ = _grubbs_selection(all_indices, labels, levels, refit=refit)
-        fit = fit_on(kept)
-        target = "repeat_group_values"
-    else:
-        def residuals(indices):
-            fit = fit_on(indices)
-            predicted = evaluate_curve(fit, [xs[i] for i in indices])
-            residual = np.asarray([ys[i] for i in indices]) - predicted if predicted is not None else []
-            # A residual below floating-point resolution at the channel scale is not an outlier.
-            scale = max((abs(ys[i]) for i in indices), default=0.0)
-            if len(residual) and np.all(np.isfinite(residual)) and np.ptp(residual) <= 64 * math.ulp(scale):
-                residual = np.zeros_like(residual)
-            return residual, fit
-
-        warning = (
-            "Significant residuals remain; possible unresolved secondary peaks or peak broadening (e.g. Voigt wings)."
-            if model == "multi_peak_spectrum" else
-            "Significant residuals remain; inspect model adequacy and local measurement structure."
-        )
-        kept, check, fit = _grubbs_selection(
-            all_indices, labels, residuals, refit=refit,
-            removal_limit=_grubbs_removal_limit(model, len(xs)), remaining_warning=warning,
-            can_remove=(lambda indices, index: _isolated_peak_deviation(xs, ys, indices, index))
-            if model == "asymmetric_peak" and len(xs) > 30 else None,
-        )
-        target = "regression_residuals"
-
-    check = {
-        "grubbs_target": target, **check,
-        "outliers": [
-            {"group_label": "all_points", **({"residual": o["value"]} if target == "regression_residuals" else {}), **o}
-            for o in check["outliers"]
-        ],
-    }
-    return kept, check, fit
+    kept, check, _ = _grubbs_selection(all_indices, labels, levels, refit=refit)
+    check["grubbs_target"] = "repeat_group_values"
+    return kept, check, fit_on(kept)
 
 
 def compute_u_a_entries_and_channels(rows, plan, rule_version):
@@ -1408,24 +1552,147 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version):
                 "intercept": lin_fit.get("intercept"),
                 "r2": lin_fit.get("r2"),
                 "slope_stderr": lin_fit.get("slope_stderr"),
+                "linear_loocv_rmse": polynomial_press(px, py, 1)[0],
             } if lin_fit and lin_fit.get("status") == "ok" else None,
             "px": px,
             "py": py,
             "excluded_points": excluded,
+            "fit_x_range": [min(px), max(px)] if px else None,
+            "fit_record_ids": [p_labels[i] for i in kept],
+            "retained_suspect_outliers": _grubbs_retained_records(ch, grubbs_check),
+            "sensitivity_comparison": grubbs_check.get("sensitivity_comparison", []),
         })
 
     return channel_results, u_a_entries
 
 
-def primary_summary_inputs(fit):
-    primary = float(fit.get("primary_param") if fit.get("primary_param") is not None else (fit.get("r2") or 0.0))
-    preserve_zero = fit["model"] in {
-        "damped_sinusoid", "piecewise_spline", "polynomial_deg2", "polynomial_deg3", "asymmetric_peak",
+def fit_uncertainty_basis(fit):
+    model = fit["model"]
+    if model == "piecewise_spline":
+        return "not_applicable_local_slope_variation"
+    if model in {"summary_stats", "asymmetric_peak"}:
+        return "type_a_only"
+    return "regression_standard_error"
+
+
+def primary_quantity(fit):
+    return {
+        "linear": "slope", "polynomial_deg2": "quadratic_coefficient", "polynomial_deg3": "cubic_coefficient",
+        "exponential_arrhenius": "Arrhenius_B", "exponential_decay_growth": "exponential_rate",
+        "power_law": "power_law_exponent", "piecewise_spline": "mean_absolute_secant_sensitivity",
+        "summary_stats": "sample_mean", "asymmetric_peak": "peak_height", "damped_sinusoid": "period",
+        "multi_peak_spectrum": "dominant_peak_position",
+    }[fit["model"]]
+
+
+def prepare_calibration_rows(rows, plan, policy):
+    if not plan.get("builtin_fast_path"):
+        return rows, plan, []
+    pendulum = plan["experiment_type"] == "pendulum_g"
+    plan = {**plan, "x_unit_literal": "m" if pendulum else "℃"}
+    spec = {**plan["channel_plans"][0], "y_unit_literal": "s^2" if pendulum else "Ω"}
+    plan["channel_plans"] = [spec]
+    x_col, y_col = plan["x_column"], spec["channel_name"]
+    clean, missing = [], []
+    for i, row in enumerate(rows):
+        required = ("device_id", "timer_id") if pendulum else ("device_id",)
+        if policy == "strict_ledger" and any(not str(row.get(key) or "").strip() for key in required):
+            missing.append(row.get("record_id") or f"row_{i + 1}")
+            continue
+        if pendulum:
+            x = _parse_num_strict(row.get("length"), "length", i)
+            time = _parse_num_strict(row.get("total_time_s"), "total_time_s", i)
+            cycles = _parse_num_strict(row.get("cycles_n"), "cycles_n", i)
+            if x is not None:
+                x *= convert_unit_scale(1, row.get("length_unit"), "m")[1]
+            y = (time / cycles) ** 2 if time is not None and cycles else None
+        else:
+            x = _parse_num_strict(row.get("temperature"), "temperature", i)
+            if x is not None and str(row.get("temp_unit")).strip().upper() == "K":
+                x -= 273.15
+            y = _parse_num_strict(row.get("resistance_ohm"), "resistance_ohm", i)
+        clean.append({**row, x_col: x, y_col: y})
+    return clean, plan, sorted(missing)
+
+
+def calibration_summary(plan, row_data, channel, instruments):
+    if not plan.get("builtin_fast_path"):
+        return None
+    fit = channel["primary_fit"]
+    if fit.get("status") != "ok":
+        return None
+    slope, intercept = fit["slope"], fit["intercept"]
+    pendulum = plan["experiment_type"] == "pendulum_g"
+    denominator = slope if pendulum else intercept
+    if denominator == 0:
+        raise ValueError("Calibration denominator is zero")
+    value = (4 * math.pi ** 2 if pendulum else slope) / denominator
+    if pendulum:
+        quantity, symbol, unit, formula = "gravitational_acceleration", "g", "m/s^2", "4*pi^2 / slope"
+        u_a = abs(value / slope) * fit["slope_stderr"]
+    else:
+        quantity, symbol, unit, formula = "resistance_temperature_coefficient", "alpha", "℃^-1", "slope / R0"
+        xs = channel["px"]
+        # Propagate the slope and intercept jointly. OLS Cov(m, R0) = -mean(x) Var(m).
+        u_a = fit["slope_stderr"] / abs(intercept) * math.sqrt(
+            math.fsum((1 + value * x) ** 2 for x in xs) / len(xs)
+        )
+    fmt = format_value_with_uncertainty(value, u_a, preserve_zero=True)
+    derived_fit = {
+        **fit, "primary_param": value, "primary_param_formatted": fmt["value_formatted"], "u_a_value": u_a,
     }
+
+    fitted_row = next((row for row in row_data if row.get("record_id") in channel["fit_record_ids"]), {})
+    instrument = instruments.get(str(fitted_row.get("device_id", "")), {})
+    timer = instruments.get(str(fitted_row.get("timer_id", "")), {})
+    delta, delta_t = instrument.get("delta_instr"), timer.get("delta_instr")
+    u_b = None
+    if pendulum and delta is not None and delta_t is not None:
+        length_error = float(delta) / math.sqrt(3)
+        time_error = float(delta_t) / (math.sqrt(3) * float(fitted_row["cycles_n"]))
+        mean_time = float(np.mean(np.sqrt(channel["py"])))
+        u_b = abs(value) * math.hypot(length_error / np.mean(channel["px"]), 2 * time_error / mean_time)
+    elif not pendulum and delta is not None and np.mean(channel["py"]) != 0:
+        u_b = abs(value) * abs(float(delta) / (math.sqrt(3) * np.mean(channel["py"])))
+    external = {"u_b_value": u_b, "u_b_basis": "Instrument ledger maximum permissible error, uniform distribution"}
+    summary = primary_uncertainty(derived_fit, external)
+    summary["primary_quantity"] = quantity
+    summary["derived_primary"] = {"symbol": symbol, "quantity": quantity, "unit": unit, "basis": formula,
+                                  "value": value, "u_a": u_a}
+    return unit, summary
+
+
+def primary_uncertainty(fit, external=None):
+    primary = fit.get("primary_param")
     u_a = fit.get("u_a_value")
-    if u_a is None or not math.isfinite(u_a) or (u_a == 0 and not preserve_zero):
-        u_a = 1e-6
-    return primary, u_a, preserve_zero
+    u_b = external.get("u_b_value") if external else None
+    u_c = math.hypot(u_a, u_b or 0) if u_a is not None else None
+    if u_c is not None:
+        fmt = format_value_with_uncertainty(primary, u_c, preserve_zero=True)
+        ua_fmt = format_value_with_uncertainty(primary, u_a, preserve_zero=True)["uncertainty_formatted"]
+    else:
+        value = fit.get("primary_param_formatted")
+        fmt = {"value_rounded": float(value) if value is not None else None, "value_formatted": value,
+               "uncertainty_formatted": None, "uncertainty_rounded": None, "sig_figs": None}
+        ua_fmt = None
+    return {
+        "primary_quantity": primary_quantity(fit), "primary_value_raw": primary,
+        "primary_value_rounded": fmt["value_rounded"], "primary_value_formatted": fmt["value_formatted"],
+        "u_a": u_a, "u_a_raw": u_a, "u_a_formatted": ua_fmt,
+        "u_b": u_b, "u_b_status": "evaluated" if u_b is not None else "not_evaluated",
+        "u_b_formatted": format_value_with_uncertainty(primary, u_b, preserve_zero=True)["uncertainty_formatted"]
+        if u_b is not None and primary is not None else None,
+        "u_b_basis": external["u_b_basis"] if u_b is not None else "not evaluated (missing instrument ledger)",
+        "uncertainty_basis": "type_a_and_type_b" if u_b is not None and u_c is not None else fit_uncertainty_basis(fit),
+        "u_c_raw": u_c, "u_c_rounded": fmt["uncertainty_rounded"],
+        "u_c_formatted": fmt["uncertainty_formatted"], "u_c_sig_figs": fmt["sig_figs"],
+    }
+
+
+def residual_plot_metadata(channel):
+    title = "Raw Residuals (y - y_hat)"
+    unit = channel["y_unit_literal"] or "dimensionless"
+    return {"kind": "raw", "title": title, "ylabel": f"{title} [{unit}]", "unit": unit}
 
 """
 
@@ -1644,8 +1911,8 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
             l_src_out = resolved_ledger["ledger_source"]
         else:
             conv_note = None
-            u_b = 0.0
-            u_b_basis = "no_external_ledger_entry"
+            u_b = None
+            u_b_basis = "not evaluated (missing instrument ledger)"
             inst_id_out = first["instrument_id"]
             delta_raw_out = None
             delta_unit_out = ""
@@ -1655,12 +1922,12 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
         if len(items) == 1:
             val = items[0]["value"]
             u_c = u_b
-            fmt = format_value_with_uncertainty(val, u_c if u_c > 0.0 else 1e-6)
-            ub_fmt = format_value_with_uncertainty(val, u_b) if u_b > 0.0 else None
+            fmt = format_value_with_uncertainty(val, u_c, preserve_zero=True) if u_c is not None else None
+            ub_fmt = fmt
             static_param_results.append({
                 "name": pname,
                 "value": val,
-                "value_formatted": fmt["value_formatted"] if u_c > 0.0 else f"{val:.6g}",
+                "value_formatted": fmt["value_formatted"] if fmt else f"{val:.6g}",
                 "unit": punit,
                 "instrument_id": inst_id_out,
                 "delta_inst": delta_raw_out,
@@ -1669,12 +1936,14 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
                 "unit_conversion_note": conv_note,
                 "u_a": 0.0,
                 "u_b": u_b,
-                "u_b_formatted": ub_fmt["uncertainty_formatted"] if ub_fmt else "0",
+                "u_b_status": "evaluated" if u_b is not None else "not_evaluated",
+                "uncertainty_basis": "type_b_only" if u_b is not None else "not_evaluated",
+                "u_b_formatted": ub_fmt["uncertainty_formatted"] if ub_fmt else None,
                 "u_b_basis": u_b_basis,
                 "u_c": u_c,
-                "u_c_rounded": fmt["uncertainty_rounded"] if u_c > 0.0 else 0.0,
-                "u_c_formatted": fmt["uncertainty_formatted"] if u_c > 0.0 else "0",
-                "u_c_sig_figs": fmt["sig_figs"] if u_c > 0.0 else 1,
+                "u_c_rounded": fmt["uncertainty_rounded"] if fmt else None,
+                "u_c_formatted": fmt["uncertainty_formatted"] if fmt else None,
+                "u_c_sig_figs": fmt["sig_figs"] if fmt else None,
                 "ledger_source": l_src_out,
             })
         else:
@@ -1688,12 +1957,12 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
             mean_v = float(np.mean(vals))
             std_v = float(np.std(vals, ddof=1))
             u_a = std_v / math.sqrt(len(vals))
-            u_c = math.sqrt(u_a ** 2 + u_b ** 2)
+            u_c = math.hypot(u_a, u_b or 0)
             g_outliers = [{"channel_name": f"repeat:{pname}", "group_label": pname, **o} for o in gres["outliers"]]
             grubbs_check = {"grubbs_target": "repeat_group_values", **gres, "outliers": g_outliers}
-            fmt_uc = format_value_with_uncertainty(mean_v, u_c if u_c > 0.0 else 1e-6)
+            fmt_uc = format_value_with_uncertainty(mean_v, u_c, preserve_zero=True)
             fmt_ua = format_value_with_uncertainty(mean_v, u_a)
-            fmt_ub = format_value_with_uncertainty(mean_v, u_b) if u_b > 0.0 else None
+            fmt_ub = format_value_with_uncertainty(mean_v, u_b, preserve_zero=True) if u_b is not None else None
             repeat_group_results.append({
                 "name": pname,
                 "n": len(vals),
@@ -1710,7 +1979,9 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
                 "u_a": u_a,
                 "u_a_formatted": fmt_ua["uncertainty_formatted"],
                 "u_b": u_b,
-                "u_b_formatted": fmt_ub["uncertainty_formatted"] if fmt_ub else "0",
+                "u_b_status": "evaluated" if u_b is not None else "not_evaluated",
+                "uncertainty_basis": "type_a_and_type_b" if u_b is not None else "type_a_only",
+                "u_b_formatted": fmt_ub["uncertainty_formatted"] if fmt_ub else None,
                 "u_b_basis": u_b_basis,
                 "u_c": u_c,
                 "u_c_rounded": fmt_uc["uncertainty_rounded"],
@@ -1790,7 +2061,7 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
                 "u_b_y": u_b_y,
                 "u_b_y_basis": yb_basis,
                 "u_b_value": u_b_slope,
-                "u_b_formatted": fmt_ub["uncertainty_formatted"] if fmt_ub else "0",
+                "u_b_formatted": fmt_ub["uncertainty_formatted"] if fmt_ub else None,
                 "u_b_basis": slope_basis,
                 "u_c_value": u_c_slope,
                 "u_c_rounded": fmt_uc["uncertainty_rounded"],
@@ -1824,7 +2095,7 @@ def evaluate_explicit_pendulum_length(plan, channel_results):
     length_m, length_scale, _ = convert_unit_scale(length["value"], length["unit"], "m")
     if length_m <= 0:
         raise ValueError("Pendulum length L must be positive")
-    length_u_b_m = float(length.get("u_b") or 0) * length_scale
+    length_u_b_m = float(length["u_b"]) * length_scale if length.get("u_b") is not None else None
     seconds_per_x, _, _ = convert_unit_scale(1, fit["period_unit"], "s")
     omega_si = fit["params"]["omega"] / seconds_per_x
     omega_u_a = fit["param_stderr"]["omega"] / seconds_per_x
@@ -1835,12 +2106,14 @@ def evaluate_explicit_pendulum_length(plan, channel_results):
     derivatives = {str(sym): sp.diff(expression, sym) for sym in values}
     partials = {name: float(derivative.subs(values)) for name, derivative in derivatives.items()}
     u_a_g = abs(partials["omega"]) * omega_u_a
-    u_b_g = abs(partials["L"]) * length_u_b_m
-    u_c = math.hypot(u_a_g, u_b_g)
+    u_b_g = abs(partials["L"]) * length_u_b_m if length_u_b_m is not None else None
+    u_c = math.hypot(u_a_g, u_b_g or 0)
     formatted = format_value_with_uncertainty(g, u_c, preserve_zero=True)
     return [{
         "symbol": "g", "formula": str(expression), "unit": "m/s^2", "channel_name": channel["channel_name"],
         "value_raw": g, "u_a": u_a_g, "u_b": u_b_g, "u_c_raw": u_c,
+        "u_b_status": "evaluated" if u_b_g is not None else "not_evaluated",
+        "uncertainty_basis": "type_a_and_type_b" if u_b_g is not None else "regression_standard_error",
         "value_formatted": formatted["value_formatted"], "u_c_formatted": formatted["uncertainty_formatted"],
         "u_c_sig_figs": formatted["sig_figs"], "clause": "V3-CL-05",
         "uncertainty_assumption": "Independent fitted frequency and human-supplied length",
@@ -1916,7 +2189,7 @@ def evaluate_indirect_formulas_sympy(
                     raise ValueError(f"INDIRECT_MISSING_STATIC_PARAM: '{src_name}'")
                 raw_val = float(node["value"])
                 raw_ua = 0.0
-                raw_ub = float(node.get("u_b") or 0.0)
+                raw_ub = node.get("u_b")
                 raw_uc = float(node.get("u_c") or 0.0)
                 raw_unit = _clean_unit(v.get("raw_unit") or node.get("unit") or "")
             elif kind == "repeat_group":
@@ -1925,7 +2198,7 @@ def evaluate_indirect_formulas_sympy(
                     raise ValueError(f"INDIRECT_MISSING_REPEAT_GROUP: '{src_name}'")
                 raw_val = float(node["mean"])
                 raw_ua = float(node.get("u_a") or 0.0)
-                raw_ub = float(node.get("u_b") or 0.0)
+                raw_ub = node.get("u_b")
                 raw_uc = float(node.get("u_c") or 0.0)
                 raw_unit = _clean_unit(v.get("raw_unit") or node.get("unit") or "")
             elif kind in ("channel_fit_slope", "channel_fit_intercept", "channel_summary"):
@@ -1937,7 +2210,7 @@ def evaluate_indirect_formulas_sympy(
                 if kind == "channel_fit_slope":
                     raw_val = float(pf["slope"] if pf.get("slope") is not None else pf["primary_param"])
                     raw_ua = float(pf.get("u_a_value") or 0.0)
-                    raw_ub = float(ext_u["u_b_value"]) if ext_u else 0.0
+                    raw_ub = float(ext_u["u_b_value"]) if ext_u else None
                     raw_uc = float(ext_u["u_c_value"]) if ext_u else raw_ua
                     y_u = _clean_unit(ch_node.get("y_unit_literal") or "")
                     inferred_u = _divide_units(y_u, x_unit_plan) if (y_u and x_unit_plan) else ""
@@ -1945,13 +2218,13 @@ def evaluate_indirect_formulas_sympy(
                 elif kind == "channel_fit_intercept":
                     raw_val = float(pf["intercept"])
                     raw_ua = float(pf.get("intercept_stderr") or 0.0)
-                    raw_ub = 0.0
+                    raw_ub = None
                     raw_uc = raw_ua
                     raw_unit = _clean_unit(v.get("raw_unit") or ch_node.get("y_unit_literal") or "")
                 else:
                     raw_val = float(pf.get("mean") or pf.get("primary_param") or 0.0)
                     raw_ua = float(pf.get("u_a_value") or 0.0)
-                    raw_ub = 0.0
+                    raw_ub = None
                     raw_uc = raw_ua
                     raw_unit = _clean_unit(v.get("raw_unit") or ch_node.get("y_unit_literal") or "")
                 if transform == "reciprocal":
@@ -1959,7 +2232,7 @@ def evaluate_indirect_formulas_sympy(
                         raise ValueError(f"INDIRECT_ZERO_RECIPROCAL: '{src_name}'")
                     recip_val = 1.0 / raw_val
                     raw_ua = abs(raw_ua / (raw_val ** 2))
-                    raw_ub = abs(raw_ub / (raw_val ** 2))
+                    raw_ub = abs(raw_ub / (raw_val ** 2)) if raw_ub is not None else None
                     raw_uc = abs(raw_uc / (raw_val ** 2))
                     raw_val = recip_val
             elif kind == "constant":
@@ -1976,7 +2249,7 @@ def evaluate_indirect_formulas_sympy(
 
             val_si, factor, conv_note = convert_unit_scale(raw_val, raw_unit, target_si)
             ua_si = raw_ua * abs(factor)
-            ub_si = raw_ub * abs(factor)
+            ub_si = raw_ub * abs(factor) if raw_ub is not None else None
             uc_si = raw_uc * abs(factor)
             si_vals[sname] = val_si
             si_ucs[sname] = uc_si
@@ -2063,6 +2336,7 @@ def evaluate_indirect_formulas_sympy(
 
 
 _COMPUTE_BODY = r"""
+import argparse
 import matplotlib
 import matplotlib.pyplot as plt
 
@@ -2075,6 +2349,7 @@ PLAN_SHA256 = __PLAN_SHA256__
 EXPECTED_VERSION = __EXPECTED_VERSION__
 INSTRUMENT_POLICY = __INSTRUMENT_POLICY__
 DYNAMIC_SPEC = json.loads(__DYNAMIC_SPEC_STR__)
+INSTRUMENTS = json.loads(__INSTRUMENTS_STR__)
 
 def _axis_label(col_name, unit_literal):
     c = str(col_name or "").strip()
@@ -2160,42 +2435,60 @@ def _plot_residuals(ax, ch_res, x_label):
         if ch_res["excluded_points"]:
             excluded_x, excluded_y = np.asarray(ch_res["excluded_points"]).T
             ax.scatter(excluded_x, excluded_y - evaluate_curve(ch_res["primary_fit"], excluded_x),
-                       marker="x", s=28, color="#d62728", label="Grubbs excluded")
+                       marker="x", s=28, color="#d62728", label="Outlier excluded")
             ax.legend(fontsize=7)
     else:
         ax.text(0.5, 0.5, "Residuals unavailable", ha="center", transform=ax.transAxes)
     ax.set_xlabel(x_label, fontsize=9)
-    ax.set_ylabel(_axis_label("Residual", ch_res["y_unit_literal"]), fontsize=9)
+    metadata = residual_plot_metadata(ch_res)
+    ax.set_title(metadata["title"], fontsize=8)
+    ax.set_ylabel(metadata["ylabel"], fontsize=8)
     ax.grid(True, linestyle=":", alpha=0.5)
     return shown
 
 def _plot_exclusions(ax, channel):
     if channel["excluded_points"]:
         x, y = np.asarray(channel["excluded_points"]).T
-        ax.scatter(x, y, marker="x", s=28, color="#d62728", label="Grubbs excluded")
+        ax.scatter(x, y, marker="x", s=28, color="#d62728", label="Outlier excluded")
 
-in_dir = Path("/workspace/in")
-in_path = in_dir / DATASET_FILE
-out_dir = Path("/workspace/out")
+delivery_dir = Path(__file__).resolve().parent
+default_input = delivery_dir / "normalized_dataset.csv"
+if not default_input.is_file() and delivery_dir == Path("/workspace"):
+    # The internal sandbox runner mounts input and script separately.
+    default_input = Path("/workspace/in") / DATASET_FILE
+parser = argparse.ArgumentParser(description="Replay the metrology calculation")
+parser.add_argument("--input", type=Path, default=default_input)
+parser.add_argument("--output-dir", type=Path, default=delivery_dir)
+args = parser.parse_args()
+in_path = args.input.resolve()
+in_dir = in_path.parent
+out_dir = args.output_dir
+if out_dir == Path("/workspace"):
+    out_dir = Path("/workspace/out")
+out_dir.mkdir(parents=True, exist_ok=True)
 plot_path = out_dir / "fit_residuals.png"
 plot_files = [plot_path.name]
 
 bundle_cfg = PLAN.get("dataset_bundle")
 delim_hint = None
-if bundle_cfg:
+if bundle_cfg and in_path.name != "normalized_dataset.csv":
     for _tbl in (bundle_cfg.get("tables") or []):
         if (_tbl.get("staged_filename") or Path(_tbl["source_path"]).name) == DATASET_FILE:
             delim_hint = _tbl.get("detected_delimiter")
             break
 
-raw_rows = _read_rows_with_delim(in_path, delimiter_hint=delim_hint)
-rows, hysteresis_diagnostics = prepare_hysteresis_rows(raw_rows, PLAN)
+raw_rows = _read_rows_with_delim(in_path, delimiter_hint="," if in_path.name == "normalized_dataset.csv" else delim_hint)
+rows, PLAN, missing_metadata = prepare_calibration_rows(raw_rows, PLAN, INSTRUMENT_POLICY)
+rows, hysteresis_diagnostics = prepare_hysteresis_rows(rows, PLAN)
 
 channel_results_full, u_a_entries = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION)
 
 bundle_nodes = None
 if bundle_cfg is not None:
-    bundle_nodes = compute_bundle_nodes(in_dir, bundle_cfg, PLAN, channel_results_full, EXPECTED_VERSION)
+    bundle_dir = delivery_dir / "inputs_staged"
+    if not bundle_dir.is_dir():
+        bundle_dir = in_dir / "inputs_staged" if (in_dir / "inputs_staged").is_dir() else in_dir
+    bundle_nodes = compute_bundle_nodes(bundle_dir, bundle_cfg, PLAN, channel_results_full, EXPECTED_VERSION)
 
 # Multi-subplot CJK rendering with captured glyph-warning verification & high-precision labels
 glyph_warnings = []
@@ -2368,7 +2661,6 @@ with warnings.catch_warnings(record=True) as wlist:
                 fontsize=8,
                 bbox={"boxstyle": "round,pad=0.25", "facecolor": "#ffffff", "alpha": 0.85, "edgecolor": "#cccccc"},
             )
-        axes[1].set_title("Residuals")
         fig.savefig(plot_path, dpi=150)
         plt.close(fig)
         plot_annotations.append({
@@ -2434,6 +2726,12 @@ for item in channel_results_full:
         "linear_baseline": item["linear_baseline"],
         **{key: pf[key] for key in _DOMINANT_PEAK_FIELDS if key in pf},
     }
+    summary = primary_uncertainty(pf, item.get("external_ledger_uncertainty"))
+    entry.update({key: summary[key] for key in (
+        "primary_quantity", "u_a", "u_b", "u_b_status", "u_c_raw", "uncertainty_basis",
+    )})
+    entry.update({key: item[key] for key in ("fit_x_range", "retained_suspect_outliers", "sensitivity_comparison")})
+    entry["residual_plot"] = residual_plot_metadata(item)
     channel_results.append(entry)
     lin_b = item.get("linear_baseline") or {}
     channels_compat[cname] = {
@@ -2480,26 +2778,20 @@ if bundle_nodes is not None:
             "note": rg_gc.get("note"),
         }
 
+for annotation in plot_annotations:
+    if annotation.get("residual_subplot"):
+        annotation["residual_plot"] = next(ch["residual_plot"] for ch in channel_results
+                                          if ch["channel_name"] == annotation["channel_name"])
+
 first_ch = channel_results[0]
 first_pf = first_ch["primary_fit"]
-primary_raw, u_a_summary, preserve_zero = primary_summary_inputs(first_pf)
 primary_unit = first_pf.get("u_a_unit") or "dimensionless"
-
-ext_u_ch0 = first_ch.get("external_ledger_uncertainty")
-if ext_u_ch0 and float(ext_u_ch0.get("u_b_value") or 0.0) > 0.0:
-    u_b_summary = float(ext_u_ch0["u_b_value"])
-    u_b_basis = str(ext_u_ch0["u_b_basis"])
-else:
-    u_b_summary = 0.0
-    u_b_basis = "none"
-
-u_c_raw = math.sqrt(u_a_summary ** 2 + u_b_summary ** 2)
-primary_fmt = format_value_with_uncertainty(primary_raw, u_c_raw, preserve_zero=preserve_zero)
-ua_fmt = format_value_with_uncertainty(primary_raw, u_a_summary, preserve_zero=preserve_zero)
-ub_fmt = format_value_with_uncertainty(primary_raw, u_b_summary) if u_b_summary > 0.0 else None
+primary_summary = primary_uncertainty(first_pf, first_ch.get("external_ledger_uncertainty"))
+if calibration := calibration_summary(PLAN, rows, channel_results_full[0], INSTRUMENTS):
+    primary_unit, primary_summary = calibration
 
 any_bundle_ub_gt_zero = (
-    u_b_summary > 0.0
+    (primary_summary["u_b"] or 0) > 0
     or any(float(sp.get("u_b") or 0.0) > 0.0 for sp in static_param_results)
     or any(float(rg.get("u_b") or 0.0) > 0.0 for rg in repeat_group_results)
 )
@@ -2517,9 +2809,9 @@ result_payload = {
     "x_unit_literal": _clean_unit(PLAN.get("x_unit_literal", "")),
     "y_columns": [c["channel_name"] for c in PLAN["channel_plans"]],
     "clean_n": len(rows),
-    "rows_total": len(rows),
+    "rows_total": len(raw_rows),
     "channel_count": len(channel_results),
-    "missing_metadata_records": [],
+    "missing_metadata_records": missing_metadata,
     "grubbs_outliers": all_grubbs_outliers,
     "grubbs_exclusions": [outlier for outlier in all_grubbs_outliers if outlier.get("excluded")],
     "grubbs_retained": [record for ch in channel_results for record in
@@ -2530,23 +2822,14 @@ result_payload = {
     "u_a_entries": u_a_entries,
     "channels": channels_compat,
     "series_results": series_compat,
-    "primary_value_raw": primary_raw,
-    "primary_value_rounded": primary_fmt["value_rounded"],
-    "primary_value_formatted": primary_fmt["value_formatted"],
+    **primary_summary,
     "primary_unit": primary_unit,
     "u_a_unit": primary_unit,
     "u_c_unit": primary_unit,
-    "u_a": u_a_summary,
-    "u_a_raw": u_a_summary,
-    "u_a_formatted": ua_fmt["uncertainty_formatted"],
-    "u_b": u_b_summary,
-    "u_b_formatted": ub_fmt["uncertainty_formatted"] if ub_fmt else "0",
-    "u_b_basis": u_b_basis,
-    "u_c_raw": u_c_raw,
-    "u_c_rounded": primary_fmt["uncertainty_rounded"],
-    "u_c_formatted": primary_fmt["uncertainty_formatted"],
-    "u_c_sig_figs": primary_fmt["sig_figs"],
-    "plot_file": "/workspace/out/fit_residuals.png",
+    "retained_suspect_outliers": [record for ch in channel_results for record in ch["retained_suspect_outliers"]],
+    "sensitivity_comparison": [{"channel_name": ch["channel_name"], **item}
+                               for ch in channel_results for item in ch["sensitivity_comparison"]],
+    "plot_file": plot_path.name,
     "plot_files": plot_files,
     "plot_annotations": plot_annotations,
     "glyph_warnings": glyph_warnings,
@@ -2591,7 +2874,7 @@ if PLAN["experiment_type"] == "generic_physics":
 if INSTRUMENT_POLICY == "data_only_no_ledger":
     result_payload["policy_warning"] = (
         "本任务策略为无仪器台账纯数据模式（data_only_no_ledger），"
-        "已按约定跳过 device_id 强制台账核验并保留全部测量点，未计入仪器台账 u_B（u_B 置为 0），合成不确定度仅基于 u_A 评估。"
+        "已按约定跳过 device_id 强制台账核验并保留全部测量点，未计入仪器台账 u_B。"
     )
 elif INSTRUMENT_POLICY == "external_bundle_ledger":
     result_payload["policy_warning"] = (
@@ -2619,6 +2902,7 @@ PLAN = json.loads(__PLAN_JSON_STR__)
 PLAN_SHA256 = __PLAN_SHA256__
 EXPECTED_VERSION = __EXPECTED_VERSION__
 INSTRUMENT_POLICY = __INSTRUMENT_POLICY__
+INSTRUMENTS = json.loads(__INSTRUMENTS_STR__)
 
 in_dir = Path("/workspace/in")
 in_path = in_dir / DATASET_FILE
@@ -2637,15 +2921,16 @@ if not res_path.exists():
 compute_res = json.loads(res_path.read_text(encoding="utf-8"))
 bundle_cfg = PLAN.get("dataset_bundle")
 delim_hint = None
-if bundle_cfg:
+if bundle_cfg and DATASET_FILE != "normalized_dataset.csv":
     for _tbl in (bundle_cfg.get("tables") or []):
         if (_tbl.get("staged_filename") or Path(_tbl["source_path"]).name) == DATASET_FILE:
             delim_hint = _tbl.get("detected_delimiter")
             break
 
-raw_rows = _read_rows_with_delim(in_path, delimiter_hint=delim_hint)
+raw_rows = _read_rows_with_delim(in_path, delimiter_hint="," if DATASET_FILE == "normalized_dataset.csv" else delim_hint)
 try:
-    rows, exp_hyst_diags = prepare_hysteresis_rows(raw_rows, PLAN)
+    rows, PLAN, exp_missing_metadata = prepare_calibration_rows(raw_rows, PLAN, INSTRUMENT_POLICY)
+    rows, exp_hyst_diags = prepare_hysteresis_rows(rows, PLAN)
     expected_channels_full, expected_u_a = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION)
 except ValueError as exc:
     print(json.dumps({
@@ -2693,7 +2978,7 @@ exp_bundle_nodes = None
 if bundle_cfg is not None:
     if compute_res.get("bundle_sha256") != bundle_cfg.get("bundle_sha256"):
         hard_failures.append("bundle_sha256 mismatch in compute_result.json")
-    exp_bundle_nodes = compute_bundle_nodes(in_dir, bundle_cfg, PLAN, expected_channels_full, EXPECTED_VERSION)
+    exp_bundle_nodes = compute_bundle_nodes(in_dir / "inputs_staged" if (in_dir / "inputs_staged").is_dir() else in_dir, bundle_cfg, PLAN, expected_channels_full, EXPECTED_VERSION)
 
 expected_grubbs_outliers = []
 for exp_ch in expected_channels_full:
@@ -2717,7 +3002,7 @@ for exp_ch in expected_channels_full:
     fit_fields = {
         "asymmetric_peak": ("params", "minimum_fitted_value", "smoothing_method", "r2", "rmse", "residual_std",
                             "u_a_value", "primary_param", "primary_param_formatted"),
-        "piecewise_spline": ("params", "smoothing_method", "r2", "rmse", "residual_std", "u_a_value"),
+        "piecewise_spline": ("params", "smoothing_method", "r2", "rmse", "residual_std", "u_a_value", "local_sensitivity_summary"),
         "multi_peak_spectrum": ("params", "peaks", "fit_method", *_DOMINANT_PEAK_FIELDS, "peak_area_basis",
                                 "primary_value_raw", "primary_unit", "u_a_value", "u_c_unit", "rmse"),
     }.get(exp_ch["primary_model"])
@@ -2760,12 +3045,30 @@ for exp_ch in expected_channels_full:
         )
     if act_ch.get("fit_n") != exp_ch["fit_n"]:
         hard_failures.append(f"Channel '{cname}' fit_n differs from independent recomputation")
-    for key in ("sample_size_regime", "critical_value_method", "n", "G", "G_crit", "outliers", "final_test", "group_checks", *_GRUBBS_CAP_FIELDS):
+    for key in ("sample_size_regime", "critical_value_method", "n", "G", "G_crit", "outliers", "final_test", "group_checks",
+                "fit_space", "diagnostic_method", "retained_diagnostics", *_GRUBBS_CAP_FIELDS):
         if act_gc.get(key) != exp_gc.get(key):
             hard_failures.append(f"Channel '{cname}' Grubbs {key} differs from independent recomputation")
+    expected_fields = {key: exp_ch[key] for key in ("fit_x_range", "retained_suspect_outliers",
+                                                     "sensitivity_comparison", "linear_baseline")}
+    expected_fields["residual_plot"] = residual_plot_metadata(exp_ch)
+    expected_uncertainty = primary_uncertainty(exp_pf, exp_ch.get("external_ledger_uncertainty"))
+    expected_fields.update({key: expected_uncertainty[key] for key in (
+        "primary_quantity", "u_a", "u_b", "u_b_status", "u_c_raw", "uncertainty_basis",
+    )})
+    for key, expected in expected_fields.items():
+        if key not in act_ch or act_ch[key] != expected:
+            hard_failures.append(f"Channel '{cname}' {key} differs from independent recomputation")
     actual_summary = (compute_res.get("grubbs_summary") or {}).get(cname, {})
     if any(actual_summary.get(key) != exp_gc.get(key) for key in _GRUBBS_CAP_FIELDS):
         hard_failures.append(f"Channel '{cname}' Grubbs cap summary differs from independent recomputation")
+
+for annotation in compute_res.get("plot_annotations") or []:
+    if annotation.get("residual_subplot"):
+        name = annotation["channel_name"]
+        expected_channel = next((ch for ch in expected_channels_full if ch["channel_name"] == name), None)
+        if expected_channel is None or annotation.get("residual_plot") != residual_plot_metadata(expected_channel):
+            hard_failures.append(f"Channel '{name}' residual plot axis or title metadata mismatch")
 
 # Independent verification of static & repeat bundle nodes
 if exp_bundle_nodes is not None:
@@ -2778,7 +3081,7 @@ if exp_bundle_nodes is not None:
             continue
         if abs(float(as_item.get("value", 0.0)) - es["value"]) > 1e-9:
             hard_failures.append(f"Static param '{es['name']}' value mismatch")
-        if abs(float(as_item.get("u_b", -1.0)) - es["u_b"]) > max(1e-9, 0.01 * es["u_b"]):
+        if any(as_item.get(key) != es[key] for key in ("u_b", "u_b_status", "uncertainty_basis")):
             hard_failures.append(f"Static param '{es['name']}' u_b mismatch: got {as_item.get('u_b')}, expected {es['u_b']}")
         if as_item.get("u_c_formatted") != es["u_c_formatted"]:
             hard_failures.append(f"Static param '{es['name']}' u_c_formatted mismatch: got '{as_item.get('u_c_formatted')}', expected '{es['u_c_formatted']}'")
@@ -2795,7 +3098,7 @@ if exp_bundle_nodes is not None:
             hard_failures.append(f"Repeat group '{er['name']}' n mismatch: got {ar_item.get('n')}, expected {er['n']}")
         if abs(float(ar_item.get("u_a", -1.0)) - er["u_a"]) > max(1e-9, 0.01 * er["u_a"]):
             hard_failures.append(f"Repeat group '{er['name']}' u_a mismatch")
-        if abs(float(ar_item.get("u_b", -1.0)) - er["u_b"]) > max(1e-9, 0.01 * er["u_b"]):
+        if any(ar_item.get(key) != er[key] for key in ("u_b", "u_b_status", "uncertainty_basis")):
             hard_failures.append(f"Repeat group '{er['name']}' u_b mismatch")
         if ar_item.get("u_c_formatted") != er["u_c_formatted"] or ar_item.get("mean_formatted") != er["mean_formatted"]:
             hard_failures.append(f"Repeat group '{er['name']}' formatted value mismatch")
@@ -2815,6 +3118,8 @@ else:
             hard_failures.append(f"u_a_entries[{idx}] has invalid unit '{act_u.get('u_a_unit')}'")
         if exp_u.get("u_a_unit") and act_u.get("u_a_unit") != exp_u.get("u_a_unit"):
             hard_failures.append(f"u_a_entries[{idx}] unit mismatch: got '{act_u.get('u_a_unit')}', expected '{exp_u.get('u_a_unit')}'")
+        if exp_u.get("u_a_value") is None and act_u.get("u_a_value") is not None:
+            hard_failures.append(f"u_a_entries[{idx}] claims an unavailable Type A uncertainty")
         if exp_u.get("u_a_value") is not None:
             try:
                 ev = float(exp_u["u_a_value"])
@@ -2831,14 +3136,15 @@ else:
 
 # Independent verification of Decimal deterministic rounding + external ledger u_B on top-level summary
 exp_first_pf = expected_channels_full[0]["primary_fit"]
-exp_primary_raw, exp_u_a_summary, preserve_zero = primary_summary_inputs(exp_first_pf)
-exp_ext_ch0 = expected_channels_full[0].get("external_ledger_uncertainty")
-exp_u_b_summary = float(exp_ext_ch0.get("u_b_value") or 0.0) if exp_ext_ch0 else 0.0
-exp_u_c_raw = math.sqrt(exp_u_a_summary ** 2 + exp_u_b_summary ** 2)
-exp_primary_fmt = format_value_with_uncertainty(exp_primary_raw, exp_u_c_raw, preserve_zero=preserve_zero)
-exp_ua_fmt = format_value_with_uncertainty(exp_primary_raw, exp_u_a_summary, preserve_zero=preserve_zero)
+exp_summary = primary_uncertainty(exp_first_pf, expected_channels_full[0].get("external_ledger_uncertainty"))
+exp_u_b_summary = exp_summary["u_b"]
 
 exp_primary_unit = exp_first_pf.get("u_a_unit") or "dimensionless"
+if calibration := calibration_summary(PLAN, rows, expected_channels_full[0], INSTRUMENTS):
+    exp_primary_unit, exp_summary = calibration
+    exp_u_b_summary = exp_summary["u_b"]
+if compute_res.get("missing_metadata_records") != exp_missing_metadata:
+    hard_failures.append("Missing metadata records differ from independent recomputation")
 for key in ("primary_unit", "u_c_unit", "u_a_unit"):
     actual_unit = compute_res.get(key)
     try:
@@ -2856,41 +3162,18 @@ if PLAN.get("static_params"):
     if compute_res.get("indirect_results") != evaluate_explicit_pendulum_length(PLAN, expected_channels_full):
         hard_failures.append("Explicit pendulum indirect_results differ from independent SymPy recomputation")
 
-act_u_b = float(compute_res.get("u_b") or 0.0)
-if abs(act_u_b - exp_u_b_summary) > max(1e-8, 0.02 * abs(exp_u_b_summary)):
-    hard_failures.append(f"Top-level u_b mismatch: got {act_u_b}, expected {exp_u_b_summary}")
+for key, expected in exp_summary.items():
+    if key not in compute_res or compute_res[key] != expected:
+        hard_failures.append(f"{key} differs from independent recomputation")
 
 if INSTRUMENT_POLICY == "external_bundle_ledger" and exp_bundle_nodes is not None:
     exp_any_ub = (
-        exp_u_b_summary > 0.0
-        or any(s["u_b"] > 0.0 for s in exp_bundle_nodes["static_param_results"])
-        or any(r["u_b"] > 0.0 for r in exp_bundle_nodes["repeat_group_results"])
+        (exp_u_b_summary or 0) > 0.0
+        or any((s["u_b"] or 0) > 0.0 for s in exp_bundle_nodes["static_param_results"])
+        or any((r["u_b"] or 0) > 0.0 for r in exp_bundle_nodes["repeat_group_results"])
     )
     if exp_any_ub and not compute_res.get("external_ledger_used"):
         hard_failures.append("Policy violation: external_bundle_ledger must set external_ledger_used=True with nonzero u_B")
-
-if compute_res.get("primary_value_formatted") != exp_primary_fmt["value_formatted"]:
-    hard_failures.append(
-        f"primary_value_formatted mismatch: got '{compute_res.get('primary_value_formatted')}', expected '{exp_primary_fmt['value_formatted']}'"
-    )
-if compute_res.get("u_c_formatted") != exp_primary_fmt["uncertainty_formatted"]:
-    hard_failures.append(
-        f"u_c_formatted mismatch: got '{compute_res.get('u_c_formatted')}', expected '{exp_primary_fmt['uncertainty_formatted']}'"
-    )
-if compute_res.get("u_a_formatted") != exp_ua_fmt["uncertainty_formatted"]:
-    hard_failures.append(
-        f"u_a_formatted mismatch: got '{compute_res.get('u_a_formatted')}', expected '{exp_ua_fmt['uncertainty_formatted']}'"
-    )
-if compute_res.get("primary_value_rounded") is None or abs(float(compute_res.get("primary_value_rounded")) - exp_primary_fmt["value_rounded"]) > 1e-12:
-    hard_failures.append(
-        f"primary_value_rounded not aligned: got {compute_res.get('primary_value_rounded')}, expected {exp_primary_fmt['value_rounded']}"
-    )
-
-# Verify raw values as well as the rounded pair and the complete exclusion evidence.
-for key, expected in (("primary_value_raw", exp_primary_raw), ("u_c_raw", exp_u_c_raw)):
-    actual = compute_res.get(key)
-    if not isinstance(actual, (int, float)) or not math.isclose(actual, expected, rel_tol=1e-10, abs_tol=1e-12):
-        hard_failures.append(f"{key} differs from independent recomputation")
 
 expected_exclusions = [outlier for outlier in expected_grubbs_outliers if outlier.get("excluded")]
 if compute_res.get("grubbs_exclusions") != expected_exclusions:
@@ -2946,6 +3229,7 @@ if not report_path.exists():
     hard_failures.append("report_draft.md missing")
 else:
     rpt = report_path.read_text(encoding="utf-8")
+    hard_failures.extend(verify_residual_and_ranking_claims(rpt, compute_res))
     if "fit_residuals.png" not in rpt:
         hard_failures.append("report_draft.md does not reference fit_residuals.png")
     if "V3-CL-" not in rpt and EXPECTED_VERSION.startswith("3"):
@@ -3045,9 +3329,9 @@ checks = {
     "verified_static_count": len(exp_bundle_nodes["static_param_results"]) if exp_bundle_nodes else 0,
     "verified_repeat_group_count": len(exp_bundle_nodes["repeat_group_results"]) if exp_bundle_nodes else 0,
     "verified_indirect_formula_count": len(exp_indirect_results),
-    "expected_primary_formatted": exp_primary_fmt["value_formatted"],
+    "expected_primary_formatted": exp_summary["primary_value_formatted"],
     "expected_u_b": exp_u_b_summary,
-    "expected_u_c_formatted": exp_primary_fmt["uncertainty_formatted"],
+    "expected_u_c_formatted": exp_summary["u_c_formatted"],
     "expected_indirect_scientific": (
         exp_indirect_results[0]["scientific_result"]["formatted_scientific"]
         if exp_indirect_results
@@ -3069,7 +3353,9 @@ print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": chec
 
 
 def _math_runtime_for(plan: AnalysisPlan) -> str:
-    runtime = _SHARED_MATH_HELPERS + _INDIRECT_RUNTIME
+    runtime = _SHARED_MATH_HELPERS + inspect.getsource(curvature)
+    if plan.static_params or plan.indirect_formulas:
+        runtime += _INDIRECT_RUNTIME
     if plan.dataset_bundle is not None:
         runtime += _BUNDLE_RUNTIME
     if any("multi_peak_spectrum" in (c.primary_model, c.comparison_model) for c in plan.channel_plans):
@@ -3083,15 +3369,22 @@ def build_analysis_plan_compute_script(
     expected_version: str,
     instrument_policy: str,
     dynamic_spec: dict[str, Any] | None = None,
+    *, instruments: dict[str, Any] | None = None,
 ) -> str:
     """Build deterministic Docker compute script adhering to AnalysisPlan & CJK multi-subplot layout."""
+    portable_plan = plan.model_dump(mode="json")
+    if bundle := portable_plan.get("dataset_bundle"):
+        for table in bundle["tables"]:
+            table["staged_filename"] = table.get("staged_filename") or table["source_path"].replace("\\\\", "/").split("/")[-1]
+            table["source_path"] = table["staged_filename"]
     body = (
         _COMPUTE_BODY
         .replace("__DATASET_FILE__", json.dumps(dataset_filename))
-        .replace("__PLAN_JSON_STR__", json.dumps(json.dumps(plan.model_dump(mode="json"), ensure_ascii=False)))
+        .replace("__PLAN_JSON_STR__", json.dumps(json.dumps(portable_plan, ensure_ascii=False)))
         .replace("__PLAN_SHA256__", json.dumps(plan.compute_sha256()))
         .replace("__EXPECTED_VERSION__", json.dumps(str(expected_version).lstrip("vV")))
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
+        .replace("__INSTRUMENTS_STR__", json.dumps(json.dumps(instruments or {}, ensure_ascii=False)))
         .replace("__DYNAMIC_SPEC_STR__", json.dumps(json.dumps(dynamic_spec or {}, ensure_ascii=False)))
     )
     return _math_runtime_for(plan) + body
@@ -3103,6 +3396,7 @@ def build_analysis_plan_audit_script(
     expected_version: str,
     instrument_policy: str,
     dynamic_spec: dict[str, Any] | None = None,
+    *, instruments: dict[str, Any] | None = None,
 ) -> str:
     """Build deterministic independent Docker verifier following AnalysisPlan per channel & per group."""
     body = (
@@ -3112,5 +3406,7 @@ def build_analysis_plan_audit_script(
         .replace("__PLAN_SHA256__", json.dumps(plan.compute_sha256()))
         .replace("__EXPECTED_VERSION__", json.dumps(str(expected_version).lstrip("vV")))
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
+        .replace("__INSTRUMENTS_STR__", json.dumps(json.dumps(instruments or {}, ensure_ascii=False)))
     )
-    return inspect.getsource(secrets) + _math_runtime_for(plan) + body
+    return (inspect.getsource(secrets) + _math_runtime_for(plan)
+            + inspect.getsource(verify_residual_and_ranking_claims) + "\n" + body)

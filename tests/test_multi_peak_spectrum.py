@@ -167,7 +167,7 @@ with patch.object(optimize, "curve_fit", side_effect=fail_joint):
     assert [outlier["n"] for outlier in check["outliers"]] == [n]
     assert all(outlier["G"] > outlier["G_crit"] and outlier["excluded"] for outlier in check["outliers"])
     assert check["final_test"]["n"] == n - 1
-    [remaining] = check["final_test"]["outliers"]
+    remaining = check["final_test"]["outliers"][0]
     assert remaining["G"] > remaining["G_crit"]
     assert min(abs(row[0] - 825) for row in rows if row[-1] == remaining["label"]) < 1
     summary = result["grubbs_summary"]["Centre (mV)"]

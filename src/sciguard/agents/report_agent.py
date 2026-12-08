@@ -34,7 +34,7 @@ from .base import EXPERIMENT_SEMANTICS_POLICY, BaseAgent
 
 _UNIFIED_DATA_ONLY_DISCLOSURE = (
     "本任务策略为无仪器台账纯数据模式（`data_only_no_ledger`），"
-    "已按约定跳过 `device_id` 强制台账核验，未计入仪器台账 $u_B$（$u_B$ 置为 0），合成不确定度仅基于 $u_A$ 评估。"
+    "已按约定跳过 `device_id` 强制台账核验，仪器 B 类不确定度 $u_B$ 为 not evaluated (missing instrument ledger)。"
 )
 
 _CONTRADICTORY_DEVICE_RE = re.compile(
@@ -111,7 +111,7 @@ class ReportAgent(BaseAgent):
         ua_rows = compute_data.get("u_a_entries") or []
         lines = [
             "",
-            "## 通道模型拟合、A 类不确定度 ($u_A$) 与 Grubbs 检验完整明细",
+            "## 通道模型拟合、A 类不确定度 ($u_A$) 与异常点诊断完整明细",
             "",
             "### 1. 分通道多模型拟合结果汇总",
             "| 通道 | 有效点数 / 缺失 | 主拟合模型 | 主模型拟合优度 / 残差标准差 | 对比模型 ($R^2$) | 核心参数 (只读修约) | 参数单位 |",
@@ -134,10 +134,10 @@ class ReportAgent(BaseAgent):
             if p_fmt is not None and u_fmt is not None:
                 param_summary = f"{p_fmt} ± {u_fmt}"
             else:
-                param_summary = json.dumps(pf.get("params") or {}, ensure_ascii=False)
+                param_summary = p_fmt if p_fmt is not None else json.dumps(pf.get("params") or {}, ensure_ascii=False)
             lines.append(
                 f"| `{cr['channel_name']}` | {cr.get('valid_n')}/{cr.get('missing_count', 0)} | "
-                f"`{cr.get('primary_model')}` | {r2_str} | {comp_str} | `{param_summary}` | `{u_unit}` |"
+                f"`{cr.get('primary_model')}` | {r2_str} | {comp_str} | {cr.get('primary_quantity', '')} `{param_summary}` | `{u_unit}` |"
             )
 
         lines.extend([
@@ -160,8 +160,8 @@ class ReportAgent(BaseAgent):
 
         lines.extend([
             "",
-            "### 3. 分通道 Grubbs 异常值检验明细 ($\\alpha=0.05$)",
-            "| 通道 | 检验对象 (`grubbs_target`) | 样本量 $n$ | $G$ | $G_{0.05}(n)$ | 检出异常点 | 说明 |",
+            "### 3. 分通道异常点诊断（Grubbs 或经 Bonferroni 校正的学生化残差）",
+            "| 通道 | 检验对象 (`grubbs_target`) | 样本量 $n$ | 统计量 | 临界值 | 检出异常点 | 说明 |",
             "| --- | --- | --- | --- | --- | --- | --- |",
         ])
         for cr in ch_rows:
@@ -171,11 +171,11 @@ class ReportAgent(BaseAgent):
             g_val = f"{float(gc['G']):.4f}" if gc.get("G") is not None else "N/A"
             gc_val = f"{float(gc['G_crit']):.4f}" if gc.get("G_crit") is not None else "N/A"
             outliers = gc.get("outliers") or []
-            out_txt = ", ".join(f"{o.get('label')} (G={o.get('G')})" for o in outliers) if outliers else "无"
+            out_txt = ", ".join(f"{o.get('label')} ({o.get('G')})" for o in outliers) if outliers else "无"
             if not outliers and gc.get("outlier_count"):
                 out_txt = f"{gc['outlier_count']} 条，见 compute_result.json"
             lines.append(
-                f"| `{cr['channel_name']}` | `{tgt}` | {n_val} | {g_val} | {gc_val} | {out_txt} | {gc.get('note', '')} |"
+                f"| `{cr['channel_name']}` | `{tgt}` | {n_val} | {g_val} | {gc_val} | {out_txt} | {gc.get('diagnostic_method') or gc.get('note', '')} |"
             )
         lines.append("")
         return "\n".join(lines)
@@ -373,7 +373,7 @@ class ReportAgent(BaseAgent):
 
         mandatory_disclosures: list[str] = []
         mandatory_v3_cl_05_verbatim: dict[str, Any] | None = None
-        if "primary_value_formatted" in compute_data:
+        if compute_data.get("primary_value_formatted") is not None and compute_data.get("u_c_formatted") is not None:
             mandatory_v3_cl_05_verbatim = {
                 "primary_value_formatted": str(compute_data.get("primary_value_formatted")),
                 "u_c_formatted": str(compute_data.get("u_c_formatted") or compute_data.get("u_c_rounded") or ""),
@@ -400,10 +400,19 @@ class ReportAgent(BaseAgent):
                 mandatory_disclosures.append(
                     "UNIT RULE: Never output placeholder 'unit'. Always quote compute_result['primary_unit'] and u_a_unit."
                 )
-        else:
+        elif compute_data.get("primary_value_formatted") is not None:
             mandatory_disclosures.append(
-                "ROUNDING RULE (READ-ONLY): Quote compute_result['primary_value_rounded'] and "
-                "compute_result['u_c_rounded'] verbatim."
+                "Quote primary_value_formatted with its physical quantity and unit. "
+                "Omit the ± pair when uncertainty is unavailable."
+            )
+        if compute_data.get("u_b_status") == "not_evaluated":
+            mandatory_disclosures.append("Render u_B as not evaluated (missing instrument ledger).")
+        if compute_data.get("channel_results"):
+            mandatory_disclosures.append(
+                "Use primary_quantity with its unit. A fitted slope is a slope; quote a temperature coefficient "
+                "only when the calculation supplies the derived coefficient and basis. "
+                "Describe fit_residuals.png residual panels as Raw Residuals (y - y_hat) in their listed units. "
+                "Check linear_baseline metrics before writing any cross-channel superlative."
             )
         if request.instrument_metadata_policy == "data_only_no_ledger":
             mandatory_disclosures.append(
@@ -431,13 +440,13 @@ class ReportAgent(BaseAgent):
         prompt_compute = _summarize_compute_for_report(compute_data)
         if exclusions:
             mandatory_disclosures.append(
-                "V3-CL-02: Grubbs exclusions were applied before recomputing the reported results. "
+                "V3-CL-02: Diagnostic exclusions were applied before recomputing the reported results. "
                 "Use each channel's fit_n as the final fitted sample size."
             )
             mandatory_disclosures.append(
                 "Summarize exclusions using grubbs_evidence and cite its artifact for the complete records."
                 if "grubbs_evidence" in prompt_compute else
-                "Disclose the channel, record ID, G, G_crit, and reason from grubbs_exclusions."
+                "Disclose the channel, record ID, diagnostic statistic, critical value, and reason from grubbs_exclusions."
             )
         residual_warnings = {name: check["remaining_residual_warning"] for name, check in
                              (compute_data.get("grubbs_summary") or {}).items() if check.get("remaining_residual_warning")}
@@ -513,7 +522,7 @@ class ReportAgent(BaseAgent):
             raise ValueError("ReportAgent LLM returned empty markdown_report")
         if explicit_title:
             title_text = escape(" ".join(explicit_title.split()), quote=False)
-            title_text = re.sub(r"([\\`*_\[\]#])", r"\\\1", title_text)
+            title_text = re.sub(r"([\`*_\[\]#])", r"\\\1", title_text)
             first_line, _, body = markdown_report.partition("\n")
             if not re.match(r"^#\s", first_line):
                 body = markdown_report
@@ -531,9 +540,16 @@ class ReportAgent(BaseAgent):
                 markdown_report,
             )
 
+        if compute_data.get("plot_files") and "fit_residuals.png" not in markdown_report:
+            markdown_report += "\n\n![拟合及原量纲残差图](fit_residuals.png)\n"
+        if derived := compute_data.get("derived_primary"):
+            markdown_report += (
+                f"\n\n- 派生量 `{derived['symbol']}` 的计算依据为 `{derived['basis']}`，"
+                f"结果为 {compute_data['primary_value_formatted']} {derived['unit']}。"
+            )
         if analysis_plan is not None and not analysis_plan.builtin_fast_path:
             if "fit_residuals.png" not in markdown_report:
-                markdown_report += "\n\n![多通道拟合分析图](fit_residuals.png)\n"
+                markdown_report += "\n\n![拟合及原量纲残差图](fit_residuals.png)\n"
             missing_ch_in_rpt = [c.channel_name for c in analysis_plan.channel_plans if c.channel_name not in markdown_report]
             ua_rows = compute_data.get("u_a_entries") or []
             ch_rows = compute_data.get("channel_results") or []
@@ -552,7 +568,7 @@ class ReportAgent(BaseAgent):
                 missing_ch_in_rpt
                 or missing_ua_groups
                 or missing_grubbs_targets
-                or ("Grubbs 异常值检验明细" not in markdown_report)
+                or ("分通道异常点诊断" not in markdown_report)
             ):
                 markdown_report += self._build_verified_channel_ua_appendix(prompt_compute)
 
@@ -598,6 +614,28 @@ class ReportAgent(BaseAgent):
             ):
                 markdown_report += self._build_verified_indirect_formula_appendix(compute_data)
 
+        for channel in compute_data.get("channel_results") or []:
+            name = channel.get("channel_name")
+            fit = channel.get("primary_fit") or {}
+            basis = channel.get("uncertainty_basis")
+            if channel.get("u_b_status") == "not_evaluated":
+                markdown_report += f"\n\n- {name} 的 $u_B$ 为 not evaluated (missing instrument ledger)。依据为 `{basis}`。"
+            if local := fit.get("local_sensitivity_summary"):
+                markdown_report += (
+                    f"\n- {name} 的最小、中位、最大局部割线斜率依次为 "
+                    f"{local['min_slope']:.6g}、{local['median_slope']:.6g}、{local['max_slope']:.6g} {local['unit']}。"
+                    f"对应区间见 `compute_result.json`。"
+                )
+            for item in channel.get("sensitivity_comparison") or []:
+                with_point = item["with_point"]
+                without_point = item["without_point"]
+                markdown_report += (
+                    f"\n- {name} 保留待核查点 `{item['record_id']}`。"
+                    f"含点主值与标准不确定度为 {with_point['primary_param']}、{with_point['u_a']} {item['unit']}。"
+                    f"去点对照为 {without_point['primary_param']}、{without_point['u_a']} {item['unit']}。"
+                )
+        if compute_data.get("u_b_status") == "not_evaluated" and not compute_data.get("channel_results"):
+            markdown_report += "\n\n$u_B$ 为 not evaluated (missing instrument ledger)。"
         if exclusions:
             markdown_report += "\n\n" + format_grubbs_exclusion_disclosure(exclusions) + "\n"
         if retained := compute_data.get("grubbs_retained"):

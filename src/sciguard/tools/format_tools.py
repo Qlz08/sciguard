@@ -249,6 +249,7 @@ def _parse_tabular_records(
     raw_text: str,
     source_path: Path | str,
     delimiter_hint: str | None = None,
+    *, row_lines: list[int] | None = None,
 ) -> tuple[list[str], list[dict[str, str]], str, list[int]]:
     """Parse CSV/TSV/semicolon/JSON into (headers, row_dicts, delimiter, skipped_row_numbers)."""
     src_p = Path(source_path)
@@ -267,6 +268,8 @@ def _parse_tabular_records(
         else:
             raise FormatValidationError("Unsupported JSON top-level structure; expected list or dict of records.")
 
+        if row_lines is not None:
+            row_lines.extend(i for i, item in enumerate(items, 1) if isinstance(item, dict))
         flat_rows = [_flatten_dict(item) for item in items if isinstance(item, dict)]
         headers: list[str] = []
         seen: set[str] = set()
@@ -283,20 +286,25 @@ def _parse_tabular_records(
 
     delim = delimiter_hint or _detect_delimiter(raw_text)
     reader = csv.reader(io.StringIO(raw_text), delimiter=delim)
-    all_rows = list(reader)
-    if not all_rows:
+    header = next(reader, [])
+    if not header:
         return [], [], delim, []
 
-    headers = [h.strip() for h in all_rows[0]]
+    headers = [h.strip() for h in header]
     rows: list[dict[str, str]] = []
     skipped: list[int] = []
-    for row_idx, raw_row in enumerate(all_rows[1:], start=2):
+    previous_line = reader.line_num
+    for raw_row in reader:
+        row_idx = previous_line + 1
+        previous_line = reader.line_num
         if not raw_row or all(not cell.strip() for cell in raw_row):
             skipped.append(row_idx)
             continue
         padded = list(raw_row) + [""] * max(0, len(headers) - len(raw_row))
         row_dict = {headers[i]: padded[i] for i in range(len(headers))}
         rows.append(row_dict)
+        if row_lines is not None:
+            row_lines.append(row_idx)
     return headers, rows, delim, skipped
 
 
@@ -1099,7 +1107,10 @@ def _execute_format_mapping_impl(
 
     raw_text, _ = _decode_bytes(safe_source.read_bytes())
     delim_hint = None if plan.detected_delimiter == "json" else plan.detected_delimiter
-    src_headers, rows, _, skipped_rows = _parse_tabular_records(raw_text, safe_source, delimiter_hint=delim_hint)
+    row_lines: list[int] = []
+    src_headers, rows, _, skipped_rows = _parse_tabular_records(
+        raw_text, safe_source, delimiter_hint=delim_hint, row_lines=row_lines,
+    )
 
     reg = get_default_registry()
     prof = reg.get(plan.target_schema) if reg.has(plan.target_schema) else None
@@ -1119,14 +1130,17 @@ def _execute_format_mapping_impl(
     writer = csv.DictWriter(buf, fieldnames=target_cols, lineterminator="\n")
     writer.writeheader()
     normalized_missing_count = 0
+    source_rows = []
     for row_idx, row in enumerate(rows):
         # Scientific redline: copy mapped cell string verbatim without unit conversion or imputation
         out_row: dict[str, str] = {}
+        original_missing_cells: dict[str, str] = {}
         for tgt in mapped_targets:
             raw_cell = str(row.get(reverse_map[tgt], ""))
             if plan.normalize_missing_tokens and raw_cell.strip() in _MISSING_TEXT_TOKENS:
                 out_row[tgt] = ""
                 normalized_missing_count += 1
+                original_missing_cells[reverse_map[tgt]] = raw_cell
             else:
                 out_row[tgt] = raw_cell
         for d_tgt, d_spec in plan.derived_columns.items():
@@ -1145,6 +1159,10 @@ def _execute_format_mapping_impl(
             elif d_src == "user_confirmed_constant":
                 out_row[d_tgt] = str(d_spec.get("value") or "").strip()
         writer.writerow(out_row)
+        source_rows.append({
+            "record_id": out_row.get("record_id"), "source_row_number": row_lines[row_idx],
+            "original_missing_cells": original_missing_cells,
+        })
 
     csv_text = buf.getvalue()
     rows_before = len(rows) + len(skipped_rows)
@@ -1167,6 +1185,7 @@ def _execute_format_mapping_impl(
         "normalize_missing_tokens": plan.normalize_missing_tokens,
         "normalized_missing_token_count": normalized_missing_count,
         "source_to_target": dict(plan.column_mapping),
+        "source_rows": source_rows,
         "derived_columns": dict(plan.derived_columns),
         "dropped_columns": computed_dropped,
         "skipped_row_numbers": skipped_rows,

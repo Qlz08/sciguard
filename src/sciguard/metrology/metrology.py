@@ -603,11 +603,11 @@ def grubbs_report_examples(records: list[dict[str, Any]]) -> list[dict[str, Any]
 def format_grubbs_exclusion_disclosure(exclusions: list[dict[str, Any]]) -> str:
     """Render the V3-CL-02 evidence table shared by reporting and audit."""
     lines = [
-        "## Grubbs exclusions and recomputation [V3-CL-02]",
+        "## Outlier exclusions and recomputation [V3-CL-02]",
         "",
         "The results use the retained observations after exclusion and retesting.",
         "",
-        "| Channel | Record ID | n | G | G_crit | Reason |",
+        "| Channel | Record ID | n | Statistic | Critical value | Reason |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
     examples = grubbs_report_examples(exclusions)
@@ -616,7 +616,7 @@ def format_grubbs_exclusion_disclosure(exclusions: list[dict[str, Any]]) -> str:
                  for key in ("channel_name", "label", "n", "G", "G_crit", "reason")]
         lines.append("| " + " | ".join(cells) + " |")
     if len(examples) < len(exclusions):
-        lines.extend(["", (f"Showing {len(examples)} of {len(exclusions)} exclusions by absolute G. "
+        lines.extend(["", (f"Showing {len(examples)} of {len(exclusions)} exclusions by absolute statistic. "
                            "Full records are in [compute_result.json](compute_result.json) (`grubbs_exclusions`).")])
     return "\n".join(lines)
 
@@ -626,12 +626,60 @@ def format_grubbs_retention_disclosure(retained: list[dict[str, Any]]) -> str:
     lines = ["## Significant residuals retained", ""]
     for record in grubbs_report_examples(retained):
         lines.append(
-            f"- {record['channel_name']} / {record['label']} (G = {record['G']}, G_crit = {record['G_crit']}). "
+            f"- {record['channel_name']} / {record['label']} (statistic {record['G']}, critical value {record['G_crit']}). "
             f"{record['reason']}"
         )
     if len(retained) > GRUBBS_REPORT_DETAIL_LIMIT:
         lines.append("\nFull retention evidence is in [compute_result.json](compute_result.json) (`grubbs_retained`).")
     return "\n".join(lines)
+
+
+def verify_residual_and_ranking_claims(report: str, result: dict) -> list[str]:
+    """Check named report superlatives against the computed linear baselines."""
+    failures = []
+    channels = result.get("channel_results") or []
+    if any((ch.get("residual_plot") or {}).get("kind") == "raw" for ch in channels) and re.search(r"(?<![\w-])standardi[sz]ed[ -]+residuals?\b|标准化残差", report, re.IGNORECASE):
+        failures.append("Report calls the raw residual plot standardized residuals; expected Raw Residuals (y - y_hat).")
+
+    ranks = {}
+    for key, direction in (("r2", -1), ("linear_loocv_rmse", 1)):
+        ranked = [
+            (ch["channel_name"], (ch.get("linear_baseline") or {}).get(key))
+            for ch in channels if ch.get("primary_model") == "linear"
+        ]
+        ranked = [(name, value) for name, value in ranked if isinstance(value, (int, float)) and math.isfinite(value)]
+        ranks[key] = sorted(ranked, key=lambda row: (direction * row[1], row[0]))
+
+    r2_claim = r"best\s+linear\s+channel|highest\s+(?:linear\s+)?r\s*(?:\^?2|²)|线性最佳|最佳线性通道|最高\s*[rR]\s*(?:\^?2|²)"
+    cv_claim = r"(?:lowest|smallest|最低|最小)\s+(?:linear\s+)?loocv\s+rmse"
+    plain = re.sub(r"[`*$\\]", "", report)
+    if result.get("u_b_status") == "not_evaluated" and re.search(
+        r"\bu_?\{?b\}?\s*(?:=|置为|为)\s*0(?:\.0+)?(?![\d.])", plain, re.IGNORECASE,
+    ):
+        failures.append("Report asserts zero Type B uncertainty; expected not evaluated (missing instrument ledger).")
+    for line in re.split(r"\n|(?<=[!?。；])|(?<=\.)\s+", plain):
+        for key, pattern in (("r2", r2_claim), ("linear_loocv_rmse", cv_claim)):
+            claim = re.search(pattern, line, re.IGNORECASE)
+            ranking = ranks[key]
+            if not claim or not ranking:
+                continue
+            named = []
+            for i, (name, value) in enumerate(ranking, 1):
+                mentions = list(re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", line, re.IGNORECASE))
+                if mentions:
+                    distance = min(max(claim.start() - m.end(), m.start() - claim.end(), 0) for m in mentions)
+                    named.append((distance, -len(name), i, name, value))
+            if not named:
+                continue
+            _, _, position, name, value = min(named)
+            winner, best = ranking[0]
+            if value != best:
+                metric = "R²" if key == "r2" else "linear LOOCV RMSE"
+                failures.append(
+                    f"Report {metric} ranking mismatch: {name!r} ranks #{position} ({value:.12g}), "
+                    f"while {winner!r} ranks #1 ({best:.12g})."
+                )
+    return failures
 
 
 def primary_uncertainty_dimension_failures(result: dict[str, Any]) -> list[str]:
