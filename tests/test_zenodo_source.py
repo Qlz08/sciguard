@@ -8,14 +8,13 @@ import json
 import os
 import socket
 import ssl
-from email.message import Message
 from http.client import RemoteDisconnected
 from importlib import import_module
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import HTTPSHandler, Request
-from urllib.response import addinfourl
+from urllib.request import Request
 
 import pytest
 
@@ -290,27 +289,26 @@ def test_same_origin_redirect_can_complete_and_redirect_cycles_are_bounded(tmp_p
     assert list(tmp_path.iterdir()) == [staged.parent.parent]
 
 
-def test_default_urllib_opener_uses_no_proxy_or_automatic_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
-    requests: list[str] = []
-    response = _Reply()
-
-    def https_open(_handler: HTTPSHandler, request: Request) -> addinfourl:
-        requests.append(request.full_url)
-        assert urlsplit(request.full_url).netloc == "zenodo.org"
-        headers = Message()
-        headers["Location"] = "https://evil.invalid/api/records"
-        reply = addinfourl(response, headers, request.full_url, code=302)
-        reply.msg = "Found"
-        return reply
+def test_default_https_transport_uses_no_proxy_or_automatic_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = _Reply(status=302, headers={"Location": "https://evil.invalid/api/records"})
+    connection = Mock(sock=None)
+    connection.getresponse.return_value = response
+    factory = Mock(return_value=connection)
 
     def getproxies() -> dict:
         pytest.fail("Default Zenodo transport must ignore environment proxy settings")
 
-    monkeypatch.setattr(HTTPSHandler, "https_open", https_open)
+    monkeypatch.setattr("sciguard.discovery._http.HTTPSConnection", factory)
     monkeypatch.setattr("urllib.request.getproxies", getproxies)
     with pytest.raises(SecurityViolationError, match="zenodo.org"):
         ZenodoSource().search(DiscoveryQuery(keywords=[]))
-    assert len(requests) == 1 and response.closed
+    factory.assert_called_once()
+    assert factory.call_args.args == ("zenodo.org", 443)
+    method, target, _, _ = connection.request.call_args.args
+    assert method == "GET" and urlsplit(target).path == RECORDS
+    connection.request.assert_called_once()
+    connection.close.assert_called_once()
+    assert response.closed
 
 
 def test_stream_size_guard_ignores_false_content_length(tmp_path: Path) -> None:

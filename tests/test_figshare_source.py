@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
 import os
 import socket
 import ssl
+from email.message import Message
+from http.client import BadStatusLine, RemoteDisconnected
 from importlib import import_module
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.request import Request
 
 import pytest
 
 from sciguard.cli import main
 from sciguard.discovery import DiscoveryPipeline, DiscoveryQuery, DiscoveryStatus, FigshareSource
+from sciguard.discovery._http import DatasetRequestError
 from sciguard.kernel.schemas import SecurityViolationError
 
 API = "https://api.figshare.com/v2/articles"
@@ -33,16 +38,23 @@ SHA256 = hashlib.sha256(CSV).hexdigest()
 
 
 class Reply(io.BytesIO):
+    will_close = False
+
     def __init__(self, data: bytes = b"", *, status: int = 200, headers: dict[str, str] | None = None) -> None:
         super().__init__(data)
         self.status = status
         self.headers = headers or {}
+        self.length = len(data)
         self.received = 0
 
     def read1(self, size: int) -> bytes:
         data = super().read(min(size, 11))
+        self.length -= len(data)
         self.received += len(data)
         return data
+
+    def isclosed(self) -> bool:
+        return self.closed or self.length == 0
 
 
 class Transport:
@@ -68,6 +80,44 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "getaddrinfo", forbidden)
     monkeypatch.setattr(socket, "create_connection", forbidden)
 
+
+@pytest.fixture
+def mock_https(monkeypatch):
+    def install(routes, *, fail_on_send=False):
+        connections = []
+        requests = []
+
+        def factory(host, port, *, timeout, context):
+            assert port == 443 and 0 < timeout <= 15
+            assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+            connection = Mock(sock=None)
+            connections.append(connection)
+            pending = None
+
+            def request(method, path, body, headers):
+                nonlocal pending
+                requests.append((method, host, path, body, headers))
+                url = f"https://{host}{path}"
+                assert routes.get(url), f"Unexpected request to {url}"
+                pending = routes[url].pop(0)
+                if fail_on_send and isinstance(pending, Exception):
+                    raise pending
+                if connection.sock is None:
+                    connection.sock = Mock()
+
+            def getresponse():
+                if isinstance(pending, Exception):
+                    raise pending
+                return pending
+
+            connection.request.side_effect = request
+            connection.getresponse.side_effect = getresponse
+            return connection
+
+        monkeypatch.setattr("sciguard.discovery._http.HTTPSConnection", factory)
+        return connections, requests
+
+    return install
 
 def _json(data: dict | list) -> Reply:
     return Reply(json.dumps(data).encode("utf-8"))
@@ -111,7 +161,7 @@ def test_cli_preview_download_and_prepare_use_figshare_provenance(tmp_path: Path
     assert search.get_method() == "POST" and detail.get_method() == "GET"
     assert search.get_header("Content-type") == "application/json"
     assert search.get_header("Authorization") is None
-    assert json.loads(search.data) == {"search_for": "raman spectroscopy", "page_size": 1, "page": 1, "item_type": 3}
+    assert json.loads(search.data) == {"search_for": "raman spectroscopy", "page_size": 20, "page": 1, "item_type": 3}
     assert detail.full_url == DETAIL
     assert main(args) == 0
     assert "VALIDATED=1" in capsys.readouterr().out
@@ -147,7 +197,7 @@ def test_cli_search_falls_back_to_domain_without_query(tmp_path: Path, monkeypat
     assert main(["discover", "--source", "figshare", "--domain", "optics", "--dry-run",
                  "--catalog", str(tmp_path / "catalog.json")]) == 0
     [search] = transport.requests
-    assert json.loads(search.data) == {"search_for": "optics", "page_size": 10, "page": 1, "item_type": 3}
+    assert json.loads(search.data) == {"search_for": "optics", "page_size": 20, "page": 1, "item_type": 3}
     assert not list(tmp_path.iterdir())
 
 
@@ -170,7 +220,7 @@ def test_legacy_download_url_alias_is_only_a_fallback() -> None:
 def test_api_origin_is_checked_before_transport(host: str) -> None:
     transport = Transport({})
     with pytest.raises(SecurityViolationError):
-        FigshareSource(transport=transport)._json(f"https://{host}/v2/articles/search")
+        FigshareSource(transport=transport)._json(f"https://{host}/v2/articles/search", transport)
     assert not transport.requests
 
 
@@ -184,7 +234,7 @@ def test_api_redirect_is_never_followed() -> None:
 
 def test_paginated_search_skips_private_articles_and_uses_canonical_detail_urls() -> None:
     transport = Transport({
-        SEARCH: [_json([{"id": 123}]), _json([{"id": 124, "url": "https://evil.example.com/private"}])],
+        SEARCH: [_json([{"id": 123}] * 20), _json([{"id": 124, "url": "https://evil.example.com/private"}])],
         DETAIL: [_json(_article(_file(), is_public=False))],
         API + "/124": [_json(_article(_file(), id=124, license={"name": "MIT"}))],
     })
@@ -195,12 +245,215 @@ def test_paginated_search_skips_private_articles_and_uses_canonical_detail_urls(
 
 def test_dataset_search_skips_non_dataset_hits_and_keeps_page_budget() -> None:
     transport = Transport({
-        SEARCH: [_json([{"id": article_id, "defined_type": 1} for article_id in range(1, 26)]) for _ in range(8)],
+        SEARCH: [_json([{"id": article_id, "defined_type": 1} for article_id in range(1, 21)]) for _ in range(4)],
     })
     assert FigshareSource(transport=transport).search(DiscoveryQuery(keywords=["raman"], max_results=200)) == []
     assert [json.loads(req.data) for req in transport.requests] == [
-        {"search_for": "raman", "page_size": 25, "page": page, "item_type": 3} for page in range(1, 9)
+        {"search_for": "raman", "page_size": 20, "page": page, "item_type": 3} for page in range(1, 5)
     ]
+
+
+def test_default_search_reuses_https_and_stops_after_result_limit(mock_https) -> None:
+    replies = [_json([{"id": article_id} for article_id in range(123, 143)]),
+               _json(_article(_file())), _json(_article(_file(), id=124))]
+    connections, requests = mock_https({SEARCH: [replies[0]], DETAIL: [replies[1]], API + "/124": [replies[2]]})
+
+    found = FigshareSource().search(DiscoveryQuery(keywords=["raman spectroscopy"], domain="optics", max_results=2))
+
+    assert [candidate.external_id for candidate in found] == ["123", "124"]
+    assert all(candidate.metadata["query"]["domain"] == "optics" for candidate in found)
+    assert [(method, host, path) for method, host, path, *_ in requests] == [
+        ("POST", "api.figshare.com", "/v2/articles/search"),
+        ("GET", "api.figshare.com", "/v2/articles/123"),
+        ("GET", "api.figshare.com", "/v2/articles/124"),
+    ]
+    assert json.loads(requests[0][3]) == {
+        "search_for": "raman spectroscopy", "page_size": 20, "page": 1, "item_type": 3,
+    }
+    [connection] = connections
+    assert connection.sock.settimeout.call_count == 2
+    connection.close.assert_called_once()
+    assert all(reply.closed for reply in replies)
+
+
+@pytest.mark.parametrize(("failure", "fail_on_send"), [
+    (ssl.SSLEOFError("fixture TLS failure"), True),
+    (RemoteDisconnected("fixture stale connection"), False),
+    (BadStatusLine("fixture bad status"), False),
+    (BrokenPipeError("fixture broken pipe"), True),
+    (ConnectionResetError("fixture connection reset"), False),
+    (TimeoutError("fixture read timeout"), False),
+    (OSError(errno.EAGAIN, "fixture temporary socket error"), True),
+])
+def test_default_search_discards_stale_connection(mock_https, failure, fail_on_send) -> None:
+    connections, requests = mock_https({
+        SEARCH: [_json([{"id": 123}, {"id": 124}])],
+        DETAIL: [failure, _json(_article(_file()))],
+        API + "/124": [_json(_article(_file(), id=124))],
+    }, fail_on_send=fail_on_send)
+    waits = []
+
+    def sleep(delay):
+        [stale] = connections
+        stale.close.assert_called_once()
+        waits.append(delay)
+
+    found = FigshareSource(sleep=sleep).search(DiscoveryQuery(keywords=[]))
+
+    assert [candidate.external_id for candidate in found] == ["123", "124"]
+    assert waits == [0.25] and len(requests) == 4
+    stale, fresh = connections
+    assert stale.request.call_count == fresh.request.call_count == 2
+    fresh.close.assert_called_once()
+
+
+@pytest.mark.parametrize("split_headers", [False, True])
+def test_default_search_closes_connections_on_server_request(mock_https, split_headers) -> None:
+    results = _json([{"id": 123}])
+    if split_headers:
+        results.headers = Message()
+        results.headers["Connection"] = "Keep-Alive"
+        results.headers["connection"] = "Close"
+    else:
+        results.headers["Connection"] = "Keep-Alive, Close"
+    connections, _ = mock_https({SEARCH: [results], DETAIL: [_json(_article(_file()))]})
+
+    assert len(FigshareSource().search(DiscoveryQuery(keywords=[]))) == 1
+    assert len(connections) == 2
+    for connection in connections:
+        connection.close.assert_called_once()
+
+
+def test_search_skips_one_exhausted_detail_and_preserves_candidates(caplog) -> None:
+    transport = Transport({
+        SEARCH: [_json([{"id": 123}, {"id": 124}, {"id": 125}])],
+        DETAIL: [_json(_article(_file()))],
+        API + "/124": [ssl.SSLEOFError("fixture") for _ in range(4)],
+        API + "/125": [_json(_article(_file(), id=125))],
+    })
+    waits = []
+    found = FigshareSource(transport=transport, sleep=waits.append).search(DiscoveryQuery(keywords=[]))
+
+    assert [candidate.external_id for candidate in found] == ["123", "125"]
+    assert waits == [0.25, 0.5, 1.0]
+    assert "skipped 1 article detail" in caplog.text
+
+
+@pytest.mark.parametrize("all_details_fail", [False, True])
+def test_search_fails_closed_when_first_page_or_all_details_fail(all_details_fail) -> None:
+    timeouts = [TimeoutError("fixture") for _ in range(4)]
+    transport = Transport({
+        SEARCH: [_json([{"id": 123}, {"id": 124}])] if all_details_fail else timeouts,
+        DETAIL: timeouts.copy(), API + "/124": timeouts.copy(),
+    })
+    message = "any of 2 article details" if all_details_fail else "request timed out"
+    with pytest.raises(DatasetRequestError, match=message):
+        FigshareSource(transport=transport, sleep=lambda _: None).search(DiscoveryQuery(keywords=[]))
+    assert len(transport.requests) == (9 if all_details_fail else 4)
+
+
+@pytest.mark.parametrize("has_candidate", [False, True])
+def test_search_later_page_failure_requires_a_candidate_for_partial_results(has_candidate, caplog) -> None:
+    transport = Transport({
+        SEARCH: [_json([{"id": 123}] * 20), *[TimeoutError("fixture") for _ in range(4)]],
+        DETAIL: [_json(_article(_file(), is_public=has_candidate))],
+    })
+    source = FigshareSource(transport=transport, sleep=lambda _: None)
+    query = DiscoveryQuery(keywords=[], max_results=2)
+    if has_candidate:
+        assert [candidate.external_id for candidate in source.search(query)] == ["123"]
+        assert "stopped at search page 2" in caplog.text
+    else:
+        with pytest.raises(DatasetRequestError, match="timed out"):
+            source.search(query)
+    assert len(transport.requests) == 6
+
+
+@pytest.mark.parametrize(("failure", "error_type"), [
+    (ssl.SSLCertVerificationError("fixture bad certificate"), DatasetRequestError),
+    (Reply(b"invalid JSON"), DatasetRequestError),
+    (_redirect("https://evil.example.com/detail"), SecurityViolationError),
+])
+def test_search_propagates_permanent_detail_failures_even_with_candidate(failure, error_type) -> None:
+    transport = Transport({
+        SEARCH: [_json([{"id": 123}, {"id": 124}])], DETAIL: [_json(_article(_file()))], API + "/124": [failure],
+    })
+    waits = []
+    with pytest.raises(error_type):
+        FigshareSource(transport=transport, sleep=waits.append).search(DiscoveryQuery(keywords=[]))
+    assert len(transport.requests) == 3 and waits == []
+
+
+def test_search_bounds_successful_but_ineligible_detail_lookups() -> None:
+    transport = Transport({
+        SEARCH: [_json([{"id": article_id} for article_id in range(start, start + 20)]) for start in range(1, 81, 20)],
+        **{f"{API}/{article_id}": [_json(_article(id=article_id))] for article_id in range(1, 81)},
+    })
+    assert FigshareSource(transport=transport).search(DiscoveryQuery(keywords=[], max_results=2)) == []
+    assert len(transport.requests) == 84
+
+
+@pytest.mark.parametrize("interruption", ["tls_eof", "truncated"])
+def test_default_download_retries_interrupted_body_and_cleans_partial_file(mock_https, tmp_path, interruption) -> None:
+    class InterruptedReply(Reply):
+        def read1(self, size):
+            if self.received:
+                if interruption == "tls_eof":
+                    raise ssl.SSLEOFError("fixture interrupted body")
+                return b""
+            return super().read1(size)
+
+    broken = InterruptedReply(CSV)
+    source = FigshareSource(transport=_transport())
+    [candidate] = source.search(DiscoveryQuery(keywords=[]))
+    connections, requests = mock_https({DOWNLOAD: [broken, Reply(CSV)]})
+    waits = []
+
+    def sleep(delay):
+        assert broken.closed and not list(tmp_path.rglob("*.csv"))
+        connections[0].close.assert_called_once()
+        waits.append(delay)
+
+    [path] = FigshareSource(sleep=sleep).fetch(candidate, tmp_path)
+
+    assert waits == [0.25] and len(connections) == len(requests) == 2
+    assert path.read_bytes() == CSV and candidate.sha256 == SHA256
+    connections[1].close.assert_called_once()
+
+
+def test_default_download_partitions_origins_and_keeps_signed_target(mock_https, tmp_path) -> None:
+    reply = _redirect(R2_DOWNLOAD)
+    connections, requests = mock_https({DOWNLOAD: [reply], R2_DOWNLOAD: [Reply(CSV)]})
+    [candidate] = FigshareSource(transport=_transport()).search(DiscoveryQuery(keywords=[]))
+
+    [path] = FigshareSource().fetch(candidate, tmp_path)
+
+    assert path.read_bytes() == CSV and reply.closed
+    assert [(host, target) for _, host, target, *_ in requests] == [
+        ("ndownloader.figshare.com", "/files/456"),
+        (R2_HOST, "/figshare-com-storage/71699221?X-Amz-Signature=fixture"),
+    ]
+    for request in requests:
+        assert set(map(str.lower, request[4])) == {"user-agent", "accept", "accept-encoding"}
+    assert len(connections) == 2
+    for connection in connections:
+        connection.close.assert_called_once()
+
+
+def test_default_download_size_guard_discards_response_without_retry(mock_https, tmp_path) -> None:
+    oversized = Reply(CSV * 20, headers={"Content-Length": "1"})
+    connections, requests = mock_https({DOWNLOAD: [oversized]})
+    query = DiscoveryQuery(keywords=[], max_file_size_mb=128 / 1024**2)
+    [candidate] = FigshareSource(transport=_transport()).search(query)
+    waits = []
+
+    with pytest.raises(ValueError, match="size limit"):
+        FigshareSource(sleep=waits.append).fetch(candidate, tmp_path)
+
+    assert waits == [] and len(requests) == 1
+    assert oversized.closed and oversized.received == 129 and not list(tmp_path.iterdir())
+    [connection] = connections
+    connection.close.assert_called_once()
 
 
 @pytest.mark.parametrize("location", [
