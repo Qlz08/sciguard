@@ -74,6 +74,7 @@ from sciguard.tools.format_tools import (
 )
 
 from .evolve import add_evolve_arguments, run_evolve
+from .review import add_review_arguments, run_review
 
 try:
     from rich.console import Console
@@ -1734,8 +1735,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     subcommands = parser.add_subparsers(dest="command")
     _add_discover_arguments(subcommands.add_parser("discover", help="Discover and inspect public tabular datasets"))
     _add_run_arguments(subcommands.add_parser("run", help="Prepare or analyze a validated catalog dataset"))
+    add_review_arguments(subcommands.add_parser("review", help="Independently review public delivery artifacts"))
     add_evolve_arguments(subcommands.add_parser("evolve", help="Propose, evaluate and monitor skill versions"))
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "evolve" and args.evolve_action == "propose" and args.review_report is None and args.candidate_version is None:
+        parser.error("evolve propose requires --candidate-version without --review-report")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1746,6 +1751,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_catalog_task(args)
     if args.command == "evolve":
         return run_evolve(args)
+    if args.command == "review":
+        return run_review(args)
     ui = WorkbenchUI(force_plain=args.plain)
     ui.banner()
 

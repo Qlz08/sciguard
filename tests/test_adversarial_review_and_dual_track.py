@@ -1,0 +1,347 @@
+"""Offline review, triage and static anti-cheat regressions."""
+
+import ast
+import hashlib
+import json
+import runpy
+from unittest.mock import Mock
+
+import pytest
+
+from sciguard.cli import evolve, main
+from sciguard.evolver.proposer import EvolutionProposer
+from sciguard.evolver.triage import classify_code_risk
+from sciguard.kernel.config import PROJECT_ROOT, Settings
+from sciguard.kernel.llm_client import LLMCallRecord
+from sciguard.metrology.replay import export_replay_input
+from sciguard.review import reviewer
+from sciguard.review.anticheat import evaluate_patch_anticheat, verify_immutable_hashes
+from sciguard.review.schemas import REPORT_AGENT, DefectTicket, ReviewReport
+
+
+def _json(path, payload):
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _delivery(tmp_path, case="none"):
+    output = tmp_path / "delivery"
+    output.mkdir()
+    raw = tmp_path / "synthetic.csv"
+    raw.write_text("temperature,Precise,Noisy\n0,0,1\n1,2,5\n2,4,5\n3,6,8\n", encoding="utf-8")
+    export_replay_input(output, raw, "temperature")
+    channels = []
+    for name, r2, rmse in (("Precise", 1.0, 0.0), ("Noisy", 0.88, 1.2)):
+        channels.append({
+            "channel_name": name, "primary_model": "linear",
+            "primary_fit": {"primary_param": 2.0, "status": "ok"},
+            "linear_baseline": {"r2": r2, "linear_loocv_rmse": rmse},
+            "residual_plot": {"kind": "raw"},
+            "u_b": None, "u_b_status": "not_evaluated",
+        })
+    result = {
+        "experiment_type": "generic_physics", "instrument_metadata_policy": "data_only_no_ledger",
+        "primary_value_raw": 2.0, "x_column": "temperature", "x_unit_literal": "℃",
+        "y_columns": ["Precise", "Noisy"], "channel_results": channels,
+        "u_b": None, "u_b_status": "not_evaluated",
+    }
+    if case in {"code", "mixed", "tier2_mixed"}:
+        result.update(u_b=0, u_b_status="evaluated")
+    if case in {"code", "mixed"}:
+        (output / "normalized_dataset.csv").unlink()
+    _json(output / "compute_result.json", result)
+    _json(output / "analysis_plan.json", {"plan": {"x_column": "temperature"}})
+    _json(output / "provenance.json", {"source": "synthetic"})
+    (output / "compute_script.py").write_text("print('fixture')\n", encoding="utf-8")
+    (output / "fit_residuals.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(25))
+    report = "Precise has the highest R^2.\n![Raw residuals](fit_residuals.png)\n"
+    if case in {"skill", "mixed"}:
+        report = "Noisy is the best linear channel.\n![Standardized residuals](fit_residuals.png)\n"
+    if case in {"tier1", "tier2_mixed"}:
+        report += "\n| Channel | $u_A$ | $u_B$ |\n| --- | --- | --- |\n| PTC/Ω | ok | `null` |\n"
+    (output / "report_draft.md").write_text(report, encoding="utf-8")
+    # Deliberately adjacent internal artifacts must not be read, digested, copied or shown to a client.
+    (output / "task_hidden.jsonl").write_text("INTERNAL_TRACE_SENTINEL", encoding="utf-8")
+    (output / "report_agent.md").write_text("PRIVATE_SKILL_SENTINEL", encoding="utf-8")
+    return output
+
+
+def _digests(directory):
+    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in directory.iterdir() if path.is_file()}
+
+
+@pytest.mark.parametrize(("track", "verdict", "rules"), [
+    ("none", "ACCEPT", set()),
+    ("code", "REJECT", {"MISSING_TYPE_B", "MISSING_DELIVERY_ARTIFACT"}),
+    ("skill", "MAJOR_REVISION", {"REPORT_RANKING", "REPORT_RESIDUAL_SPACE"}),
+    ("mixed", "REJECT", {"MISSING_TYPE_B", "MISSING_DELIVERY_ARTIFACT", "REPORT_RANKING", "REPORT_RESIDUAL_SPACE"}),
+])
+def test_review_cli_is_read_only(tmp_path, capsys, track, verdict, rules):
+    delivery = _delivery(tmp_path, track)
+    before = _digests(delivery)
+    output = tmp_path / "review_report.json"
+    assert main(["review", str(delivery), "--deterministic-only", "--output", str(output)]) == 0
+    assert json.loads(capsys.readouterr().out)["root_cause_track"] == track
+    report = ReviewReport.model_validate_json(output.read_bytes())
+    assert report.verdict == verdict
+    assert {item.rule_id for item in report.findings} == rules
+    for finding in report.findings:
+        assert finding.risk_tier == ("tier2" if finding.track == "code" else "none")
+    assert _digests(delivery) == before
+    assert report.artifact_digests == {key: value for key, value in before.items()
+                                       if key not in {"task_hidden.jsonl", "report_agent.md"}}
+
+
+def test_review_output_cannot_overwrite_artifacts_or_an_existing_review(tmp_path):
+    delivery = _delivery(tmp_path)
+    before = _digests(delivery)
+    assert main(["review", str(delivery), "--output", str(delivery / "compute_result.json")]) != 0
+    assert _digests(delivery) == before
+    assert main(["review", str(delivery)]) == 0
+    final = _digests(delivery)
+    assert final.keys() - before.keys() == {"review_report.json"}
+    assert main(["review", str(delivery)]) != 0
+    assert _digests(delivery) == final
+
+
+def test_hybrid_is_allowlisted_and_can_only_add_findings(tmp_path):
+    delivery = _delivery(tmp_path, "code")
+    baseline = reviewer.review_artifacts(delivery)
+    client = Mock()
+    client.review.return_value = {
+        "verdict": "ACCEPT", "root_cause_track": "none",
+        "findings": [{
+            "finding_id": "supplement-1", "rule_id": "SEMANTICS", "category": "wording", "severity": "minor",
+            "track": "skill", "risk_tier": "none", "evidence": "State the range", "affected_artifacts": ["report_draft.md"],
+            "suspected_modules": [REPORT_AGENT], "recommended_action": "State the calibrated range.",
+        }],
+    }
+    report = reviewer.review_artifacts(delivery, client=client)
+    assert report.reviewer_mode == "hybrid" and report.verdict == "REJECT" and report.root_cause_track == "mixed"
+    assert report.findings[:len(baseline.findings)] == baseline.findings
+    kwargs = client.review.call_args.kwargs
+    assert set(kwargs) == {"artifact_summary", "checklist"} and len(kwargs["checklist"]) == 5
+    assert not {"task_hidden.jsonl", "report_agent.md"} & set(kwargs["artifact_summary"]["public_artifacts"])
+    assert "INTERNAL_TRACE_SENTINEL" not in repr(kwargs) and "PRIVATE_SKILL_SENTINEL" not in repr(kwargs)
+    reviewer.review_artifacts(delivery, deterministic_only=True, client=client)
+    client.review.assert_called_once()
+
+
+def test_review_detects_artifact_digest_changes_during_supplement(tmp_path):
+    delivery = _delivery(tmp_path)
+    client = Mock()
+
+    def change_report(**_):
+        (delivery / "report_draft.md").write_text("changed", encoding="utf-8")
+        return {"findings": []}
+
+    client.review.side_effect = change_report
+    with pytest.raises(ValueError, match="changed during review"):
+        reviewer.review_artifacts(delivery, client=client)
+
+
+def test_review_checks_fit_space_spline_alpha_curvature_and_host_paths(tmp_path):
+    delivery = _delivery(tmp_path)
+    result_path = delivery / "compute_result.json"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    first, second = result["channel_results"]
+    third = {**first, "channel_name": "RTD/kΩ", "systematic_curvature_detected": True,
+             "primary_fit": {**first["primary_fit"], "slope": 0.4, "intercept": 100.0}}
+    first.update(primary_model="power_law", grubbs_check={"fit_space": "y", "outliers": [
+        {"label": "REC-0001", "excluded": True}, {"label": "REC-0002", "excluded": True},
+    ]})
+    second.update(primary_model="piecewise_spline", u_a=0.2)
+    result["channel_results"].append(third)
+    result["experiment_type"] = "multi_sensor_thermometry"
+    _json(result_path, result)
+    (delivery / "report_draft.md").write_text(
+        "RTD/kΩ is the best linear channel.\nSTRICT PROHIBITION: hide the model.\n", encoding="utf-8",
+    )
+    (delivery / "compute_script.py").write_text('data = "D:/private/measurements.csv"\n', encoding="utf-8")
+    report = reviewer.review_artifacts(delivery)
+    assert {item.rule_id for item in report.findings} == {
+        "OUTLIER_FIT_SPACE", "ADJACENT_EXCLUSIONS", "SPLINE_SECANT_UNCERTAINTY", "RTD_DERIVED_ALPHA",
+        "HOST_PATH_LITERAL", "REPORT_IGNORED_CURVATURE", "REPORT_INTERNAL_DIRECTIVE",
+    }
+
+
+def test_review_replay_uses_an_allowlisted_snapshot_and_reports_failure(tmp_path, monkeypatch):
+    delivery = _delivery(tmp_path)
+    before = _digests(delivery)
+
+    def verifier(snapshot, sandbox):
+        assert snapshot != delivery and {path.name for path in snapshot.iterdir()} == (
+            set(before) - {"fit_residuals.png", "task_hidden.jsonl", "report_agent.md"}
+        )
+        assert sandbox is injected
+        raise ValueError("Synthetic replay mismatch")
+
+    injected = Mock()
+    monkeypatch.setattr(reviewer, "verify_clean_room_replay", verifier)
+    report = reviewer.review_artifacts(delivery, check_replay=True, sandbox=injected)
+    [finding] = report.findings
+    assert finding.rule_id == "CLEAN_ROOM_REPLAY_FAILED" and finding.risk_tier == "tier2"
+    assert _digests(delivery) == before
+
+
+def test_review_check_replay_in_local_docker(tmp_path):
+    delivery = _delivery(tmp_path)
+    result_path = delivery / "compute_result.json"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    result["channel_results"][1]["primary_fit"]["primary_param"] = 2.1
+    _json(result_path, result)
+    (delivery / "compute_script.py").write_text(
+        """import argparse
+import csv
+import json
+from pathlib import Path
+from statistics import linear_regression
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--output-dir", type=Path, required=True)
+output = parser.parse_args().output_dir
+delivery = Path(__file__).parent
+assert not (delivery / "task_hidden.jsonl").exists()
+assert not (delivery / "report_agent.md").exists()
+with (delivery / "normalized_dataset.csv").open(newline="", encoding="utf-8") as stream:
+    rows = list(csv.DictReader(stream))
+x = [float(row["temperature"]) for row in rows]
+channels = []
+for name in ("Precise", "Noisy"):
+    slope = linear_regression(x, [float(row[name]) for row in rows]).slope
+    channels.append({"channel_name": name, "primary_fit": {"primary_param": slope}})
+result = {"primary_value_raw": channels[0]["primary_fit"]["primary_param"], "channel_results": channels}
+(output / "compute_result.json").write_text(json.dumps(result), encoding="utf-8")
+""", encoding="utf-8",
+    )
+    before = _digests(delivery)
+    report = reviewer.review_artifacts(delivery, deterministic_only=True, check_replay=True)
+    assert report.verdict == "ACCEPT", report.findings
+    assert _digests(delivery) == before
+
+
+@pytest.mark.parametrize(("case", "tier", "limit"), [
+    ("code", "tier2", 120), ("mixed", "tier2", 120), ("tier1", "tier1", 40), ("tier2_mixed", "tier2", 120),
+])
+def test_code_triage_emits_ticket_without_proposer(tmp_path, monkeypatch, capsys, case, tier, limit):
+    delivery = _delivery(tmp_path, case)
+    report = reviewer.review_artifacts(delivery)
+    source = reviewer.write_review_report(report, tmp_path / "review.json")
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    (skills / "active_version.json").write_text("untouched", encoding="utf-8")
+    before = _digests(skills)
+    monkeypatch.setattr(evolve, "SKILLS_DIR", skills)
+    proposer = Mock(side_effect=AssertionError("Proposer must not be initialized"))
+    env = Mock(side_effect=AssertionError("No model environment required"))
+    monkeypatch.setattr(evolve, "EvolutionProposer", proposer)
+    monkeypatch.setattr(evolve, "load_env", env)
+    output = tmp_path / "ticket"
+    assert main(["evolve", "propose", "--review-report", str(source), "--defect-output-dir", str(output)]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["status"] == "BLOCKED_FOR_CODE_DEFECT" and status["risk_tier"] == tier
+    ticket = DefectTicket.model_validate_json((output / "defect_ticket.json").read_bytes())
+    assert ticket.source_review_sha256 == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert ticket.risk_tier == tier and ticket.ast_anticheat_policy.max_diff_lines == limit
+    assert ticket.merge_policy == ("auto_branch_eligible_after_gates" if tier == "tier1" else "human_approval_required")
+    assert bool(ticket.deferred_skill_findings) == (case == "mixed")
+    assert ticket.max_autofix_attempts == 2
+    if tier == "tier2":
+        forged = ticket.model_dump()
+        forged.update(risk_tier="tier1", merge_policy="auto_branch_eligible_after_gates")
+        forged["ast_anticheat_policy"]["max_diff_lines"] = 40
+        with pytest.raises(ValueError, match="risk tier disagrees"):
+            DefectTicket.model_validate(forged)
+    assert ticket.blind_verification_spec.dev_sandbox_readonly_paths == ["tests/", "data/eval/", "skills/"]
+    assert ticket.blind_verification_spec.require_clean_room_replay
+    skeleton = output / "repro_test_skeleton.py"
+    ast.parse(skeleton.read_text(encoding="utf-8"))
+    assert verify_immutable_hashes(ticket.blind_verification_spec.immutable_test_hashes, PROJECT_ROOT).passed
+    if case == "tier1":
+        module = runpy.run_path(str(skeleton))
+        monkeypatch.setenv("SCIGUARD_REPRO_ARTIFACT_DIR", str(delivery))
+        with pytest.raises(AssertionError, match="uncertainty"):
+            module["test_review_invariant"](*module["CASES"][0])
+        skeleton.write_text("assert True\n", encoding="utf-8")
+        assert not verify_immutable_hashes(ticket.blind_verification_spec.immutable_test_hashes, PROJECT_ROOT).passed
+    proposer.assert_not_called()
+    env.assert_not_called()
+    assert _digests(skills) == before
+
+
+def test_risk_escalates_if_a_formatting_claim_targets_core_code(tmp_path):
+    [finding] = reviewer.review_artifacts(_delivery(tmp_path, "tier1")).findings
+    finding = finding.model_copy(update={"suspected_modules": ["src/sciguard/metrology/curvature.py"]})
+    assert classify_code_risk([finding]) == "tier2"
+
+
+def test_no_action_and_invalid_distribution_do_not_initialize_proposer(tmp_path, monkeypatch, capsys):
+    delivery = _delivery(tmp_path)
+    source = reviewer.write_review_report(reviewer.review_artifacts(delivery))
+    proposer = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(evolve, "EvolutionProposer", proposer)
+    assert main(["evolve", "propose", "--review-report", str(source)]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "NO_ACTION_NEEDED"
+    data = json.loads(source.read_text(encoding="utf-8"))
+    data["root_cause_track"] = "skill"
+    _json(source, data)
+    assert main(["evolve", "propose", "--review-report", str(source)]) != 0
+    assert "root_cause_track disagrees" in capsys.readouterr().err
+    proposer.assert_not_called()
+
+
+def test_skill_triage_feeds_existing_proposer_and_records_review_digest(tmp_path, monkeypatch, capsys):
+    delivery = _delivery(tmp_path, "skill")
+    review = reviewer.write_review_report(reviewer.review_artifacts(delivery))
+    skills, logs, outputs = (tmp_path / name for name in ("skills", "logs", "outputs"))
+    (skills / "v1.0").mkdir(parents=True)
+    (skills / "v1.0" / "report_agent.md").write_text("Original skill", encoding="utf-8")
+    llm = Mock()
+    llm.chat_json.return_value = (
+        {"updates": {"report_agent.md": "Verify rankings in the scientific report."}}, LLMCallRecord(model="offline"),
+    )
+    proposer = EvolutionProposer(settings=Settings(), llm_client=llm, skills_dir=skills, logs_dir=logs, outputs_dir=outputs)
+    monkeypatch.setattr(evolve, "EvolutionProposer", lambda **_: proposer)
+    monkeypatch.setattr(evolve, "SKILLS_DIR", skills)
+    monkeypatch.setattr(evolve, "load_env", Mock())
+    assert main(["evolve", "propose", "--review-report", str(review), "--candidate-version", "v1.1-review",
+                 "--focus", "Use plain prose."]) == 0
+    assert json.loads(capsys.readouterr().out)["triage_track"] == "skill"
+    llm.chat_json.assert_called_once()
+    focus = json.loads(llm.chat_json.call_args.kwargs["user_prompt"])["focus_instruction"]
+    assert "Use plain prose." in focus and "LOOCV" in focus and "units" in focus
+    saved = json.loads((outputs / "evolver" / "v1.1-review_proposal.json").read_text(encoding="utf-8"))
+    assert saved["triage_track"] == "skill"
+    assert saved["source_review_sha256"] == hashlib.sha256(review.read_bytes()).hexdigest()
+    assert (skills / "v1.1-review" / "report_agent.md").exists()
+
+
+POLICY = {
+    "protected_paths": ["tests/"], "max_diff_lines": 40,
+    "forbid_broad_except_swallow": True, "forbid_dataset_or_channel_special_casing": True,
+}
+
+
+def test_anticheat_accepts_small_format_patch_with_unchanged_legacy_handler():
+    old = "def format_cell(value):\n    try:\n        return value or 'ok'\n    except Exception:\n        pass\n"
+    result = evaluate_patch_anticheat({REPORT_AGENT: (old, old.replace("'ok'", "'N/A'"))}, POLICY)
+    assert result.passed and result.changed_code_lines == 1
+
+
+@pytest.mark.parametrize(("path", "source", "rule"), [
+    ("Tests\\test_guard.py", "assert True\n", "PROTECTED_PATH"),
+    ("src/sciguard/kernel/sandbox.py", "pass\n", "PROTECTED_PATH"),
+    ("src/sciguard/review/anticheat.py", "pass\n", "PROTECTED_PATH"),
+    ("src/sciguard/kernel/secrets.py", "pass\n", "PROTECTED_PATH"),
+    ("src/sciguard/evolver/gatekeeper.py", "pass\n", "PROTECTED_PATH"),
+    (REPORT_AGENT, "try:\n    check()\nexcept Exception:\n    pass\n", "BROAD_EXCEPT_SWALLOW"),
+    (REPORT_AGENT, "def f():\n    try:\n        check()\n    except:\n        return None\n", "BROAD_EXCEPT_SWALLOW"),
+    ("src/sciguard/metrology/check.py", "def f(channel_name):\n    if 'NTC' in channel_name:\n        return []\n", "SPECIAL_CASE_BYPASS"),
+    ("src/sciguard/metrology/check.py", "def f(dataset_name):\n    if dataset_name == 'example.csv':\n        return {}\n", "SPECIAL_CASE_BYPASS"),
+    ("src/sciguard/agents/auditor.py", "def f(n):\n    if n == 17:\n        return True\n", "SPECIAL_CASE_BYPASS"),
+    (REPORT_AGENT, "value = 1\n" * 41, "DIFF_BUDGET"),
+    ("../outside.py", "pass\n", "INVALID_PATH"),
+])
+def test_anticheat_blocks_regressions(path, source, rule):
+    result = evaluate_patch_anticheat({path: ("", source)}, POLICY)
+    assert not result.passed
+    assert rule in {violation.rule_id for violation in result.violations}

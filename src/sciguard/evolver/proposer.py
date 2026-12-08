@@ -85,6 +85,8 @@ class ProposalManifest(BaseModel):
     diffs: list[SkillDiff] = Field(default_factory=list)
     candidate_dir: str
     llm_usage: LLMCallRecord | None = None
+    triage_track: str | None = None
+    source_review_sha256: str | None = None
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 
 
@@ -276,6 +278,8 @@ class EvolutionProposer:
         focus_instruction: str = "",
         custom_feedback: dict[str, Any] | None = None,
         candidate_role: str = "autonomous_proposal",
+        *,
+        source_review_sha256: str | None = None,
     ) -> ProposalManifest:
         """Reflect on logs + base prompts via real LLM and write candidate version prompts + diffs."""
         base_dir, _, _ = self.check_proposal_paths(base_version, candidate_version)
@@ -311,6 +315,7 @@ class EvolutionProposer:
         return self.register_candidate_pack(
             base_version, candidate_version, rationale, updates,
             feedback_summary=feedback, candidate_role=candidate_role, llm_usage=call_record,
+            source_review_sha256=source_review_sha256,
         )
 
     def register_candidate_pack(
@@ -323,6 +328,7 @@ class EvolutionProposer:
         candidate_role: str = "preset_degraded_candidate",
         *,
         llm_usage: LLMCallRecord | None = None,
+        source_review_sha256: str | None = None,
     ) -> ProposalManifest:
         """Register an explicit controlled candidate prompt pack while enforcing all security redlines."""
         base_dir, cand_dir, manifest_path = self.check_proposal_paths(base_version, candidate_version)
@@ -376,6 +382,8 @@ class EvolutionProposer:
             diffs=diffs,
             candidate_dir=str(cand_dir),
             llm_usage=llm_usage,
+            triage_track="skill" if source_review_sha256 is not None else None,
+            source_review_sha256=source_review_sha256,
         )
         cand_dir.mkdir(exist_ok=False)
         created: list[Path] = []
@@ -387,7 +395,8 @@ class EvolutionProposer:
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
             with manifest_path.open("x", encoding="utf-8") as handle:
                 created.append(manifest_path)
-                handle.write(manifest.model_dump_json(indent=2))
+                excluded = {"triage_track", "source_review_sha256"} if source_review_sha256 is None else set()
+                handle.write(manifest.model_dump_json(indent=2, exclude=excluded))
         except (OSError, UnicodeError):
             for path in reversed(created):
                 path.unlink(missing_ok=True)
