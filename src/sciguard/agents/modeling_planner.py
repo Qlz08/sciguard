@@ -191,6 +191,33 @@ def _pick_probe_nonlinear_model(pm: dict[str, Any]) -> SupportedFitModel:
     return "piecewise_spline"
 
 
+def _probe_model_rationale(model: str, pm: dict[str, Any]) -> str:
+    if model == "damped_sinusoid":
+        evidence = (
+            "the probe found an oscillatory signal"
+            if pm.get("is_oscillatory_candidate")
+            else "the probe identified an oscillatory reference channel"
+        )
+    elif model == "multi_peak_spectrum":
+        evidence = "the probe detected multiple prominent peaks"
+    elif model == "asymmetric_peak":
+        evidence = "the probe detected a single interior peak with rising and falling sides"
+    elif model == "exponential_arrhenius":
+        evidence = "original-response leave-one-out error improved"
+    elif model in {"polynomial_deg2", "polynomial_deg3"}:
+        evidence = "the probe found improved in-sample fit and sufficient distinct observations"
+    elif model == "piecewise_spline":
+        if pm.get("monotonicity") == "non_monotonic":
+            evidence = "the probe found a non-monotonic response"
+        elif (pm.get("dynamic_range_ratio") or 0.0) >= 20.0:
+            evidence = "the probe found a large response dynamic range"
+        else:
+            evidence = "the probe found a poor baseline fit"
+    else:
+        evidence = "the available probe evidence calls for a baseline fit"
+    return f"Selected {model}: {evidence}."
+
+
 def validate_analysis_plan(plan: AnalysisPlan, probe: dict[str, Any]) -> AnalysisPlanValidationResult:
     """Validate an AnalysisPlan deterministically against probe morphology and scientific redlines."""
     errors: list[str] = []
@@ -438,9 +465,8 @@ class ModelingPlannerAgent(BaseAgent):
             if cname not in probe_channels or cname in by_name:
                 continue
             pm = probe_channels[cname]
-            p_model = str(item.get("primary_model") or "linear").strip()
-            if p_model not in _ALLOWED_FIT_MODELS:
-                p_model = "linear"
+            proposed_model = str(item.get("primary_model") or "").strip()
+            p_model = proposed_model if proposed_model in _ALLOWED_FIT_MODELS else "linear"
             c_model_raw = item.get("comparison_model")
             c_model = str(c_model_raw).strip() if c_model_raw else None
             if c_model not in _ALLOWED_FIT_MODELS:
@@ -448,6 +474,9 @@ class ModelingPlannerAgent(BaseAgent):
             preferred = _probe_preferred_model(pm)
             if preferred:
                 p_model = preferred
+            rationale = str(item.get("rationale") or "")
+            if p_model != proposed_model:
+                rationale = _probe_model_rationale(p_model, pm)
             if c_model == p_model or not _model_has_probe_support(c_model, pm):
                 c_model = None
             u_method = str(item.get("u_a_method") or ("repeat_group_sample_sem" if has_rep else "regression_slope_and_residual"))
@@ -470,7 +499,7 @@ class ModelingPlannerAgent(BaseAgent):
                 comparison_model=c_model,  # type: ignore[arg-type]
                 u_a_method=u_method,  # type: ignore[arg-type]
                 u_a_group_count=g_cnt,
-                rationale=str(item.get("rationale") or ""),
+                rationale=rationale,
             )
 
         # Keep probe order within each priority. A clean oscillatory channel supplies the primary period.
@@ -536,14 +565,18 @@ class ModelingPlannerAgent(BaseAgent):
             existing = by_name.get(cname)
             p_model: SupportedFitModel = existing.primary_model if existing else "linear"
             c_model = existing.comparison_model if existing else None
-            rationale = existing.rationale if existing else "Probe-aligned channel model."
 
             if not _model_has_probe_support(p_model, pm):
                 p_model = "linear"
-            if _probe_preferred_model(pm) or (p_model == "linear" and _needs_nonlinear_override(pm)):
+            select_nonlinear = _probe_preferred_model(pm) or (p_model == "linear" and _needs_nonlinear_override(pm))
+            if select_nonlinear:
                 p_model = _pick_probe_nonlinear_model(pm)
                 c_model = c_model or "linear"
-                rationale = f"Selected {p_model} from probe morphology (linear R2={pm.get('linear_r2')})."
+            rationale = (
+                _probe_model_rationale(p_model, pm)
+                if select_nonlinear or existing is None or p_model != existing.primary_model
+                else existing.rationale
+            )
             if c_model == p_model or not _model_has_probe_support(c_model, pm):
                 c_model = None
 
