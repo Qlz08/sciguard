@@ -14,6 +14,7 @@ from typing import Any
 from ..kernel.secrets import redact_secret_patterns
 from ..metrology.curvature import arrhenius_comparison, curvature_features
 from ..metrology.metrology import (
+    combined_uncertainty_records,
     cross_space_r2_claim,
     heterogeneous_rmse_claims,
     outlier_clause_deviations,
@@ -304,13 +305,10 @@ def _append_axiom_checks(payloads, result, plan, channels, rows, report, finding
         add_finding(findings, "OUTLIER_METHOD_MISMATCH", "scientific_narrative", conflict,
                     [REPORT, RESULT], [REPORT_AGENT], "Use the diagnostic label from the calculation.", track="skill")
 
-    records = [("main", result), *[(ch["channel_name"], ch) for ch in channels]]
-    records += [(f"{name} alpha", record["derived_alpha"]) for name, record in records
-                if isinstance(record.get("derived_alpha"), dict) and "u_a_raw" in record["derived_alpha"]]
-    for name, record in records:
-        if (record.get("u_b_status") == "not_evaluated" or record.get("u_b") is None) and any(
-            _number(record.get(key)) is not None for key in ("u_c", "u_c_raw", "u_c_formatted")
-        ):
+    for name, _, record, propagated in combined_uncertainty_records({**result, "channel_results": channels}):
+        missing_b = record.get("u_b_status") == "not_evaluated" or (not propagated and record.get("u_b") is None)
+        fields = ("target_u_c_raw",) if propagated else ("u_c", "u_c_raw", "u_c_formatted")
+        if missing_b and any(_number(record.get(key)) is not None for key in fields):
             add_finding(findings, "UC_POPULATED_WITHOUT_UB", "uncertainty",
                         f"{name}: combined uncertainty is populated with no evaluated u_B.",
                         [RESULT], [RUNTIME], "Set u_c fields to null and retain the separately evaluated u_A.")

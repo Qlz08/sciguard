@@ -151,12 +151,24 @@ def test_irregular_damped_fit_residuals_and_sympy_in_docker(tmp_path: Path) -> N
     ))
     assert g["inputs"]["L"]["source"] == "human_explicit" and g["inputs"]["L"]["value"] == pytest.approx(length)
 
-    (out_dir / "report_draft.md").write_text(
+    prose = (
         "Mode: Generic Physics (Statistical & Integrity Audit)\n"
         "Angle (degrees), Velocity (degrees/s). data_only_no_ledger. [V3-CL-05]\n"
-        "![Fit and residuals](fit_residuals.png)\n", encoding="utf-8",
+        "![Fit and residuals](fit_residuals.png)\n"
+        f"Primary period u_c = N/A (not evaluated). The derived coefficient g = Lω², with u_c = {g['u_c_formatted']} m/s².\n"
+        "This derived coefficient is the only quantity for which u_c is evaluated.\n"
+        f"u_c(g) = {g['u_c_formatted']} m/s².\n"
     )
+    report_path = out_dir / "report_draft.md"
+    report_path.write_text(prose, encoding="utf-8")
     audit_code = build_analysis_plan_audit_script(dataset.name, plan, "3.0", "data_only_no_ledger")
     checked = sandbox.run_python(audit_code, in_dir, out_dir, timeout_sec=45, read_only_output=True)
     assert checked.success, format_stderr_excerpt(checked.stderr)
-    assert json.loads(checked.stdout.strip().splitlines()[-1])["hard_failures"] == []
+    verification = json.loads(checked.stdout.strip().splitlines()[-1])
+    assert verification["hard_failures"] == []
+    assert verification["checks"]["verified_indirect_uncertainty"]["g"]["u_c_status"] == "evaluated"
+    report_path.write_text(prose + "Primary period u_c(T) = u_A.\n", encoding="utf-8")
+    checked = sandbox.run_python(audit_code, in_dir, out_dir, timeout_sec=45, read_only_output=True)
+    assert checked.success, format_stderr_excerpt(checked.stderr)
+    assert any("unevaluated component" in message
+               for message in json.loads(checked.stdout.strip().splitlines()[-1])["hard_failures"])

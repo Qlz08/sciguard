@@ -438,6 +438,64 @@ def test_review_filters_negation_within_each_clause(tmp_path, prose, expected):
         assert review.verdict == "ACCEPT"
 
 
+@pytest.mark.parametrize(("statement", "violation"), [
+    ("未执行 Grubbs，实际采用学生化残差。", False),
+    ("Departing from V3-CL-02 two-sided Grubbs, externally studentized residuals with Bonferroni correction were applied.", False),
+    ("Outlier screening was a documented clause_deviation from two_sided_grubbs.", False),
+    ("The prescribed method two_sided_grubbs was replaced by a studentized residual screen.", False),
+    ("Outliers were tested using two-sided Grubbs test.", True),
+    ("Precise：本通道采用双侧 Grubbs 检验。", True),
+    ("| Precise | V3-CL-02 | two_sided_grubbs | Two-sided Grubbs |", True),
+])
+def test_review_distinguishes_prescribed_and_executed_grubbs(tmp_path, statement, violation):
+    output = _delivery(tmp_path)
+    path = output / "compute_result.json"
+    result = json.loads(path.read_bytes())
+    for channel in result["channel_results"]:
+        channel["outlier_method"] = "internally_studentized_jacobian_residual_bonferroni"
+    _json(path, result)
+    report = ("| Channel | Clause | Prescribed Method | Actual Method |\n| --- | --- | --- | --- |\n"
+              "| Precise | V3-CL-02 | Two-sided Grubbs | internally_studentized_jacobian_residual_bonferroni |\n"
+              "| Noisy | V3-CL-02 | two_sided_grubbs | internally_studentized_jacobian_residual_bonferroni |\n")
+    if not statement.startswith("|"):
+        report += "\n"
+    (output / "report_draft.md").write_text(report + statement, encoding="utf-8")
+    review = reviewer.review_artifacts(output, deterministic_only=True)
+    assert [f.rule_id for f in review.findings] == (["OUTLIER_METHOD_MISMATCH"] if violation else [])
+    if not violation:
+        assert review.verdict == "ACCEPT"
+
+
+@pytest.mark.parametrize(("prose", "has_derived", "rules"), [
+    ("Primary period u_c = N/A (not evaluated). Derived g: u_c(g) = 0.026 m/s².", True, set()),
+    ("Derived g = Lω², with u_c = 0.026 m/s². This derived coefficient is the only quantity for which u_c is evaluated.", True, set()),
+    ("| Quantity | u_c |\n| --- | --- |\n| Period | N/A |\n| g | 0.026 m/s² |", True, set()),
+    ("Derived g: u_c(g) = 0.026 m/s². Primary period u_c = u_A.", True, {"REPORT_UNCERTAINTY_CLAIM"}),
+    ("| Quantity | u_c |\n| --- | --- |\n| Period | 0.1 s |\n| g | 0.026 m/s² |", True, {"REPORT_UNCERTAINTY_CLAIM"}),
+    (r"RTD $\alpha$ has $u_c(\alpha) = 0.001$.", True, {"REPORT_UNCERTAINTY_CLAIM"}),
+    ("The combined uncertainty has been evaluated.", False, {"REPORT_UNCERTAINTY_CLAIM"}),
+    ("u_c(g) = 0.026 m/s².", False, {"REPORT_UNCERTAINTY_CLAIM", "UC_POPULATED_WITHOUT_UB"}),
+])
+def test_review_scopes_combined_uncertainty_to_the_measurand(tmp_path, prose, has_derived, rules):
+    output = _delivery(tmp_path)
+    path = output / "compute_result.json"
+    result = json.loads(path.read_bytes())
+    unavailable = {"u_b": None, "u_c": None, "u_b_status": "not_evaluated", "u_c_status": "not_evaluated"}
+    result.update(primary_quantity="period", **unavailable)
+    result["derived_alpha"] = {"RTD": {**unavailable, "u_a_raw": 0.001}}
+    if has_derived:
+        result["indirect_results"] = [{"symbol": "g", "u_b": 0.025, "u_b_status": "evaluated",
+                                       "u_c_raw": 0.026, "u_c_status": "evaluated"}]
+    elif prose.startswith("u_c(g)"):
+        result["indirect_results"] = [{"symbol": "g", **unavailable, "u_c_raw": 0.026}]
+    _json(path, result)
+    (output / "report_draft.md").write_text(prose, encoding="utf-8")
+    review = reviewer.review_artifacts(output, deterministic_only=True)
+    assert {f.rule_id for f in review.findings} == rules
+    if not rules:
+        assert review.verdict == "ACCEPT"
+
+
 @pytest.mark.parametrize("source", ["rationale", "result", "heading", "table", "shared_notes", "shared_sentence", "chinese_enumeration"])
 def test_review_binds_cross_space_comparison_to_ntc_only(tmp_path, source):
     output = _delivery(tmp_path)

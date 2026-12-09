@@ -254,13 +254,18 @@ def test_multichannel_rtd_alpha_audit_replay_and_report(tmp_path, temperature_he
     assert "| ok |" not in report and "| `ok` |" not in report and "| `null` |" not in report
 
     if zero == 0:
+        plan = AnalysisPlan.model_validate(json.loads((out / "analysis_plan.json").read_text(encoding="utf-8"))["plan"])
+        dataset = Path(task.dataset_path)
+        audit = build_analysis_plan_audit_script(dataset.name, plan, "3.0", POLICY)
+        draft = out / "report_draft.md"
+        draft.write_text(report + "\nRTD u_c(α) = 0.001 ℃⁻¹.\n", encoding="utf-8")
+        hard = _run(engine.gateway.sandbox, dataset, out, audit, audit=True)["hard_failures"]
+        assert any("unevaluated component" in issue for issue in hard)
+        draft.write_text(report, encoding="utf-8")
         # Preserve the top/channel agreement while tampering with the derived value.
         alpha["value_raw"] *= 2
         compute["derived_alpha"]["RTD/kΩ"] = alpha
         (out / "compute_result.json").write_text(json.dumps(compute), encoding="utf-8")
-        plan = AnalysisPlan.model_validate(json.loads((out / "analysis_plan.json").read_text(encoding="utf-8"))["plan"])
-        dataset = Path(task.dataset_path)
-        audit = build_analysis_plan_audit_script(dataset.name, plan, "3.0", POLICY)
         hard = _run(engine.gateway.sandbox, dataset, out, audit, audit=True)["hard_failures"]
         assert "Channel 'RTD/kΩ' derived_alpha differs from independent recomputation" in hard
         assert "Top-level derived_alpha differs from independent recomputation" in hard
@@ -562,3 +567,12 @@ def test_outlier_clause_deviation_and_observed_residual_fields(tmp_path):
     (output / "report_draft.md").write_text(prefix + appendix, encoding="utf-8")
     audit = build_analysis_plan_audit_script(*args)
     assert _run(sandbox, dataset, output, audit, audit=True)["hard_failures"] == []
+    disclosed = (prefix + appendix + "\n\n未执行 Grubbs，实际采用学生化残差。\n"
+                 "Departing from V3-CL-02 two-sided Grubbs, externally studentized residuals with Bonferroni correction were applied.\n"
+                 "| Channel | Clause | Prescribed | Actual |\n| --- | --- | --- | --- |\n"
+                 "| PTC/Ω | V3-CL-02 | Two-sided Grubbs | local_smoothing_screen |\n")
+    (output / "report_draft.md").write_text(disclosed, encoding="utf-8")
+    assert _run(sandbox, dataset, output, audit, audit=True)["hard_failures"] == []
+    (output / "report_draft.md").write_text(disclosed + "\nOutliers were tested using two-sided Grubbs test.\n", encoding="utf-8")
+    assert any("claims Grubbs without specifying the channels" in issue
+               for issue in _run(sandbox, dataset, output, audit, audit=True)["hard_failures"])

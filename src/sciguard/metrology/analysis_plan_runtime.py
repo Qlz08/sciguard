@@ -22,14 +22,17 @@ from .metrology import (
     affirmative_mentions,
     channel_mentions,
     combined_uncertainty_fields,
+    combined_uncertainty_records,
     derive_parameter_unit,
     derive_rtd_alpha,
     heterogeneous_rmse_claims,
     local_prediction_errors,
+    markdown_report_rows,
     outlier_clause_deviations,
     outlier_prescriptions,
     output_units_homogeneous,
     raw_residual_plot_mislabeled,
+    report_combined_uncertainty_conflicts,
     report_outlier_method_conflicts,
     report_sentences,
     scoped_report_sentences,
@@ -3441,10 +3444,12 @@ for key in ("primary_unit", "u_c_unit", "u_a_unit"):
     if not same_scale:
         hard_failures.append(f"{key} mismatch: got {actual_unit!r}, expected {exp_primary_unit!r}")
 
+expected_indirect = []
 if PLAN.get("static_params"):
     if compute_res.get("static_params") != PLAN["static_params"]:
         hard_failures.append("Explicit static parameters differ from the verified plan")
-    if compute_res.get("indirect_results") != evaluate_explicit_pendulum_length(PLAN, expected_channels_full):
+    expected_indirect = evaluate_explicit_pendulum_length(PLAN, expected_channels_full)
+    if compute_res.get("indirect_results") != expected_indirect:
         hard_failures.append("Explicit pendulum indirect_results differ from independent SymPy recomputation")
 
 for key, expected in exp_summary.items():
@@ -3631,6 +3636,8 @@ checks = {
     "expected_primary_formatted": exp_summary["primary_value_formatted"],
     "expected_u_b": exp_u_b_summary,
     "expected_u_c_formatted": exp_summary["u_c_formatted"],
+    "verified_indirect_uncertainty": {item["symbol"]: {key: item[key] for key in ("u_b_status", "u_c_status", "u_c_formatted", "unit")}
+                                      for item in expected_indirect},
     "expected_indirect_scientific": (
         exp_indirect_results[0]["scientific_result"]["formatted_scientific"]
         if exp_indirect_results
@@ -3657,6 +3664,10 @@ def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False) -> str:
     if "exponential_arrhenius" not in models:
         diagnostics = diagnostics.split("\ndef arrhenius_comparison(", 1)[0]
     helpers = _SHARED_MATH_HELPERS
+    if audit and not plan.builtin_fast_path:
+        first_unused = "calibration_summary" if plan.experiment_type == "multi_sensor_thermometry" else "prepare_thermometry_rows"
+        helpers = helpers[:helpers.index(f"def {first_unused}(")] + helpers[helpers.index("def primary_uncertainty("):]
+        diagnostics = diagnostics[:diagnostics.index("def curvature_features(")] + diagnostics[diagnostics.index("def residual_sign_pattern("):]
     if not plan.indirect_formulas:
         helpers = helpers[:helpers.index("def format_scientific_with_uncertainty(")] + helpers[helpers.index("def _read_rows_with_delim("):]
     if audit and not models.intersection({"polynomial_deg2", "polynomial_deg3"}):
@@ -3736,6 +3747,15 @@ def build_analysis_plan_audit_script(
 ) -> str:
     """Build deterministic independent Docker verifier following AnalysisPlan per channel & per group."""
     template = _AUDIT_BODY
+    if not plan.builtin_fast_path:
+        start = template.index("if calibration := calibration_summary(")
+        end = template.index('if compute_res.get("missing_metadata_records")', start)
+        template = template[:start] + template[end:]
+        if plan.experiment_type != "multi_sensor_thermometry":
+            template = template.replace(
+                "rows, PLAN, exp_missing_metadata = prepare_calibration_rows(raw_rows, PLAN, INSTRUMENT_POLICY)",
+                "rows, exp_missing_metadata = raw_rows, []",
+            )
     if plan.dataset_bundle is None:
         start = template.index("# Independent verification of static & repeat bundle nodes")
         end = template.index("act_u_a =", start)
@@ -3755,6 +3775,7 @@ def build_analysis_plan_audit_script(
     )
     verification = "\n".join(inspect.getsource(helper) for helper in (
         report_sentences, affirmative_mentions, channel_mentions, scoped_report_sentences, raw_residual_plot_mislabeled,
+        markdown_report_rows, combined_uncertainty_records, report_combined_uncertainty_conflicts,
         verify_residual_and_ranking_claims, report_outlier_method_conflicts, heterogeneous_rmse_claims, outlier_prescriptions,
     ))
     return inspect.getsource(secrets) + _math_runtime_for(plan, audit=True) + verification + "\n" + body

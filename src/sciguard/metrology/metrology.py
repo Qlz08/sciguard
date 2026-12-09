@@ -70,7 +70,7 @@ def affirmative_mentions(pattern, sentence):
     negation = (
         r"并非|不是|未(?:使用|执行|采用|应用)|不(?:使用|执行|采用|应用|用于|应|能|可|宜|再|是)|"
         r"勿|避免|而非|替代|取代|区别于|不同于|偏离|非\s*$|非(?=\s*(?:双侧|标准化|Grubbs|格拉布斯))|"
-        r"\b(?:not|no|never|neither|rather\s+than|instead\s+of|replaces?|deviates?\s+from|"
+        r"\b(?:not|no|never|neither|rather\s+than|instead\s+of|replaces?|(?:clause[_ -])?deviat(?:es?|ion)\s+from|departing\s+from|"
         r"unlike|different\s+from|avoid|without)\b|\bnon\s*[-‑–]"
     )
     for match in re.finditer(pattern, sentence, re.IGNORECASE):
@@ -129,19 +129,48 @@ def cross_space_r2_claim(text):
     return any(any(affirmative_mentions(pattern, sentence)) for sentence in report_sentences(text))
 
 
+def markdown_report_rows(report):
+    """Yield each line with its Markdown table headers and cells when applicable."""
+    headers = ()
+    lines = report.splitlines()
+    for i, line in enumerate(lines):
+        cells = [re.sub(r"[`*$]", "", cell.strip()) for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+        if headers and len(cells) > 1:
+            if not all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+                yield line, headers, cells
+        elif len(cells) > 1 and i + 1 < len(lines) and re.fullmatch(r"\s*\|?\s*:?-+:?(?:\s*\|\s*:?-+:?)+\s*\|?\s*", lines[i + 1]):
+            headers = tuple(cells)
+        else:
+            headers = ()
+            yield line, (), []
+
+
 def report_outlier_method_conflicts(report, channels):
     names = {str(channel["channel_name"]): channel for channel in channels if channel.get("channel_name")}
     diagnostics = [name for name, channel in names.items()
                    if channel.get("outlier_method") not in {None, "two_sided_grubbs", "not_applicable"}]
     conflicts = set()
     unscoped = False
-    for sentence, owners in scoped_report_sentences(report, names):
-        for target in affirmative_mentions(r"\bgrubbs\b|格拉布斯", sentence):
-            clause = re.split(r"[,，|]", sentence[:target.start()])[-1] + re.split(r"[,，|]", sentence[target.start():])[0]
-            if re.search(r"\b(?:clause|rule)\s+(?:prescribes|requires)\b|条款(?:原)?规定(?:的方法)?(?:是|为)|repeat.group|重复(?:组|测量)",
-                         clause, re.IGNORECASE):
+    grubbs = r"(?<!\w)(?:two_sided_)?grubbs(?!\w)|格拉布斯"
+    filtered = []
+    for line, headers, cells in markdown_report_rows(report):
+        if cells and any(re.search(r"\bactual\b|实际(?:执行)?方法", header, re.IGNORECASE) and cell
+                         for header, cell in zip(headers, cells)):
+            cells = ["" if re.search(r"\b(?:prescribed|clause|original method)\b|规定方法|条款规定|原定方法|V3-CL-02",
+                                     header, re.IGNORECASE) else cell for header, cell in zip(headers, cells)] + cells[len(headers):]
+        filtered.append("| " + " | ".join(cells) + " |" if cells else line)
+    for sentence, owners in scoped_report_sentences("\n".join(filtered), names):
+        for target in affirmative_mentions(grubbs, sentence):
+            prefix = re.split(r"[,，|]", sentence[:target.start()])[-1]
+            suffix = re.split(r"[,，|]", sentence[target.end():])[0]
+            clause = prefix + target.group() + suffix
+            if re.search(r"(?:\bprescribed\s+(?:method\s*(?:(?:is|was)\s+|[:：]\s*)?)?(?:two.sided\s+)?|规定方法(?:为|是)?\s*[:：]?\s*|"
+                         r"条款(?:原)?规定(?:的方法)?(?:是|为)\s*)$", prefix, re.IGNORECASE) or re.search(
+                r"\b(?:clause|rule)\s+(?:prescribes|requires)\b|repeat.group|重复(?:组|测量)", clause, re.IGNORECASE,
+            ) or re.match(r"\s*(?:test\s+)?(?:(?:was|is)\s+(?:not\s+|replaced\s+by)|(?:检验)?\s*(?:未使用|未执行|被替代))",
+                          suffix, re.IGNORECASE):
                 continue
-            if owners and sentence.lstrip().startswith("|") or re.search(
+            if sentence.lstrip().startswith("|") or re.search(
                 r"two.sided|appl(?:ied|ies|y)|used?|performed|test|诊断|检验|采用|使用|逐次剔除", clause, re.IGNORECASE,
             ):
                 if owners:
@@ -910,6 +939,81 @@ def raw_residual_plot_mislabeled(report, has_standardized_plot):
     return False
 
 
+def combined_uncertainty_records(result):
+    """List output quantities with their own uncertainty records."""
+    primary = result.get("derived_primary") or {}
+    main = (result.get("primary_quantity"), primary.get("symbol"), primary.get("quantity"))
+    if result.get("primary_quantity") == "period":
+        main += ("T", "周期", "omega", "ω", "角频率")
+    yield "main", (*main, "primary", "main", "主量", "主拟合量"), result, False
+    channels = result.get("channel_results") or []
+    alphas = dict(result.get("derived_alpha") or {})
+    for ch in channels:
+        name = ch["channel_name"]
+        yield name, (name,), ch, False
+        if alpha := ch.get("derived_alpha"):
+            alphas[name] = alpha
+    for name, alpha in alphas.items():
+        yield f"{name} alpha", ("α", "alpha", "温度系数"), alpha, False
+    indirect = result.get("indirect_results") or []
+    for item in indirect:
+        generic = ("derived coefficient", "derived quantity") if len(indirect) == 1 else ()
+        yield item["symbol"], (item["symbol"], item.get("name"), *generic), item, False
+    for item in result.get("indirect_formula_results") or []:
+        yield item["target_symbol"], (item["target_symbol"], item.get("target_name")), item, True
+
+
+def report_combined_uncertainty_conflicts(report, result):
+    statuses = {}
+    for name, labels, record, propagated in combined_uncertainty_records(result):
+        unavailable = "not_evaluated" in (record.get("u_b_status"), record.get("u_c_status"))
+        if name == "main":
+            main_unavailable = unavailable
+        if propagated:
+            value = record.get("target_u_c_raw")
+        else:
+            value = record.get("u_c_raw", record.get("u_c")) if record.get("u_b") is not None else None
+        evaluated = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+        for alias in filter(None, labels):
+            statuses.setdefault(alias.casefold(), []).append(unavailable or not evaluated)
+
+    aliases = {alias for alias, flags in statuses.items() if alias and (len(alias) > 1 or alias not in {"t", "ω"})}
+    uc = r"(?:\bu_?\{?c\}?|合成(?:标准)?不确定度|combined (?:standard )?uncertainty)"
+    assigned = r"[+−-]?(?:\d|\.\d)|u_?\{?a\}?\b"
+    quantity_label = rf"{uc}(?:\s*\(([^)]+)\))?"
+    claim = rf"{quantity_label}\s*(?:(?:=|为|置为|[:：])\s*(?:{assigned})|已评估|\b(?:has been |was |is )evaluated\b)"
+    sections = {}
+
+    def check(qualifier, context):
+        owners = channel_mentions(qualifier, statuses) if qualifier else set()
+        if not owners:
+            owners = channel_mentions(context, aliases)
+        if not owners and sections:
+            owners = next(reversed(sections.values()))
+        return any(any(statuses[owner]) for owner in owners) if owners else main_unavailable
+
+    for line, headers, cells in markdown_report_rows(report):
+        if heading := re.match(r"^\s*(#{1,6})\s+", line):
+            level = len(heading[1])
+            sections = {depth: owners for depth, owners in sections.items() if depth < level}
+            if owners := channel_mentions(line, aliases):
+                sections[level] = owners
+        if cells:
+            owner = " ".join(cells[:2])
+            for header, cell in zip(headers, cells):
+                label = re.match(quantity_label, header, re.IGNORECASE)
+                if label and re.match(assigned, cell, re.IGNORECASE) and check(label[1], owner):
+                    return ["Report assigns an evaluated combined uncertainty with an unevaluated component."]
+            if len(cells) > 1 and re.match(uc, cells[0], re.IGNORECASE):
+                line = f"{cells[0]} = {cells[1]}"
+        for sentence in report_sentences(line):
+            for match in affirmative_mentions(claim, sentence):
+                context = re.split(r"\||\b(?:while|whereas|but)\b|但(?:是)?|而(?=主|派生)", sentence[:match.start()], flags=re.IGNORECASE)[-1]
+                if check(match[1], context):
+                    return ["Report assigns an evaluated combined uncertainty with an unevaluated component."]
+    return []
+
+
 def verify_residual_and_ranking_claims(report: str, result: dict, *, has_standardized_plot: bool | None = None) -> list[str]:
     """Check named report superlatives against the computed linear baselines."""
     failures = []
@@ -949,10 +1053,7 @@ def verify_residual_and_ranking_claims(report: str, result: dict, *, has_standar
         r"\bu_?\{?b\}?\s*(?:=|置为|为)\s*0(?:\.0+)?(?![\d.])", plain, re.IGNORECASE,
     ):
         failures.append("Report asserts zero Type B uncertainty; expected not evaluated (missing instrument ledger).")
-    if result.get("u_c_status") == "not_evaluated" and re.search(
-        r"\bu_?\{?c\}?\s*(?:=|置为|为)\s*(?:u_?\{?a\}?\b|[+-]?(?:\d|\.\d))", plain, re.IGNORECASE,
-    ):
-        failures.append("Report assigns an evaluated combined uncertainty with an unevaluated component.")
+    failures.extend(report_combined_uncertainty_conflicts(report, result))
     checks = [("r2", r2_claim), ("input_referred_loocv_rmse", input_claim)]
     checks.append(("input_referred_loocv_rmse" if heterogeneous else "r2", best_claim))
     if not heterogeneous:

@@ -772,6 +772,11 @@ class AuditorAgent(BaseAgent):
             "report_draft_excerpt": secrets.redact_secret_patterns(report_text)[:4000],
         }
         verified_checks = independent_verify.get("checks") or {}
+        if verified_checks.get("verified_indirect_uncertainty"):
+            llm_input["indirect_uncertainty_evidence_policy"] = (
+                "Use the independently recomputed uncertainty status for each indirect quantity. An explicit input "
+                "uncertainty can support an evaluated combined uncertainty for that quantity under data_only_no_ledger."
+            )
         if "verified_grubbs_exclusions" in verified_checks:
             exclusions = verified_checks["verified_grubbs_exclusions"]
             if exclusions:
@@ -785,7 +790,8 @@ class AuditorAgent(BaseAgent):
                 "Use the verified refit values. A true report_grubbs_disclosure_verified confirms that the full report "
                 "contains the exact exclusion disclosure, even if it is beyond the report excerpt. "
                 "The verified grubbs_retention entries explain why remaining significant residuals were retained. "
-                "A retained diagnostic is consistent with the verified refit."
+                "A retained diagnostic is consistent with the verified refit. A method named in the prescribed-method "
+                "column or a deviation statement identifies the rule requirement. Use the actual-method column for execution."
             )
         llm_resp, llm_rec = self.llm.chat_json(
             system_prompt=self.system_prompt(),
