@@ -140,6 +140,61 @@ class ReportAgent(BaseAgent):
     skill_filename = "report_agent.md"
 
     @staticmethod
+    def _render_linear_ranking(ranking: dict[str, Any]) -> str:
+        unit = ranking["input_unit"] or "dimensionless"
+        count = ranking["common_domain_count"]
+        interval = ranking["common_domain_range"]
+        domain = f"，范围 {interval[0]:.9g}–{interval[1]:.9g} {unit}" if interval else ""
+        lines = ["## 跨通道线性排名", "",
+                 f"按精确共有的 {count} 个输入点{domain}重新留一拟合并反算输入，按 `input_referred_loocv_rmse` 升序排列。"]
+        if not ranking["output_units_homogeneous"]:
+            lines.append(f"通道输出单位不同。比较统一使用输入单位 {unit}。")
+        ranked = ranking["ranked_channels"]
+        if len(ranked) >= 2:
+            lines.extend(["", f"| 排名 | 通道 | 输出单位 | 共同区间反算 LOOCV RMSE ({unit}) | 自身区间反算 LOOCV RMSE ({unit}) | 线性 R² |",
+                          "| --- | --- | --- | --- | --- | --- |"])
+            for rank, ch in enumerate(ranked, 1):
+                own = ch["own_domain_input_referred_loocv_rmse"]
+                own_text = f"{own:.9g}" if own is not None else "N/A"
+                lines.append(f"| {rank} | `{ch['channel']}` | {ch['output_unit']} | "
+                             f"{ch['common_domain_input_referred_loocv_rmse']:.9g} | {own_text} | {ch['linear_r2']:.9g} |")
+        else:
+            lines.append("达到共同区间反算条件的线性通道少于两条，无法进行跨通道排名。")
+        reasons = {"incomplete_input_coverage": "输入点覆盖不完整", "primary_model_is_not_linear": "主模型非线性",
+                   "invalid_linear_fit": "线性拟合无有效结果"}
+        for ch in ranking["excluded_incomplete_channels"]:
+            lines.append(f"- `{ch['channel']}` 单独说明（{ch['observed_input_count']} 个输入点）。"
+                         f"{reasons.get(ch['reason'], ch['reason'])}。")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _render_outlier_details(compute: dict[str, Any]) -> str:
+        lines = []
+        if deviations := compute.get("clause_deviation"):
+            lines = ["## 异常诊断条款偏离与追溯", "",
+                     "| Channel | Clause | Prescribed Method | Actual Method | Rationale |",
+                     "| --- | --- | --- | --- | --- |"]
+            for item in deviations:
+                lines.append(f"| `{item['channel_name']}` | {item['clause_id']} | `{item['prescribed_method']}` | "
+                             f"`{item['actual_method']}` | {item['rationale']} |")
+        records = {}
+        for record in [*(compute.get("grubbs_outliers") or []), *(compute.get("retained_suspect_outliers") or [])]:
+            if "observed_value" in record:
+                key = (record.get("channel_name"), record.get("group_label"), record.get("label"))
+                records[key] = record
+        if records:
+            lines.extend(["", "## 异常与待核查观测明细", "",
+                          "| Channel | Record ID | Observed Value | Predicted Value | Residual | Unit | Fit-space Residual | Status |",
+                          "| --- | --- | --- | --- | --- | --- | --- | --- |"])
+            for record in records.values():
+                fit_residual = record.get("fit_space_residual")
+                transformed = f"{fit_residual:+.9g} ({record['fit_space']})" if fit_residual is not None else "N/A"
+                status = "Excluded" if record.get("excluded") else "Retained"
+                lines.append(f"| `{record['channel_name']}` | `{record['label']}` | {record['observed_value']:.9g} | "
+                             f"{record['predicted_value']:.9g} | {record['residual']:+.9g} | {record['unit']} | {transformed} | {status} |")
+        return "\n".join(lines).strip()
+
+    @staticmethod
     def _format_r2_cell(primary_model: str, p_fit: dict[str, Any], y_unit: str) -> str:
         if primary_model == "piecewise_spline":
             return "分段保单调插值 (PCHIP)"
@@ -542,6 +597,8 @@ class ReportAgent(BaseAgent):
                         "MUST include ALL channels in channel_results, ALL u_a_entries rows "
                         f"({analysis_plan.expected_u_a_count} items) with exact primary_value_formatted / u_a_formatted, "
                         "Use each channel outlier_method_label and its actual threshold. Use same_scale_loocv_rmse for model comparisons, and keep raw_scale_r2 and fit_space_r2 distinct. "
+                        "For cross-channel rankings, use only cross_channel_linear_ranking and its input units. "
+                        "Use observed_value, predicted_value, and residual in separate columns. The verified appendix supplies ranking and clause deviation tables. "
                         "For R^2 > 0.9999 quote 1-R^2 scientific notation instead of R^2=1.0000; for piecewise_spline label as PCHIP."
                     ),
                 }
@@ -624,6 +681,13 @@ class ReportAgent(BaseAgent):
             if "fit_residuals.png" not in markdown_report:
                 markdown_report += "\n\n![拟合及原量纲残差图](fit_residuals.png)\n"
             markdown_report += self._build_verified_channel_ua_appendix(prompt_compute)
+
+        if (ranking := compute_data.get("cross_channel_linear_ranking")) and (
+            not ranking["output_units_homogeneous"] or ranking["ranked_channels"]
+        ):
+            markdown_report += "\n\n" + self._render_linear_ranking(ranking) + "\n"
+        if details := self._render_outlier_details(compute_data):
+            markdown_report += "\n\n" + details + "\n"
 
         has_bundle_nodes = bool(
             compute_data.get("static_param_results")
@@ -710,10 +774,11 @@ class ReportAgent(BaseAgent):
             for item in channel.get("sensitivity_comparison") or []:
                 with_point = item["with_point"]
                 without_point = item["without_point"]
+                parameter_unit = item.get("primary_param_unit", item.get("unit"))
                 markdown_report += (
                     f"\n- {name} 保留待核查点 `{item['record_id']}`。"
-                    f"含点主值与标准不确定度为 {with_point['primary_param']}、{with_point['u_a']} {item['unit']}。"
-                    f"去点对照为 {without_point['primary_param']}、{without_point['u_a']} {item['unit']}。"
+                    f"含点主值与标准不确定度为 {with_point['primary_param']}、{with_point['u_a']} {parameter_unit}。"
+                    f"去点对照为 {without_point['primary_param']}、{without_point['u_a']} {parameter_unit}。"
                 )
         if compute_data.get("u_b_status") == "not_evaluated" and not compute_data.get("channel_results"):
             markdown_report += "\n\n$u_B$ 为 not evaluated (missing instrument ledger)。"

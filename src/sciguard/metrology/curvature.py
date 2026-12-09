@@ -4,6 +4,38 @@ import math
 from itertools import pairwise
 
 
+def input_referred_loocv_fields(xs, ys, input_unit):
+    """Invert every deleted OLS fit in input units, using centered sufficient statistics."""
+    failure = {"input_referred_loocv_rmse": None, "input_unit": input_unit}
+    n = len(xs)
+    if n < 3 or len(set(xs)) < 2:
+        return {**failure, "input_referred_loocv_warning": "Insufficient distinct input data for leave-one-out fits."}
+    x_min, y_min = min(xs), min(ys)
+    x_span, y_span = max(xs) - x_min, max(ys) - y_min
+    resolution = 8 * math.ulp(max(map(abs, ys)))
+    if y_span <= resolution or not math.isfinite(x_span) or not math.isfinite(y_span):
+        return {**failure, "input_referred_loocv_warning": "Response is constant or unresolved at numerical precision."}
+    x = [(v - x_min) / x_span for v in xs]
+    y = [(v - y_min) / y_span for v in ys]
+    x_mean, y_mean = math.fsum(x) / n, math.fsum(y) / n
+    dx, dy = [v - x_mean for v in x], [v - y_mean for v in y]
+    xx, xy = math.fsum(v * v for v in dx), math.fsum(a * b for a, b in zip(dx, dy))
+    correction = n / (n - 1)
+    errors = []
+    for a, b in zip(dx, dy):
+        variance = xx - correction * a * a
+        if variance <= 1e-13 * xx:
+            return {**failure, "input_referred_loocv_warning": "A leave-one-out fit has unresolved input variance."}
+        slope = (xy - correction * a * b) / variance
+        if abs(slope) <= resolution / y_span:
+            return {**failure, "input_referred_loocv_warning": "A leave-one-out slope is too close to zero to invert."}
+        errors.append(correction * (b / slope - a) * x_span)
+    rmse = math.hypot(*errors) / math.sqrt(n)
+    if not math.isfinite(rmse):
+        return {**failure, "input_referred_loocv_warning": "Inverted leave-one-out errors exceed numerical range."}
+    return {"input_referred_loocv_rmse": rmse, "input_unit": input_unit}
+
+
 def polynomial_press(xs, ys, degree, *, log_response=False):
     """Return original-response PRESS RMSE and residuals in the fitted space."""
     n = len(xs)

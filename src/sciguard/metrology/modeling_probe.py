@@ -18,7 +18,7 @@ from ..kernel.gateway import ToolGateway
 from ..kernel.schemas import FormatValidationError, Lease, Role, SopStep, TabularFormatProfile
 from ..kernel.state_machine import TaskStateMachine
 from .bundle_tools import VALID_MISSING_PLACEHOLDERS, detect_hysteresis_pairs, validate_numeric_column_values
-from .curvature import arrhenius_comparison, curvature_features
+from .curvature import arrhenius_comparison, curvature_features, input_referred_loocv_fields
 from .metrology import convert_unit_scale, normalize_unit_to_si, temperature_scale
 
 DEFAULT_MISSING_TOKENS: set[str] = {
@@ -764,6 +764,7 @@ def _probe_dataset_modeling_features_impl(
                 "monotonicity": mono,
                 "linear_r2": lin_r2,
                 **curvature_features(paired_x, paired_y, lin_r2),
+                **input_referred_loocv_fields(paired_x, paired_y, x_unit_literal),
                 "poly2_r2": poly2_r2,
                 "poly3_r2": poly3_r2,
                 "arrhenius_log_r2": arrhenius_r2,

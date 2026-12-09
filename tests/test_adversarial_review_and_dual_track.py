@@ -411,3 +411,81 @@ def test_deterministic_review_enforces_metrology_axioms(tmp_path, capsys, case, 
     assert _digests(delivery) == before
     if case != "plot":
         assert review.artifact_digests["standardized_residuals.png"] == before["standardized_residuals.png"]
+
+
+@pytest.mark.parametrize(("prose", "expected"), [
+    (("### Precise\n采用学生化残差而非双侧 Grubbs（偏离 V3-CL-02）。\n"
+      "`fit_residuals.png` 为原始残差，**非**标准化残差。\n"), set()),
+    (("Precise uses studentized residuals rather than a two-sided Grubbs test. "
+      "`fit_residuals.png` shows non-standardized residuals and `standardized_residuals.png` shows standardized residuals."), set()),
+    ("### Precise\n本通道采用双侧 Grubbs 检验剔除离群点。\n", {"OUTLIER_METHOD_MISMATCH"}),
+    ("### Precise\n未采用 Grubbs；实际采用双侧 Grubbs 检验。\n", {"OUTLIER_METHOD_MISMATCH"}),
+    ("拟合图 `fit_residuals.png` 展示标准化残差。", {"REPORT_RESIDUAL_SPACE"}),
+    ("`fit_residuals.png` 为原始残差，非标准化残差；`fit_residuals.png` 含标准化残差。", {"REPORT_RESIDUAL_SPACE"}),
+])
+def test_review_filters_negation_within_each_clause(tmp_path, prose, expected):
+    output = _delivery(tmp_path)
+    path = output / "compute_result.json"
+    result = json.loads(path.read_text(encoding="utf-8"))
+    result["channel_results"][0]["outlier_method"] = "externally_studentized_residual_bonferroni"
+    _json(path, result)
+    (output / "report_draft.md").write_text(prose, encoding="utf-8")
+    review = reviewer.review_artifacts(output, deterministic_only=True)
+    assert {finding.rule_id for finding in review.findings} == expected
+    if not expected:
+        assert review.verdict == "ACCEPT"
+
+
+@pytest.mark.parametrize("source", ["rationale", "result", "heading", "table", "shared_notes", "shared_sentence", "chinese_enumeration"])
+def test_review_binds_cross_space_comparison_to_ntc_only(tmp_path, source):
+    output = _delivery(tmp_path)
+    names = ["RTD/kΩ", "PTC/Ω", "PN结/V", "NTC/kΩ", "LM35/mV", "AD590/V", "热电偶/mV", "热电堆/mV"]
+    path = output / "compute_result.json"
+    result = json.loads(path.read_text(encoding="utf-8"))
+    result["channel_results"] = [{"channel_name": name, "primary_model": "exponential_arrhenius"} for name in names]
+    plan = {"channel_plans": [{"channel_name": name} for name in names]}
+    statement = "对数 $R^2$ 0.999 高于原始 $R^2$ 0.91"
+    prose = "![Raw residuals](fit_residuals.png)"
+    if source == "rationale":
+        plan["channel_plans"][3]["rationale"] = statement
+    elif source == "result":
+        result["channel_results"][3]["comparison"] = statement
+    elif source == "heading":
+        prose += f"\n### NTC/kΩ\n{statement}。\n### RTD/kΩ\n有效读数完整。"
+    elif source == "table":
+        prose += f"\n| Channel | Comparison |\n| --- | --- |\n| NTC/kΩ | {statement} |\n| LM35/mV | 两个拟合已记录 |"
+    elif source == "shared_notes":
+        plan["planner_notes"] = f"RTD/kΩ 保留全温区。NTC/kΩ {statement}。AD590/V 单独复核。"
+    elif source == "chinese_enumeration":
+        prose += f"\nRTD/kΩ（保留）、NTC/kΩ（指数模型，{statement}）、LM35/mV（单独复核）。"
+    else:
+        prose += f"\nRTD/kΩ（保留），NTC/kΩ（指数模型，{statement}），AD590/V（单独复核）。"
+    _json(path, result)
+    _json(output / "analysis_plan.json", {"plan": plan})
+    (output / "report_draft.md").write_text(prose, encoding="utf-8")
+    review = reviewer.review_artifacts(output, deterministic_only=True)
+    [finding] = [finding for finding in review.findings if finding.rule_id == "CROSS_SPACE_R2_COMPARISON"]
+    assert finding.evidence.startswith("NTC/kΩ:")
+
+
+def test_review_blocks_heterogeneous_output_rmse_and_missing_deviation_and_mislabeled_table(tmp_path):
+    output = _delivery(tmp_path)
+    result_path = output / "compute_result.json"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    first, second = result["channel_results"]
+    first.update(y_unit_literal="V", outlier_method="externally_studentized_residual_bonferroni")
+    second["y_unit_literal"] = "mV"
+    result["grubbs_outliers"] = [{"channel_name": "Precise", "label": "REC-0002", "observed_value": 2,
+                                  "predicted_value": 2.018451, "residual": -0.018451, "unit": "V"}]
+    _json(result_path, result)
+    _json(output / "rule_bundle.json", {"clauses": [{"clause_id": "V3-CL-02", "rule_summary": "Two-sided Grubbs test"}]})
+    prose = ("Precise is the best linear channel because it has the lowest output LOOCV RMSE.\n\n"
+             "| Channel | Record ID | Value |\n| --- | --- | --- |\n| Precise | REC-0002 | -0.018451 V |\n")
+    (output / "report_draft.md").write_text(prose, encoding="utf-8")
+    review = reviewer.review_artifacts(output, deterministic_only=True)
+    assert {(f.rule_id, f.track, f.risk_tier) for f in review.findings} == {
+        ("HETEROGENEOUS_UNIT_RMSE_COMPARISON", "code", "tier2"),
+        ("HETEROGENEOUS_UNIT_RMSE_COMPARISON", "skill", "none"),
+        ("UNDOCUMENTED_CLAUSE_DEVIATION", "code", "tier2"),
+        ("OUTLIER_RESIDUAL_MISLABELED_AS_VALUE", "skill", "none"),
+    }

@@ -4,10 +4,12 @@ import csv
 import json
 import math
 from pathlib import Path
+from statistics import linear_regression
 from unittest.mock import Mock
 
 import pytest
 
+from sciguard.agents.report_agent import ReportAgent
 from sciguard.discovery import DiscoveryPipeline, DiscoveryQuery, LocalDirectorySource
 from sciguard.kernel.engine import SciGuardEngine
 from sciguard.kernel.llm_client import LLMCallRecord
@@ -25,8 +27,9 @@ from sciguard.metrology.analysis_plan_runtime import (
     build_analysis_plan_audit_script,
     build_analysis_plan_compute_script,
 )
+from sciguard.metrology.curvature import input_referred_loocv_fields
 from sciguard.metrology.modeling_probe import probe_dataset_modeling_features
-from sciguard.metrology.replay import verify_clean_room_replay
+from sciguard.metrology.replay import export_replay_input, verify_clean_room_replay
 from sciguard.tools.format_tools import execute_format_mapping
 
 POLICY = "data_only_no_ledger"
@@ -400,8 +403,6 @@ def test_strict_instrument_ledger_produces_combined_uncertainty(tmp_path):
 
 
 def test_smoothing_errors_and_dual_residual_figures_survive_replay(tmp_path):
-    from sciguard.metrology.replay import export_replay_input
-
     rows = [(t, r) for t, r in enumerate((0, 2, 4, 6, 50, 100, 170))]
     dataset = _csv(tmp_path / "breakpoint.csv", ["x", "PTC"], rows)
     plan = _plan("x", "s", [("PTC", "Ω", len(rows), "piecewise_spline")])
@@ -436,3 +437,118 @@ def test_smoothing_errors_and_dual_residual_figures_survive_replay(tmp_path):
     (output / "compute_result.json").write_text(json.dumps(result), encoding="utf-8")
     with pytest.raises(ValueError, match="local error summaries differ"):
         verify_clean_room_replay(output, sandbox)
+
+
+def _explicit_inverse_cv(pairs):
+    errors = []
+    for index, (x, y) in enumerate(pairs):
+        slope, intercept = linear_regression(*zip(*(pairs[:index] + pairs[index + 1:])))
+        errors.append(((y - intercept) / slope - x) ** 2)
+    return math.sqrt(math.fsum(errors) / len(errors))
+
+
+def test_cross_unit_inverse_loocv_matches_host_probe_and_clean_room(tmp_path):
+    names = ["RTD/kΩ", "热电偶/mV", "AD590/V", "LM35/mV"]
+    rows = [(x, 1 + 0.004 * x + 0.0002 * math.sin(x), 4 * x + math.sin(x),
+             2.7 + 0.01 * x + 0.004 * math.sin(x), "" if i in {3, 9} else 10 * x + math.cos(x))
+            for i, x in enumerate(range(10, 91, 5))]
+    dataset = _csv(tmp_path / "temperature.csv", ["T/℃", *names], rows)
+    plan = _plan("T/℃", "℃", [(name, name.partition("/")[2], size, "linear")
+                               for name, size in zip(names, (17, 17, 17, 15))])
+    output = tmp_path / "delivery"
+    output.mkdir()
+    export_replay_input(output, dataset, "T/℃")
+    args = "normalized_dataset.csv", plan, "3.0", POLICY
+    code = build_analysis_plan_compute_script(*args)
+    (output / "compute_script.py").write_text(code, encoding="utf-8")
+    sandbox = DockerSandbox()
+    result = _run(sandbox, output / args[0], output, code)
+    rank = result["cross_channel_linear_ranking"]
+    assert rank["output_units_homogeneous"] is False
+    assert rank["ranking_metric"] == "input_referred_loocv_rmse"
+    assert rank["input_unit"] == "℃" and rank["common_domain_count"] == 17
+    assert rank["common_domain_range"] == [10, 90]
+    assert [(row["channel"], row["observed_input_count"]) for row in rank["excluded_incomplete_channels"]] == [(names[3], 15)]
+    assert [row["channel"] for row in rank["ranked_channels"]] == names[:3]
+
+    engine = SciGuardEngine(extra_read_roots=[tmp_path], prepare_only=True)
+    probe = probe_dataset_modeling_features(engine.gateway, Role.L1_ORCHESTRATOR, dataset)["channels"]
+    expected = {name: _explicit_inverse_cv([(row[0], row[i]) for row in rows if row[i] != ""])
+                for i, name in enumerate(names, 1)}
+    for runtime, host in zip(result["channel_results"], probe):
+        name = runtime["channel_name"]
+        assert runtime["input_unit"] == host["input_unit"] == "℃"
+        assert runtime["input_referred_loocv_rmse"] == host["input_referred_loocv_rmse"] == pytest.approx(expected[name], abs=1e-12)
+    for record in rank["ranked_channels"]:
+        assert record["common_domain_input_referred_loocv_rmse"] == pytest.approx(expected[record["channel"]], abs=1e-12)
+    replay = verify_clean_room_replay(output, sandbox)
+    for channel in result["channel_results"]:
+        assert replay["primary_values"][f"input_referred_loocv_rmse:{channel['channel_name']}"] == channel["input_referred_loocv_rmse"]
+
+    prefix = f"Mode: Generic Physics (Statistical & Integrity Audit)\n{POLICY} [V3-CL-05]\n![Raw](fit_residuals.png)\n"
+    draft = output / "report_draft.md"
+    ranking_text = ReportAgent._render_linear_ranking(rank)
+    assert "17 个输入点" in ranking_text and "10–90 ℃" in ranking_text
+    draft.write_text(prefix + ranking_text, encoding="utf-8")
+    audit = build_analysis_plan_audit_script(*args)
+    assert _run(sandbox, output / args[0], output, audit, audit=True)["hard_failures"] == []
+    draft.write_text(prefix + ranking_text + "\n热电偶/mV 为最佳线性通道（输出 LOOCV RMSE 最低）。", encoding="utf-8")
+    hard = _run(sandbox, output / args[0], output, audit, audit=True)["hard_failures"]
+    assert any("heterogeneous output units" in failure for failure in hard)
+    assert any("input-referred LOOCV RMSE ranking mismatch" in failure for failure in hard)
+    rank["ranked_channels"][0]["common_domain_input_referred_loocv_rmse"] += 1
+    (output / "compute_result.json").write_text(json.dumps(result), encoding="utf-8")
+    with pytest.raises(ValueError, match="cross_channel_linear_ranking differs"):
+        verify_clean_room_replay(output, sandbox)
+
+
+def test_inverse_loocv_guards_a_zero_fold_slope_and_is_invariant_under_rescaling():
+    invalid = input_referred_loocv_fields([0, 1, 2, 3], [2, 2, 2, 6], "℃")
+    assert invalid["input_referred_loocv_rmse"] is None and "slope" in invalid["input_referred_loocv_warning"]
+    x = [0, 1, 3, 8, 9]
+    y = [0.149, 0.137, 0.115, 0.067, 0.061]
+    original = input_referred_loocv_fields(x, y, "℃")["input_referred_loocv_rmse"]
+    scaled = input_referred_loocv_fields(x, [1000 * v for v in y], "℃")["input_referred_loocv_rmse"]
+    assert original == pytest.approx(scaled, abs=1e-12)
+    assert original == pytest.approx(_explicit_inverse_cv(list(zip(x, y))), abs=1e-12)
+
+
+def test_outlier_clause_deviation_and_observed_residual_fields(tmp_path):
+    names = ["AD590/V", "PTC/Ω", "NTC/kΩ"]
+    rows = [(x, 2.613 if x == 0 else 2.638 + 0.009 * x + 0.0001 * math.sin(x),
+             1 + x + max(0, x - 5) ** 3, math.exp(0.04 * x) * (0.2 if x == 0 else 1), f"REC-{x + 1:02d}")
+            for x in range(17)]
+    dataset = _csv(tmp_path / "outlier.csv", ["T", *names, "record_id"], rows)
+    plan = _plan("T", "℃", list(zip(names, ("V", "Ω", "kΩ"), (17, 17, 17),
+                                         ("linear", "piecewise_spline", "exponential_decay_growth"))))
+    rule = {"clauses": [{"clause_id": "V3-CL-02", "rule_summary": "必须使用双侧格拉布斯检验"}]}
+    args = dataset.name, plan, "3.0", POLICY
+    sandbox = DockerSandbox()
+    output = tmp_path / "out"
+    result = _run(sandbox, dataset, output, build_analysis_plan_compute_script(*args, rule_bundle=rule))
+    (output / "rule_bundle.json").write_text(json.dumps(rule), encoding="utf-8")
+    ad590, ptc, ntc = result["channel_results"]
+    for channel, method in ((ad590, "externally_studentized_residual_bonferroni"), (ptc, "local_smoothing_screen"),
+                            (ntc, "externally_studentized_residual_bonferroni")):
+        [record] = channel["clause_deviation"]
+        assert {"channel_name": channel["channel_name"], **record} in result["clause_deviation"]
+        assert record["clause_id"] == "V3-CL-02" and record["prescribed_method"] == "two_sided_grubbs"
+        assert record["actual_method"] == method and record["deviation_status"] == "documented_deviation" and record["rationale"]
+    [observed] = ad590["grubbs_check"]["outliers"]
+    [retained] = ad590["retained_suspect_outliers"]
+    [sensitivity] = ad590["sensitivity_comparison"]
+    for record in (observed, retained, sensitivity):
+        assert record["unit"] == "V" and record["observed_value"] == 2.613 and "value" not in record
+        assert record["residual"] < 0
+        assert record["residual"] == pytest.approx(2.613 - record["predicted_value"])
+    [transformed] = ntc["grubbs_check"]["outliers"]
+    assert transformed["fit_space"] == "ln(y)" and transformed["fit_space_residual"] < 0
+    assert transformed["fit_space_residual"] != transformed["residual"]
+    appendix = ReportAgent._render_outlier_details(result)
+    assert "| Prescribed Method | Actual Method | Rationale |" in appendix
+    assert "| Observed Value | Predicted Value | Residual | Unit |" in appendix
+    assert f"| `AD590/V` | `REC-01` | 2.613 | {observed['predicted_value']:.9g} | {observed['residual']:+.9g} | V |" in appendix
+    prefix = f"Mode: Generic Physics (Statistical & Integrity Audit)\n{POLICY} [V3-CL-05]\n![Raw](fit_residuals.png)\n"
+    (output / "report_draft.md").write_text(prefix + appendix, encoding="utf-8")
+    audit = build_analysis_plan_audit_script(*args)
+    assert _run(sandbox, dataset, output, audit, audit=True)["hard_failures"] == []

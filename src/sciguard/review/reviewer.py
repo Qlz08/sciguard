@@ -15,7 +15,7 @@ from ..kernel.sandbox import DockerSandbox
 from ..kernel.schemas import SandboxUnavailableError
 from ..kernel.secrets import redact_secret_patterns
 from ..metrology.replay import verify_clean_room_replay
-from .checks import DATASET, MAPPING, REPLAY, RESULT, SCRIPT, add_finding, deterministic_checks
+from .checks import DATASET, MAPPING, REPLAY, RESULT, RULE_BUNDLE, SCRIPT, add_finding, deterministic_checks
 from .io import checked_output_path, read_public_file, unlinked_path
 from .schemas import PUBLIC_ARTIFACTS, Finding, ReviewReport, aggregate_track, aggregate_verdict
 
@@ -105,7 +105,7 @@ def _check_replay(payloads: dict[str, bytes], findings: list[Finding], sandbox: 
         with TemporaryDirectory(prefix="sciguard_review_") as temp:
             snapshot = Path(temp)
             for name, content in payloads.items():
-                if not name.endswith(".png"):
+                if not name.endswith(".png") and name != RULE_BUNDLE:
                     (snapshot / name).write_bytes(content)
             verify_clean_room_replay(snapshot, sandbox if sandbox is not None else DockerSandbox(settings=Settings()))
     except (OSError, ValueError, TypeError, KeyError, SyntaxError, SandboxUnavailableError, SubprocessError) as exc:

@@ -762,6 +762,7 @@ class AuditorAgent(BaseAgent):
                     "channel_models": {c.channel_name: c.primary_model for c in analysis_plan.channel_plans},
                     "comparison_metric": "same_scale_loocv_rmse",
                     "comparison_scale": "original observed response; fit-space R² is diagnostic only",
+                    "cross_channel_metric": "input_referred_loocv_rmse on the exact shared inputs",
                 }
                 if (analysis_plan is not None and not analysis_plan.builtin_fast_path)
                 else None

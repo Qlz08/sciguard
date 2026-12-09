@@ -15,7 +15,12 @@ from ..kernel.secrets import redact_secret_patterns
 from ..metrology.curvature import arrhenius_comparison, curvature_features
 from ..metrology.metrology import (
     cross_space_r2_claim,
+    heterogeneous_rmse_claims,
+    outlier_clause_deviations,
+    outlier_prescriptions,
+    output_units_homogeneous,
     report_outlier_method_conflicts,
+    scoped_report_sentences,
     temperature_scale,
     verify_residual_and_ranking_claims,
 )
@@ -27,6 +32,7 @@ PLAN = "analysis_plan.json"
 DATASET = "normalized_dataset.csv"
 MAPPING = "row_mapping.json"
 SCRIPT = "compute_script.py"
+RULE_BUNDLE = "rule_bundle.json"
 RUNTIME = "src/sciguard/metrology/analysis_plan_runtime.py"
 REPLAY = "src/sciguard/metrology/replay.py"
 _TRANSFORMED = {"exponential_arrhenius", "exponential_decay_growth", "power_law"}
@@ -312,13 +318,18 @@ def _append_axiom_checks(payloads, result, plan, channels, rows, report, finding
     planner = plan.get("plan") or plan
     plan_channels = {c["channel_name"]: c for c in planner.get("channel_plans") or []
                      if isinstance(c, dict) and c.get("channel_name")}
+    names = {ch["channel_name"] for ch in channels}
+    scoped_claims = {}
+    for text, source in ((planner.get("planner_notes") or "", PLAN), (report, REPORT)):
+        for sentence, owners in scoped_report_sentences(str(text), names):
+            if cross_space_r2_claim(sentence):
+                for owner in owners:
+                    scoped_claims.setdefault(owner, set()).add(source)
     for ch in channels:
         name = ch["channel_name"]
         fit = ch.get("primary_fit") or {}
-        rationale = str(plan_channels.get(name, {}).get("rationale") or "")
-        if name.casefold() in str(planner.get("planner_notes", "")).casefold():
-            rationale += "\n" + str(planner["planner_notes"])
-        comparisons = ch.get("model_comparison") or (plan.get("model_comparisons") or {}).get(name, {}).get("model_comparison", {})
+        plan_comparison = (plan.get("model_comparisons") or {}).get(name) or {}
+        comparisons = ch.get("model_comparison") or plan_comparison.get("model_comparison", {})
         has_cv = isinstance(comparisons, dict) and sum(
             isinstance(candidate, dict) and _number(candidate.get("same_scale_loocv_rmse")) is not None
             for candidate in comparisons.values()
@@ -326,10 +337,16 @@ def _append_axiom_checks(payloads, result, plan, channels, rows, report, finding
         legacy_pair = ch.get("primary_model") in _TRANSFORMED and (
             _number(fit.get("r2_log")) is not None and _number((ch.get("comparison_fit") or {}).get("r2")) is not None
         )
-        if cross_space_r2_claim(rationale) or (legacy_pair and not has_cv):
+        evidence = scoped_claims.get(name, set())
+        for record, source in ((plan_channels.get(name, {}), PLAN), (plan_comparison, PLAN), (ch, RESULT)):
+            if any(cross_space_r2_claim(str(record.get(field) or "")) for field in ("rationale", "comparison", "model_comparison")):
+                evidence.add(source)
+        if legacy_pair and not has_cv:
+            evidence.add(RESULT)
+        if evidence:
             add_finding(findings, "CROSS_SPACE_R2_COMPARISON", "model_comparison",
                         f"{name}: transformed and original-scale R² are used without a valid same-scale comparison.",
-                        [PLAN, RESULT], [RUNTIME], "Compare original-response LOOCV on identical valid observations.")
+                        sorted(evidence), [RUNTIME], "Compare original-response LOOCV on identical valid observations.")
 
         if ch.get("primary_model") == "exponential_arrhenius":
             pairs = [(x, y) for row in rows if (x := _number(row.get(result.get("x_column", "")))) is not None
@@ -362,6 +379,102 @@ def _append_axiom_checks(payloads, result, plan, channels, rows, report, finding
                         [RESULT, REPORT], [RUNTIME, REPORT_AGENT], "Publish the smoothing method and worst local errors.")
 
 
+def _append_cross_channel_ranking_checks(result, channels, report, findings):
+    linear = [ch for ch in channels if ch.get("primary_model") == "linear"]
+    if output_units_homogeneous(linear):
+        return
+    rule = "HETEROGENEOUS_UNIT_RMSE_COMPARISON"
+    action = "Use common-domain input-referred LOOCV RMSE and disclose input units and coverage."
+    ranking = result.get("cross_channel_linear_ranking")
+    if (not isinstance(ranking, dict) or ranking.get("ranking_metric") != "input_referred_loocv_rmse"
+            or ranking.get("output_units_homogeneous") is not False
+            or not {"input_unit", "common_domain_count", "common_domain_range", "ranked_channels",
+                    "excluded_incomplete_channels"}.issubset(ranking)):
+        add_finding(findings, rule, "model_comparison", "Linear channels have heterogeneous units and lack a common-domain input ranking.",
+                    [RESULT], [RUNTIME], action)
+    for conflict in heterogeneous_rmse_claims(report, channels):
+        add_finding(findings, rule, "scientific_narrative", conflict, [RESULT, REPORT], [REPORT_AGENT], action, track="skill")
+
+
+def _append_clause_checks(bundle, result, channels, findings):
+    prescriptions = outlier_prescriptions(bundle)
+    summary = result.get("clause_deviation") or []
+
+    def documented(records, expected):
+        return any(isinstance(item, dict) and all(item.get(key) == expected[key] for key in (
+            "clause_id", "prescribed_method", "actual_method", "deviation_status",
+        )) and str(item.get("rationale") or "").strip() for item in records)
+
+    for channel in channels:
+        name = channel["channel_name"]
+        for expected in outlier_clause_deviations(prescriptions, channel.get("outlier_method"), None):
+            if (documented(channel.get("clause_deviation") or [], expected)
+                    and documented([item for item in summary if isinstance(item, dict) and item.get("channel_name") == name], expected)):
+                continue
+            add_finding(findings, "UNDOCUMENTED_CLAUSE_DEVIATION", "outlier_diagnostics",
+                        f"{name}: {expected['clause_id']} prescribes {expected['prescribed_method']}, "
+                        f"but the executed {expected['actual_method']} lacks a documented rationale.",
+                        [RULE_BUNDLE, RESULT], [RUNTIME], "Record the prescribed and actual methods and the metrological rationale.")
+
+
+def _append_outlier_value_checks(result, channels, rows, report, findings):
+    rule = "OUTLIER_RESIDUAL_MISLABELED_AS_VALUE"
+    action = "Publish Observed Value and Residual separately using the original response unit."
+    by_id = {row.get("record_id"): row for row in rows}
+    evidence = {}
+    bad_records = set()
+    sources = [*channels, result]
+    for source in sources:
+        check = source.get("grubbs_check") or {}
+        records = [*(check.get("outliers") or []), *(source.get("grubbs_outliers") or []),
+                   *(source.get("retained_suspect_outliers") or []), *(source.get("sensitivity_comparison") or [])]
+        for record in records:
+            name = record.get("channel_name") or source.get("channel_name")
+            label = record.get("label") or record.get("record_id")
+            if not name or not label:
+                continue
+            observed = _number(record.get("observed_value"))
+            measured = _number(by_id.get(label, {}).get(name))
+            predicted = _number(record.get("predicted_value"))
+            residual = _number(record.get("residual"))
+            expected = measured if measured is not None else (predicted + residual if predicted is not None and residual is not None else observed)
+            if residual is None or expected is None or math.isclose(residual, expected, abs_tol=1e-12):
+                continue
+            evidence[name, label] = expected, residual
+            if any(value is not None and math.isclose(value, residual, abs_tol=1e-12)
+                   for value in (observed, _number(record.get("value")))):
+                bad_records.add((name, label))
+    for name, label in sorted(bad_records):
+        add_finding(findings, rule, "outlier_diagnostics", f"{name} / {label}: compute result labels a residual as the observed value.",
+                    [RESULT], [RUNTIME], action)
+    header = None
+    bad_rows = set()
+    for line in report.splitlines():
+        if not line.lstrip().startswith("|"):
+            header = None
+            continue
+        cells = [re.sub(r"[`*]", "", cell.strip()) for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+        if header is None:
+            header = [i for i, cell in enumerate(cells) if re.fullmatch(
+                r"(?i)(?:observed[ _]+value|value|实测值|观测值)(?:\s*\([^)]*\))?", cell,
+            )]
+            continue
+        for (name, label), (expected, residual) in evidence.items():
+            if label not in cells or (name not in cells and sum(other == label for _, other in evidence) != 1):
+                continue
+            for i in header:
+                numeral = re.match(r"[+−-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", cells[i]) if i < len(cells) else None
+                if numeral:
+                    literal = numeral[0].replace("−", "-")
+                    mantissa, _, exponent = literal.lower().partition("e")
+                    places = len(mantissa.partition(".")[2]) - int(exponent or 0)
+                    if round(residual, places) == float(literal) and round(expected, places) != float(literal):
+                        bad_rows.add((name, label))
+    for name, label in sorted(bad_rows):
+        add_finding(findings, rule, "scientific_narrative", f"{name} / {label}: report puts the fitted residual in the observation column.",
+                    [RESULT, REPORT], [REPORT_AGENT], action, track="skill")
+
+
 def deterministic_checks(payloads: dict[str, bytes], digests: dict[str, str]) -> tuple[list[Finding], dict]:
     findings: list[Finding] = []
     result = _object(payloads, RESULT, findings)
@@ -375,4 +488,7 @@ def deterministic_checks(payloads: dict[str, bytes], digests: dict[str, str]) ->
     _append_alpha_checks(result, channels, findings)
     _append_report_checks(report, result, plan, channels, rows, findings)
     _append_axiom_checks(payloads, result, plan, channels, rows, report, findings)
+    _append_cross_channel_ranking_checks(result, channels, report, findings)
+    _append_clause_checks(_object(payloads, RULE_BUNDLE, findings), result, channels, findings)
+    _append_outlier_value_checks(result, channels, rows, report, findings)
     return findings, {"result": result, "report": report, "columns": list(rows[0]) if rows else [], "row_count": len(rows)}

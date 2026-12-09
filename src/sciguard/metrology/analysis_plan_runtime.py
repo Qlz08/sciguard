@@ -19,11 +19,19 @@ from ._spectrum_runtime import SPECTRUM_RUNTIME
 from .metrology import (
     _divide_units,
     _group_unit,
+    affirmative_mentions,
+    channel_mentions,
     combined_uncertainty_fields,
     derive_parameter_unit,
     derive_rtd_alpha,
+    heterogeneous_rmse_claims,
     local_prediction_errors,
+    outlier_clause_deviations,
+    outlier_prescriptions,
+    output_units_homogeneous,
     report_outlier_method_conflicts,
+    report_sentences,
+    scoped_report_sentences,
     temperature_scale,
     verify_residual_and_ranking_claims,
 )
@@ -547,7 +555,7 @@ def _r2_and_res_std(y_true, y_pred, n_params):
     res_std = math.sqrt(max(0.0, ss_res) / dof)
     return r2, res_std
 
-def grubbs_test_1d(values, alpha=0.05, labels=None):
+def grubbs_test_1d(values, alpha=0.05, labels=None, unit=""):
     arr = np.asarray(values, dtype=float)
     n = len(arr)
     lbls = list(labels) if labels is not None else [f"idx_{i}" for i in range(n)]
@@ -586,7 +594,10 @@ def grubbs_test_1d(values, alpha=0.05, labels=None):
     if g_stat > g_crit:
         outliers.append({
             "label": str(lbls[max_idx]),
-            "value": float(arr[max_idx]),
+            "observed_value": float(arr[max_idx]),
+            "predicted_value": mean_v,
+            "residual": float(arr[max_idx] - mean_v),
+            "unit": unit or "dimensionless",
             "G": round(g_stat, 6),
             "G_crit": round(g_crit, 6),
         })
@@ -1158,7 +1169,7 @@ def _regression_removal_limit(model, count):
     return min(maximum, max(1, count // 100))
 
 
-def _regression_diagnostic(fit, x, y, labels, *, include_scores=False):
+def _regression_diagnostic(fit, x, y, labels, *, include_scores=False, unit=""):
     model = fit["model"]
     transformed = model in {"exponential_arrhenius", "exponential_decay_growth", "power_law"}
     check = {
@@ -1271,17 +1282,22 @@ def _regression_diagnostic(fit, x, y, labels, *, include_scores=False):
     positions = np.flatnonzero(mask)
     ranked = sorted(np.flatnonzero(statistic > threshold), key=lambda j: (-statistic[j], int(positions[j])))
     check["G"] = float(np.max(statistic))
-    check["outliers"] = [
-        {"label": labels[positions[j]], "value": float(residual[j]), "residual": float(residual[j]),
-         "G": float(statistic[j]), "G_crit": threshold, "leverage": float(leverage[j]),
-         "studentized_residual": float(math.copysign(statistic[j], residual[j])),
-         "group_label": "all_points", "n": n}
-        for j in ranked
-    ]
+    if ranked:
+        predicted = evaluate_curve(fit, x[mask])
+        for j in ranked:
+            i = positions[j]
+            check["outliers"].append({
+                "label": labels[i], "observed_value": float(y[i]), "predicted_value": float(predicted[j]),
+                "residual": float(y[i] - predicted[j]), "unit": unit or "dimensionless",
+                **({"fit_space_residual": float(residual[j]), "fit_space": "ln(y)"} if transformed else {}),
+                "G": float(statistic[j]), "G_crit": threshold, "leverage": float(leverage[j]),
+                "studentized_residual": float(math.copysign(statistic[j], residual[j])),
+                "group_label": "all_points", "n": n,
+            })
     return check, [int(positions[j]) for j in ranked]
 
 
-def _grubbs_selection(indices, labels, sample, *, refit, removal_limit=None, remaining_warning=None, can_remove=None):
+def _grubbs_selection(indices, labels, sample, *, refit, removal_limit=None, remaining_warning=None, can_remove=None, unit=""):
     # Return kept row indices, first/last statistics, and the fitted result from the last pass.
     kept = list(indices)
     exclusions = []
@@ -1291,7 +1307,7 @@ def _grubbs_selection(indices, labels, sample, *, refit, removal_limit=None, rem
         values, fit = sample(kept)
         finite = [(i, value) for i, value in zip(kept, values) if math.isfinite(value)]
         tested, values = zip(*finite) if finite else ([], [])
-        test = grubbs_test_1d(values, labels=[labels[i] for i in tested])
+        test = grubbs_test_1d(values, labels=[labels[i] for i in tested], unit=unit)
         if first_test is None:
             first_test = test
         if not test["outliers"]:
@@ -1362,7 +1378,7 @@ def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_
     if model != "summary_stats":
         kept = all_indices.copy()
         fit = fit_on(kept)
-        initial, positions = _regression_diagnostic(fit, xs, ys, labels)
+        initial, positions = _regression_diagnostic(fit, xs, ys, labels, unit=y_unit)
         limit = _regression_removal_limit(model, initial["n"])
         if model == "piecewise_spline" or not refit:
             limit = 0
@@ -1390,7 +1406,7 @@ def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_
                 else:
                     kept, fit = trial, trial_fit
                     exclusions.append({**record, "excluded": True,
-                                       "reason": "V3-CL-02: Bonferroni fit-space residual threshold"})
+                                       "reason": "V3-CL-02: Exceeded the Bonferroni fit-space residual threshold."})
                     removed_ranks.add(rank)
             if reason is not None:
                 retained_indices.add(i)
@@ -1401,14 +1417,17 @@ def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_
                     except ValueError:
                         alternate = {}
                     sensitivity.append({
-                        "record_id": labels[i], "x_value": xs[i], "unit": fit.get("u_a_unit"),
+                        "record_id": labels[i], "x_value": xs[i], "unit": record["unit"],
+                        "primary_param_unit": fit.get("u_a_unit"),
+                        **{key: record[key] for key in ("observed_value", "predicted_value", "residual",
+                                                       "fit_space_residual", "fit_space") if key in record},
                         "with_point": {"primary_param": fit.get("primary_param"), "u_a": fit.get("u_a_value")},
                         "without_point": {"primary_param": alternate.get("primary_param"), "u_a": alternate.get("u_a_value")},
                         "uncertainty_basis": fit_uncertainty_basis(fit),
                     })
         if exclusions:
             final, final_positions = _regression_diagnostic(
-                fit, [xs[i] for i in kept], [ys[i] for i in kept], [labels[i] for i in kept],
+                fit, [xs[i] for i in kept], [ys[i] for i in kept], [labels[i] for i in kept], unit=y_unit,
             )
             initial["final_test"] = final
             if len(exclusions) >= limit:
@@ -1431,7 +1450,7 @@ def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_
             groups.setdefault(round(x, 9), []).append(i)
         kept, checks, outliers = [], [], []
         for gx, indices in sorted(groups.items()):
-            group_kept, check, _ = _grubbs_selection(indices, labels, levels, refit=refit)
+            group_kept, check, _ = _grubbs_selection(indices, labels, levels, refit=refit, unit=y_unit)
             label = f"{x_col}={gx}"
             kept.extend(group_kept)
             checks.append({"group_label": label, **check})
@@ -1446,7 +1465,7 @@ def _channel_fit_with_grubbs(xs, ys, labels, model, x_unit, y_unit, grouping, x_
         kept.sort()
         return kept, check, fit_on(kept)
 
-    kept, check, _ = _grubbs_selection(all_indices, labels, levels, refit=refit)
+    kept, check, _ = _grubbs_selection(all_indices, labels, levels, refit=refit, unit=y_unit)
     check["grubbs_target"] = "repeat_group_values"
     return kept, check, fit_on(kept)
 
@@ -1527,7 +1546,48 @@ def outlier_method_fields(check):
     return {"outlier_method": method, "outlier_method_label": labels[method]}
 
 
-def compute_u_a_entries_and_channels(rows, plan, rule_version):
+def cross_channel_linear_ranking(channels, input_unit):
+    linear = [ch for ch in channels if ch["primary_model"] == "linear"]
+    # Use pre-screening coverage to detect missing inputs independently of fit exclusions.
+    coverage = set().union(*(ch["observed_x"] for ch in linear))
+    complete = [ch for ch in linear if ch["observed_x"] == coverage and ch["linear_baseline"]]
+    common = set.intersection(*(set(ch["px"]) for ch in complete)) if len(complete) >= 2 else set()
+    ranked, excluded = [], []
+    for ch in channels:
+        name, unit = ch["channel_name"], ch["y_unit_literal"]
+        if ch["primary_model"] != "linear":
+            reason = "primary_model_is_not_linear"
+        elif ch["observed_x"] != coverage:
+            reason = "incomplete_input_coverage"
+        elif not ch["linear_baseline"]:
+            reason = "invalid_linear_fit"
+        else:
+            pairs = [(x, y) for x, y in zip(ch["px"], ch["py"]) if x in common]
+            xs, ys = zip(*pairs) if pairs else ([], [])
+            metric = input_referred_loocv_fields(xs, ys, input_unit)
+            rmse = metric["input_referred_loocv_rmse"]
+            if rmse is not None:
+                ranked.append({
+                    "channel": name, "output_unit": unit, "common_domain_input_referred_loocv_rmse": rmse,
+                    "own_domain_input_referred_loocv_rmse": ch["input_referred_loocv_rmse"],
+                    "linear_r2": ch["linear_baseline"]["r2"],
+                })
+                continue
+            reason = metric["input_referred_loocv_warning"]
+        excluded.append({"channel": name, "output_unit": unit, "reason": reason,
+                         "observed_input_count": len(ch["observed_x"])})
+    return {
+        "ranking_metric": "input_referred_loocv_rmse",
+        "output_units_homogeneous": output_units_homogeneous(linear),
+        "input_unit": input_unit,
+        "common_domain_count": len(common),
+        "common_domain_range": [min(common), max(common)] if common else None,
+        "excluded_incomplete_channels": excluded,
+        "ranked_channels": sorted(ranked, key=lambda ch: (ch["common_domain_input_referred_loocv_rmse"], ch["channel"])),
+    }
+
+
+def compute_u_a_entries_and_channels(rows, plan, rule_version, prescriptions=None):
     x_col = plan["x_column"]
     x_unit = _clean_unit(plan.get("x_unit_literal", ""))
     grouping = plan.get("uncertainty_grouping", "per_channel")
@@ -1552,6 +1612,7 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version):
 
         model = spec["primary_model"]
         observed_n = len(px)
+        observed_x = set(px)
         kept, grubbs_check, primary_fit = _channel_fit_with_grubbs(
             px, py, p_labels, model, x_unit, y_unit, grouping, x_col, refit=rule_version == "3.0",
         )
@@ -1576,6 +1637,7 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version):
                 )
         comparison = channel_model_comparison(px, py, primary_fit, comp_fit, x_unit, y_unit)
         method = outlier_method_fields(grubbs_check)
+        deviation = outlier_clause_deviations(prescriptions or {}, method["outlier_method"], grubbs_check.get("fit_space"))
         rep_u_unit, _ = derive_parameter_unit("repeat_group_sample_sem", x_unit, y_unit)
 
         if grouping == "per_channel":
@@ -1645,7 +1707,9 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version):
             "comparison_fit": comp_fit,
             "grubbs_check": grubbs_check,
             **method,
+            "clause_deviation": deviation,
             **comparison,
+            **(input_referred_loocv_fields(px, py, x_unit) if model == "linear" else {}),
             **{key: primary_fit[key] for key in (
                 "inv_t_curvature", "model_approximation_status", "model_approximation_warning",
                 "constant_b_same_scale_loocv_rmse", "quadratic_inv_t_same_scale_loocv_rmse",
@@ -1662,6 +1726,7 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version):
             } if lin_fit and lin_fit.get("status") == "ok" else None,
             "px": px,
             "py": py,
+            "observed_x": observed_x,
             "excluded_points": excluded,
             "fit_x_range": [min(px), max(px)] if px else None,
             "fit_record_ids": [p_labels[i] for i in kept],
@@ -2084,7 +2149,7 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
             lbls = [it["label"] for it in items]
             kept, gres, _ = _grubbs_selection(
                 range(len(vals)), lbls, lambda indices: ([vals[i] for i in indices], None),
-                refit=rule_version == "3.0",
+                refit=rule_version == "3.0", unit=punit,
             )
             vals = [vals[i] for i in kept]
             mean_v = float(np.mean(vals))
@@ -2645,7 +2710,8 @@ raw_rows = _read_rows_with_delim(in_path, delimiter_hint="," if in_path.name == 
 rows, PLAN, missing_metadata = prepare_calibration_rows(raw_rows, PLAN, INSTRUMENT_POLICY)
 rows, hysteresis_diagnostics = prepare_hysteresis_rows(rows, PLAN)
 
-channel_results_full, u_a_entries = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION)
+prescriptions = json.loads(__OUTLIER_PRESCRIPTIONS__)
+channel_results_full, u_a_entries = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION, prescriptions)
 
 bundle_nodes = None
 if bundle_cfg is not None:
@@ -2902,12 +2968,14 @@ for item in channel_results_full:
         "u_c_raw", "u_c_status", "u_c_basis", "u_c_rounded", "u_c_sig_figs", "uncertainty_basis",
         "u_a_formatted", "u_b_formatted", "u_c_formatted", "u_b_basis",
     )})
-    entry.update({key: item[key] for key in ("fit_x_range", "retained_suspect_outliers", "sensitivity_comparison")})
+    entry.update({key: item[key] for key in ("fit_x_range", "retained_suspect_outliers", "sensitivity_comparison",
+                                             "clause_deviation")})
     entry.update({key: item[key] for key in (
         "outlier_method", "outlier_method_label", "comparison_metric", "comparison_n", "model_comparison",
         "inv_t_curvature", "model_approximation_status", "model_approximation_warning",
         "constant_b_same_scale_loocv_rmse", "quadratic_inv_t_same_scale_loocv_rmse", "inv_t_quadratic_loocv_gain_ratio",
         "smoothing_applied", "smoothing_method", "local_error_summary",
+        "input_referred_loocv_rmse", "input_unit", "input_referred_loocv_warning",
     ) if key in item})
     entry["residual_plot"] = residual_plot_metadata(item)
     channel_results.append(entry)
@@ -2995,6 +3063,8 @@ result_payload = {
     "grubbs_retained": [record for ch in channel_results for record in
                         _grubbs_retained_records(ch["channel_name"], ch["grubbs_check"])],
     "grubbs_summary": grubbs_summary,
+    "clause_deviation": [{"channel_name": ch["channel_name"], **item}
+                         for ch in channel_results for item in ch["clause_deviation"]],
     "unit_warnings": sorted(set(all_unit_warnings)),
     "channel_results": channel_results,
     "u_a_entries": u_a_entries,
@@ -3016,6 +3086,8 @@ result_payload = {
     "glyph_warnings": glyph_warnings,
     "clause_trace": ["V3-CL-01", "V3-CL-02", "V3-CL-03", "V3-CL-04", "V3-CL-05"],
 }
+if len(channel_results_full) > 1:
+    result_payload["cross_channel_linear_ranking"] = cross_channel_linear_ranking(channel_results_full, result_payload["x_unit_literal"])
 if derived := channel_alphas(channel_results):
     result_payload["derived_alpha"] = derived
 if PLAN.get("static_params"):
@@ -3111,10 +3183,12 @@ if bundle_cfg and DATASET_FILE != "normalized_dataset.csv":
             break
 
 raw_rows = _read_rows_with_delim(in_path, delimiter_hint="," if DATASET_FILE == "normalized_dataset.csv" else delim_hint)
+rule_path = out_dir / "rule_bundle.json"
+prescriptions = outlier_prescriptions(json.loads(rule_path.read_text(encoding="utf-8"))) if rule_path.is_file() else {}
 try:
     rows, PLAN, exp_missing_metadata = prepare_calibration_rows(raw_rows, PLAN, INSTRUMENT_POLICY)
     rows, exp_hyst_diags = prepare_hysteresis_rows(rows, PLAN)
-    expected_channels_full, expected_u_a = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION)
+    expected_channels_full, expected_u_a = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION, prescriptions)
 except ValueError as exc:
     print(json.dumps({
         "status": "non_numeric_blocked",
@@ -3143,6 +3217,14 @@ if actual_ver != EXPECTED_VERSION:
 
 act_channels_list = compute_res.get("channel_results") or []
 act_by_name = {c.get("channel_name"): c for c in act_channels_list if isinstance(c, dict)}
+if len(expected_channels_full) > 1:
+    expected_ranking = cross_channel_linear_ranking(expected_channels_full, _clean_unit(PLAN.get("x_unit_literal", "")))
+    if compute_res.get("cross_channel_linear_ranking") != expected_ranking:
+        hard_failures.append("cross_channel_linear_ranking differs from independent recomputation")
+expected_deviations = [{"channel_name": ch["channel_name"], **item}
+                      for ch in expected_channels_full for item in ch["clause_deviation"]]
+if compute_res.get("clause_deviation") != expected_deviations:
+    hard_failures.append("clause_deviation differs from the selected rules and independent diagnostics")
 
 # Hysteresis enforcement: no single-pass fitting & discrepancy <= 1e-5
 for hd in exp_hyst_diags:
@@ -3239,12 +3321,13 @@ for exp_ch in expected_channels_full:
         if act_gc.get(key) != exp_gc.get(key):
             hard_failures.append(f"Channel '{cname}' Grubbs {key} differs from independent recomputation")
     expected_fields = {key: exp_ch[key] for key in ("fit_x_range", "retained_suspect_outliers",
-                                                     "sensitivity_comparison", "linear_baseline")}
+                                                     "sensitivity_comparison", "linear_baseline", "clause_deviation")}
     expected_fields.update({key: exp_ch[key] for key in (
         "outlier_method", "outlier_method_label", "comparison_metric", "comparison_n", "model_comparison",
         "inv_t_curvature", "model_approximation_status", "model_approximation_warning",
         "constant_b_same_scale_loocv_rmse", "quadratic_inv_t_same_scale_loocv_rmse", "inv_t_quadratic_loocv_gain_ratio",
         "smoothing_applied", "smoothing_method", "local_error_summary",
+        "input_referred_loocv_rmse", "input_unit", "input_referred_loocv_warning",
     ) if key in exp_ch})
     expected_fields["residual_plot"] = residual_plot_metadata(exp_ch)
     expected_uncertainty = primary_uncertainty(exp_pf, exp_ch.get("external_ledger_uncertainty"))
@@ -3436,6 +3519,7 @@ if not report_path.exists():
 else:
     rpt = report_path.read_text(encoding="utf-8")
     hard_failures.extend(verify_residual_and_ranking_claims(rpt, compute_res))
+    hard_failures.extend(heterogeneous_rmse_claims(rpt, act_channels_list))
     hard_failures.extend(report_outlier_method_conflicts(rpt, act_channels_list))
     if PLAN["experiment_type"] == "multi_sensor_thermometry":
         for name, alpha in expected_alphas.items():
@@ -3565,12 +3649,31 @@ print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": chec
 """
 
 
-def _math_runtime_for(plan: AnalysisPlan) -> str:
+def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False) -> str:
     models = {model for channel in plan.channel_plans for model in (channel.primary_model, channel.comparison_model)}
     diagnostics = inspect.getsource(curvature)
     if "exponential_arrhenius" not in models:
         diagnostics = diagnostics.split("\ndef arrhenius_comparison(", 1)[0]
     helpers = _SHARED_MATH_HELPERS
+    if not plan.indirect_formulas:
+        helpers = helpers[:helpers.index("def format_scientific_with_uncertainty(")] + helpers[helpers.index("def _read_rows_with_delim("):]
+    if audit and not models.intersection({"polynomial_deg2", "polynomial_deg3"}):
+        start = helpers.index('    if model_name in ("polynomial_deg2", "polynomial_deg3"):')
+        end = helpers.index('    if model_name == "exponential_arrhenius":', start)
+        helpers = helpers[:start] + helpers[end:]
+    for model, following in (
+        ("exponential_arrhenius", "exponential_decay_growth"),
+        ("exponential_decay_growth", "power_law"),
+        ("power_law", "piecewise_spline"),
+    ):
+        if model not in models:
+            start = helpers.index(f'    if model_name == "{model}":')
+            end = helpers.index(f'    if model_name == "{following}":', start)
+            helpers = helpers[:start] + helpers[end:]
+    if audit and "piecewise_spline" not in models:
+        start = helpers.index('    if model_name == "piecewise_spline":')
+        end = helpers.index("    # summary_stats", start)
+        helpers = helpers[:start] + helpers[end:]
     for model, start, end in (
         ("damped_sinusoid", "def _damped_curve(", "def _smooth_local_knots("),
         ("asymmetric_peak", "def _fit_asymmetric_peak(", "def fit_channel_model("),
@@ -3580,6 +3683,7 @@ def _math_runtime_for(plan: AnalysisPlan) -> str:
     runtime = (helpers + diagnostics + "\n"
                + "\n".join(inspect.getsource(helper) for helper in (
                    temperature_scale, derive_rtd_alpha, combined_uncertainty_fields, local_prediction_errors,
+                   outlier_clause_deviations, output_units_homogeneous,
                )))
     if plan.indirect_formulas:
         runtime += _INDIRECT_RUNTIME
@@ -3598,7 +3702,7 @@ def build_analysis_plan_compute_script(
     expected_version: str,
     instrument_policy: str,
     dynamic_spec: dict[str, Any] | None = None,
-    *, instruments: dict[str, Any] | None = None,
+    *, instruments: dict[str, Any] | None = None, rule_bundle: dict[str, Any] | None = None,
 ) -> str:
     """Build deterministic Docker compute script adhering to AnalysisPlan & CJK multi-subplot layout."""
     portable_plan = plan.model_dump(mode="json")
@@ -3615,6 +3719,7 @@ def build_analysis_plan_compute_script(
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
         .replace("__INSTRUMENTS_STR__", json.dumps(json.dumps(instruments or {}, ensure_ascii=False)))
         .replace("__DYNAMIC_SPEC_STR__", json.dumps(json.dumps(dynamic_spec or {}, ensure_ascii=False)))
+        .replace("__OUTLIER_PRESCRIPTIONS__", json.dumps(json.dumps(outlier_prescriptions(rule_bundle or {}))))
     )
     return _math_runtime_for(plan) + body
 
@@ -3628,8 +3733,17 @@ def build_analysis_plan_audit_script(
     *, instruments: dict[str, Any] | None = None,
 ) -> str:
     """Build deterministic independent Docker verifier following AnalysisPlan per channel & per group."""
+    template = _AUDIT_BODY
+    if plan.dataset_bundle is None:
+        start = template.index("# Independent verification of static & repeat bundle nodes")
+        end = template.index("act_u_a =", start)
+        template = template[:start] + template[end:]
+    if not plan.indirect_formulas:
+        start = template.index('if PLAN.get("indirect_formulas"):', template.index("exp_indirect_results = []"))
+        end = template.index("checks = {", start)
+        template = template[:start] + template[end:]
     body = (
-        _AUDIT_BODY
+        template
         .replace("__DATASET_FILE__", json.dumps(dataset_filename))
         .replace("__PLAN_JSON_STR__", json.dumps(json.dumps(plan.model_dump(mode="json"), ensure_ascii=False)))
         .replace("__PLAN_SHA256__", json.dumps(plan.compute_sha256()))
@@ -3637,6 +3751,8 @@ def build_analysis_plan_audit_script(
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
         .replace("__INSTRUMENTS_STR__", json.dumps(json.dumps(instruments or {}, ensure_ascii=False)))
     )
-    return (inspect.getsource(secrets) + _math_runtime_for(plan)
-            + inspect.getsource(verify_residual_and_ranking_claims) + "\n"
-            + inspect.getsource(report_outlier_method_conflicts) + "\n" + body)
+    verification = "\n".join(inspect.getsource(helper) for helper in (
+        report_sentences, affirmative_mentions, channel_mentions, scoped_report_sentences,
+        verify_residual_and_ranking_claims, report_outlier_method_conflicts, heterogeneous_rmse_claims, outlier_prescriptions,
+    ))
+    return inspect.getsource(secrets) + _math_runtime_for(plan, audit=True) + verification + "\n" + body

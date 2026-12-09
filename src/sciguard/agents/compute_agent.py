@@ -203,6 +203,7 @@ class ComputeAgent(BaseAgent):
                 instrument_policy=request.instrument_metadata_policy,
                 dynamic_spec=request.dynamic_spec,
                 instruments={row["device_id"]: row for row in instruments},
+                rule_bundle=rule_bundle,
             )
             planned_script = self._ensure_matplotlib_cjk_preamble(planned_script)
             sbx_res = compute_run_sandbox(

@@ -60,13 +60,73 @@ def local_prediction_errors(xs, observed, predicted, labels, unit):
     }
 
 
+def report_sentences(text):
+    plain = re.sub(r"[`*$]", "", text)
+    return re.split(r"[\n。；;!?！？]+|(?<!\bvs)(?<=\.)\s+", plain, flags=re.IGNORECASE)
+
+
+def affirmative_mentions(pattern, sentence):
+    """Return target spans whose own clause asserts the target."""
+    negation = (
+        r"并非|不是|未(?:使用|执行|采用|应用)|不(?:使用|执行|采用|应用|用于|应|能|可|宜|再|是)|"
+        r"勿|避免|而非|替代|取代|区别于|不同于|偏离|非\s*$|非(?=\s*(?:双侧|标准化|Grubbs|格拉布斯))|"
+        r"\b(?:not|no|never|neither|rather\s+than|instead\s+of|replaces?|deviates?\s+from|"
+        r"unlike|different\s+from|avoid|without)\b|\bnon\s*[-‑–]"
+    )
+    for match in re.finditer(pattern, sentence, re.IGNORECASE):
+        # Commas, table cells, and a new affirmative clause reset a prior negation.
+        prefix = re.split(r"[,，、|]|\b(?:but|however)\b(?!\s+not)|但是|但(?=实际|仍|采用|使用)|却", sentence[:match.start()],
+                          flags=re.IGNORECASE)[-1]
+        if not re.search(negation, prefix, re.IGNORECASE):
+            yield match
+
+
+def channel_mentions(text, names):
+    if not names:
+        return set()
+    aliases = {name.casefold(): name for name in names}
+    stems = {}
+    for name in names:
+        stem = name.partition("/")[0].casefold()
+        if stem != name.casefold():
+            stems.setdefault(stem, []).append(name)
+    aliases.update({stem: matches[0] for stem, matches in stems.items() if len(matches) == 1 and stem not in aliases})
+    pattern = "|".join(re.escape(key) for key in sorted(aliases, key=len, reverse=True))
+    return {aliases[match.group().casefold()] for match in re.finditer(
+        rf"(?<![a-z0-9_])(?:{pattern})(?![a-z0-9_])", text, re.IGNORECASE,
+    )}
+
+
+def scoped_report_sentences(report, names):
+    """Bind prose to explicit channel names, table rows, or the current Markdown section."""
+    headings = {}
+    for line in report.splitlines():
+        explicit = channel_mentions(line, names)
+        heading = re.match(r"^\s*(#{1,6})\s+", line)
+        if heading:
+            level = len(heading[1])
+            headings = {depth: owners for depth, owners in headings.items() if depth < level}
+            if len(explicit) == 1:
+                headings[level] = explicit
+        table_row = line.lstrip().startswith("|")
+        inherited = next(reversed(headings.values()), set()) if not table_row else set()
+        for sentence in report_sentences(line):
+            owners = channel_mentions(sentence, names)
+            if len(owners) > 1 and not table_row:
+                current = set()
+                for clause in re.split(r"[,，、]|\b(?:whereas|while)\b|而(?=\s*[A-Za-z])", sentence):
+                    current = channel_mentions(clause, names) or current
+                    yield clause, current
+            else:
+                yield sentence, owners or (explicit if len(explicit) == 1 else inherited)
+
+
 def cross_space_r2_claim(text):
-    log_r2 = r"(?:r2_log|arrhenius_log_r2|exp_log_r2|(?:log|fit.space)\s*r(?:\^2|²))"
-    raw_r2 = r"(?:linear_r2|raw(?:_scale)?_r2|(?<![\w_])r2(?![\w_])|(?:raw|linear)\s*r(?:\^2|²))"
-    compare = r"(?:[<>]|exceed|greater|higher|lower|versus|\bvs\.?\b|优于|高于|低于|超过)"
-    direct = re.compile(rf"(?:{log_r2}[^\n]{{0,90}}?{compare}[^\n]{{0,90}}?{raw_r2}|"
-                        rf"{raw_r2}[^\n]{{0,90}}?{compare}[^\n]{{0,90}}?{log_r2})", re.IGNORECASE)
-    return direct.search(text) is not None
+    log_r2 = r"(?:r2_log|(?:arrhenius_|exp_)?log_r2|fit_space_r2|(?:log|fit[ -]space|对数(?:空间|尺度)?|拟合空间)\s*(?:\([^)]{1,30}\)\s*)?r\s*(?:\^?2|²))"
+    raw_r2 = r"(?:linear_r2|raw(?:_scale)?_r2|(?<![\w_])r2(?![\w_])|(?:raw|linear|original(?:[ -]scale)?|原始(?:尺度|空间)?|线性)\s*(?:\([^)]{1,30}\)\s*)?r\s*(?:\^?2|²))"
+    compare = r"(?:[<>]|exceed\w*|greater|higher|lower|versus|\bvs\b|优于|高于|低于|大于|小于|超过)"
+    pattern = rf"(?:{log_r2}.{{0,90}}?{compare}.{{0,90}}?{raw_r2}|{raw_r2}.{{0,90}}?{compare}.{{0,90}}?{log_r2})"
+    return any(any(affirmative_mentions(pattern, sentence)) for sentence in report_sentences(text))
 
 
 def report_outlier_method_conflicts(report, channels):
@@ -74,26 +134,71 @@ def report_outlier_method_conflicts(report, channels):
     diagnostics = [name for name, channel in names.items()
                    if channel.get("outlier_method") not in {None, "two_sided_grubbs", "not_applicable"}]
     conflicts = set()
-    for segment in re.split(r"[\n。；;]+", report):
-        if not re.search(r"\bgrubbs\b|格拉布斯", segment, re.IGNORECASE):
-            continue
-        if re.search(r"(?:not|no|instead of|rather than)\s+(?:a\s+)?(?:two.sided\s+)?Grubbs|"
-                     r"未(?:使用|执行|采用)|并非|不(?:使用|执行|采用)|grubbs_(?:target|check|summary|retained|exclusions)",
-                     segment, re.IGNORECASE):
-            continue
-        named = [name for name in names if name.casefold() in segment.casefold()]
-        claims_method = re.search(
-            r"two.sided|appl(?:ied|ies|y)|used?|performed|test|诊断|检验|采用|使用|逐次剔除",
-            segment, re.IGNORECASE,
-        )
-        if named:
-            conflicts.update(name for name in named if name in diagnostics)
-        elif claims_method:
-            if re.search(r"repeat.group|重复(?:组|测量)", segment, re.IGNORECASE):
+    unscoped = False
+    for sentence, owners in scoped_report_sentences(report, names):
+        for target in affirmative_mentions(r"\bgrubbs\b|格拉布斯", sentence):
+            clause = re.split(r"[,，|]", sentence[:target.start()])[-1] + re.split(r"[,，|]", sentence[target.start():])[0]
+            if re.search(r"\b(?:clause|rule)\s+(?:prescribes|requires)\b|条款(?:原)?规定(?:的方法)?(?:是|为)|repeat.group|重复(?:组|测量)",
+                         clause, re.IGNORECASE):
                 continue
-            conflicts.update(diagnostics)
-    return [f"{name}: report claims Grubbs, actual method is {names[name].get('outlier_method_label') or names[name]['outlier_method']}."
-            for name in sorted(conflicts)]
+            if owners and sentence.lstrip().startswith("|") or re.search(
+                r"two.sided|appl(?:ied|ies|y)|used?|performed|test|诊断|检验|采用|使用|逐次剔除", clause, re.IGNORECASE,
+            ):
+                if owners:
+                    conflicts.update(owners.intersection(diagnostics))
+                elif len(names) == 1 or re.search(r"all channels|each channel|各通道|所有通道", sentence, re.IGNORECASE):
+                    conflicts.update(diagnostics)
+                elif diagnostics:
+                    unscoped = True
+    failures = [f"{name}: report claims Grubbs, actual method is {names[name].get('outlier_method_label') or names[name]['outlier_method']}."
+                for name in sorted(conflicts)]
+    if unscoped:
+        failures.append("Report claims Grubbs without specifying the channels. Check the actual channel methods.")
+    return failures
+
+
+def outlier_prescriptions(bundle):
+    """Extract only method identifiers from the selected rule bundle."""
+    def method(value):
+        label = str(value or "").strip()
+        if re.search(r"grubbs|格拉布斯", label, re.IGNORECASE):
+            return "two_sided_grubbs"
+        return label
+
+    default = method((bundle.get("compute_requirements") or {}).get("outlier_method"))
+    prescribed = {}
+    for clause in bundle.get("clauses") or []:
+        clause_id = clause.get("clause_id")
+        summary = " ".join(str(clause.get(key) or "") for key in ("rule_summary", "title", "text"))
+        selected = method(clause.get("prescribed_method") or clause.get("outlier_method"))
+        if not selected and method(summary) == "two_sided_grubbs":
+            selected = "two_sided_grubbs"
+        if clause_id and (selected or (clause_id == "V3-CL-02" and default)):
+            prescribed[clause_id] = selected or default
+    if re.search(r"(?im)^#+[^\n]*\[V3-CL-02\][^\n]*(?:Grubbs|格拉布斯)", str(bundle.get("active_rule_body", ""))):
+        prescribed.setdefault("V3-CL-02", "two_sided_grubbs")
+    if default and not prescribed:
+        prescribed["V3-CL-02"] = default
+    return dict(sorted(prescribed.items()))
+
+
+def outlier_clause_deviations(prescriptions, actual_method, fit_space):
+    if actual_method in (None, "not_applicable"):
+        return []
+    if actual_method == "local_smoothing_screen":
+        rationale = ("非参数曲线没有参数回归的残差结构。局部平滑筛查按各点对预测的影响评估偏差，"
+                     "并保留需要复核的观测。")
+    elif actual_method == "two_sided_grubbs":
+        rationale = "重复测量组使用同一输入条件下的原始观测，按组内中心和样本标准差进行双侧筛查。"
+    else:
+        rationale = "回归残差的杠杆值 h_ii 不等，学生化残差按各点杠杆校正，Bonferroni 控制多点筛查的整体错误率。"
+        if actual_method == "internally_studentized_jacobian_residual_bonferroni":
+            rationale += "非线性拟合以局部 Jacobian 估算杠杆和残差尺度。"
+        if fit_space == "ln(y)":
+            rationale += "模型在 ln(y) 空间拟合，诊断也在该空间执行。"
+    return [{"clause_id": clause_id, "prescribed_method": prescribed, "actual_method": actual_method,
+             "deviation_status": "documented_deviation", "rationale": rationale}
+            for clause_id, prescribed in prescriptions.items() if actual_method != prescribed]
 
 
 def temperature_scale(unit):
@@ -748,29 +853,77 @@ def format_grubbs_retention_disclosure(retained: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def output_units_homogeneous(channels):
+    units = {canonicalize_unit_symbol(ch.get("y_unit_literal", "")) for ch in channels}
+    return len(units) <= 1
+
+
+def heterogeneous_rmse_claims(report, channels):
+    linear = [ch for ch in channels if ch.get("primary_model") == "linear"]
+    if output_units_homogeneous(linear):
+        return []
+    names = {ch["channel_name"] for ch in linear}
+    input_basis = r"input[ _-]referred|equivalent input|反算|等效输入"
+    output_basis = r"(?:output|response|same[ _-]scale|raw)[ _-]*(?:loocv[ _-]*)?rmse|输出(?:端|量纲)?\s*(?:loocv\s*)?rmse|同尺度\s*(?:loocv\s*)?rmse"
+    comparison = r"best\s+linear|(?:lowest|smallest|least)\s+.{0,30}rmse|最佳线性|最优线性|最低|最小|rank(?:s|ed|ing)?|排名"
+    for sentence in report_sentences(report):
+        names_in_sentence = channel_mentions(sentence, names)
+        unit_comparison = len({canonicalize_unit_symbol(ch.get("y_unit_literal", "")) for ch in linear
+                               if ch["channel_name"] in names_in_sentence}) > 1
+        if re.search(input_basis, sentence, re.IGNORECASE) and not any(affirmative_mentions(output_basis, sentence)):
+            continue
+        if (any(affirmative_mentions(comparison, sentence)) and (
+                any(affirmative_mentions(output_basis, sentence))
+                or (not re.search(input_basis, sentence, re.IGNORECASE) and any(affirmative_mentions(r"\brmse\b|(?<=同尺度)rmse", sentence)))
+        )) or (unit_comparison and any(affirmative_mentions(r"\brmse\b", sentence))
+               and not re.search(input_basis, sentence, re.IGNORECASE)
+               and any(affirmative_mentions(r"[<>]|lower|higher|smaller|低于|高于|小于|大于", sentence))):
+            return ["Report compares output RMSE across heterogeneous output units. Use common-domain input-referred LOOCV RMSE."]
+    return []
+
+
 def verify_residual_and_ranking_claims(report: str, result: dict) -> list[str]:
     """Check named report superlatives against the computed linear baselines."""
     failures = []
     channels = result.get("channel_results") or []
-    residual_claims = [line for line in report.splitlines()
-                       if "standardized_residuals.png" not in line or "fit_residuals.png" in line]
-    if any((ch.get("residual_plot") or {}).get("kind") == "raw" for ch in channels) and any(
-        re.search(r"(?<![\w-])standardi[sz]ed[ -]+residuals?\b|标准化残差", line, re.IGNORECASE)
-        for line in residual_claims
-    ):
-        failures.append("Report calls the raw residual plot standardized residuals; expected Raw Residuals (y - y_hat).")
+    if any((ch.get("residual_plot") or {}).get("kind") == "raw" for ch in channels):
+        raw_plot = r"fit_residuals(?:_panel(?:_\d+)?)?\.png|原量纲(?:残差)?图|raw residual plot"
+        plot_reference = rf"{raw_plot}|standardized_residuals\.png"
+        standardized = r"\bstandardi[sz]ed[ -]+residuals?\b|标准化残差"
+        for sentence in report_sentences(report):
+            refs = list(re.finditer(plot_reference, sentence, re.IGNORECASE))
+            for claim in affirmative_mentions(standardized, sentence):
+                if refs and re.fullmatch(raw_plot, min(refs, key=lambda ref: max(
+                    claim.start() - ref.end(), ref.start() - claim.end(), 0,
+                )).group(), re.IGNORECASE):
+                    failures.append("Report calls the raw residual plot standardized residuals; expected Raw Residuals (y - y_hat).")
+                    break
+            if failures:
+                break
 
+    linear = [ch for ch in channels if ch.get("primary_model") == "linear"]
+    heterogeneous = not output_units_homogeneous(linear)
+    comparison = result.get("cross_channel_linear_ranking")
+    common = comparison.get("ranked_channels") or [] if isinstance(comparison, dict) else []
     ranks = {}
     for key, direction in (("r2", -1), ("linear_loocv_rmse", 1)):
         ranked = [
             (ch["channel_name"], (ch.get("linear_baseline") or {}).get(key))
-            for ch in channels if ch.get("primary_model") == "linear"
+            for ch in linear
         ]
         ranked = [(name, value) for name, value in ranked if isinstance(value, (int, float)) and math.isfinite(value)]
         ranks[key] = sorted(ranked, key=lambda row: (direction * row[1], row[0]))
 
-    r2_claim = r"best\s+linear\s+channel|highest\s+(?:linear\s+)?r\s*(?:\^?2|²)|线性最佳|最佳线性通道|最高\s*[rR]\s*(?:\^?2|²)"
-    cv_claim = r"(?:lowest|smallest|最低|最小)\s+(?:linear\s+)?loocv\s+rmse"
+    ranks["input_referred_loocv_rmse"] = sorted((
+        (row["channel"], row["common_domain_input_referred_loocv_rmse"]) for row in common
+        if isinstance(row, dict) and isinstance(row.get("channel"), str)
+        and isinstance(row.get("common_domain_input_referred_loocv_rmse"), (int, float))
+        and math.isfinite(row["common_domain_input_referred_loocv_rmse"])
+    ), key=lambda row: (row[1], row[0]))
+    best_claim = r"best\s+linear\s+channel|线性最佳|最佳线性通道|最优线性通道"
+    r2_claim = r"highest\s+(?:linear\s+)?r\s*(?:\^?2|²)|最高\s*r\s*(?:\^?2|²)"
+    cv_claim = r"(?:lowest|smallest|最低|最小)\s*(?:linear\s+)?loocv\s+rmse"
+    input_claim = r"(?:lowest|smallest)\s+(?:common[ -]domain\s+)?input[ _-]referred|最[低小].{0,12}(?:等效输入|反算)|(?:等效输入|反算).{0,20}最[低小]"
     plain = re.sub(r"[`*$\\]", "", report)
     if result.get("u_b_status") == "not_evaluated" and re.search(
         r"\bu_?\{?b\}?\s*(?:=|置为|为)\s*0(?:\.0+)?(?![\d.])", plain, re.IGNORECASE,
@@ -780,15 +933,32 @@ def verify_residual_and_ranking_claims(report: str, result: dict) -> list[str]:
         r"\bu_?\{?c\}?\s*(?:=|置为|为)\s*(?:u_?\{?a\}?\b|[+-]?(?:\d|\.\d))", plain, re.IGNORECASE,
     ):
         failures.append("Report assigns an evaluated combined uncertainty with an unevaluated component.")
-    for line in re.split(r"\n|(?<=[!?。；])|(?<=\.)\s+", plain):
-        for key, pattern in (("r2", r2_claim), ("linear_loocv_rmse", cv_claim)):
-            claim = re.search(pattern, line, re.IGNORECASE)
+    checks = [("r2", r2_claim), ("input_referred_loocv_rmse", input_claim)]
+    checks.append(("input_referred_loocv_rmse" if heterogeneous else "r2", best_claim))
+    if not heterogeneous:
+        checks.append(("linear_loocv_rmse", cv_claim))
+    input_order = {name: position for position, (name, _) in enumerate(ranks["input_referred_loocv_rmse"], 1)}
+    rank_table = False
+    for line in report_sentences(report):
+        if line.lstrip().startswith("|"):
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if cells[0].casefold() in {"rank", "排名"}:
+                rank_table = bool(re.search(r"共同区间反算|common[ -]domain.*input[ _-]referred", line, re.IGNORECASE))
+            elif (rank_table and len(cells) > 1 and re.fullmatch(r"[0-9]+", cells[0])
+                  and input_order.get(cells[1]) != int(cells[0])):
+                failures.append(f"Report common-domain input-referred LOOCV RMSE ranking mismatch: {cells[1]!r} at rank {cells[0]}.")
+        else:
+            rank_table = False
+        for key, pattern in checks:
+            claim = next(affirmative_mentions(pattern, line), None)
             ranking = ranks[key]
             if not claim or not ranking:
                 continue
             named = []
-            for i, (name, value) in enumerate(ranking, 1):
-                mentions = list(re.finditer(rf"(?<!\w){re.escape(name)}(?!\w)", line, re.IGNORECASE))
+            candidates = ranking + [(ch["channel_name"], None) for ch in linear
+                                    if ch["channel_name"] not in {name for name, _ in ranking}]
+            for i, (name, value) in enumerate(candidates, 1):
+                mentions = list(re.finditer(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", line, re.IGNORECASE))
                 if mentions:
                     distance = min(max(claim.start() - m.end(), m.start() - claim.end(), 0) for m in mentions)
                     named.append((distance, -len(name), i, name, value))
@@ -797,9 +967,11 @@ def verify_residual_and_ranking_claims(report: str, result: dict) -> list[str]:
             _, _, position, name, value = min(named)
             winner, best = ranking[0]
             if value != best:
-                metric = "R²" if key == "r2" else "linear LOOCV RMSE"
+                metric = {"r2": "R²", "linear_loocv_rmse": "linear LOOCV RMSE",
+                          "input_referred_loocv_rmse": "common-domain input-referred LOOCV RMSE"}[key]
+                position_text = f"ranks #{position} ({value:.12g})" if value is not None else "is outside the ranking"
                 failures.append(
-                    f"Report {metric} ranking mismatch: {name!r} ranks #{position} ({value:.12g}), "
+                    f"Report {metric} ranking mismatch: {name!r} {position_text}, "
                     f"while {winner!r} ranks #1 ({best:.12g})."
                 )
     return failures

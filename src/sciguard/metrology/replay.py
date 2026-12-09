@@ -138,6 +138,8 @@ def _replay_values(result: dict[str, Any]) -> dict[str, float | None]:
         if f"channel:{name}" in values:
             raise ValueError(f"Clean-room replay: duplicate channel {name!r}")
         values[f"channel:{name}"] = value(channel["primary_fit"].get("primary_param"))
+        if "input_referred_loocv_rmse" in channel:
+            values[f"input_referred_loocv_rmse:{name}"] = value(channel["input_referred_loocv_rmse"])
         if alpha := channel.get("derived_alpha"):
             derived[name] = alpha
             values[f"alpha:{name}"] = value(alpha["value_raw"])
@@ -185,6 +187,9 @@ def verify_clean_room_replay(delivery: Path, sandbox: DockerSandbox) -> dict[str
         actual = _replay_values(recomputed)
         if _local_error_summaries(published) != _local_error_summaries(recomputed):
             raise ValueError("Clean-room replay local error summaries differ from recomputation")
+        for key in ("cross_channel_linear_ranking", "clause_deviation"):
+            if published.get(key) != recomputed.get(key):
+                raise ValueError(f"Clean-room replay {key} differs from recomputation")
     if actual != expected:
         differences = {key: (expected.get(key), actual.get(key)) for key in expected.keys() | actual.keys()
                        if key not in expected or key not in actual or expected[key] != actual[key]}
