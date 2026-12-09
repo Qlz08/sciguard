@@ -882,24 +882,44 @@ def heterogeneous_rmse_claims(report, channels):
     return []
 
 
-def verify_residual_and_ranking_claims(report: str, result: dict) -> list[str]:
+def raw_residual_plot_mislabeled(report, has_standardized_plot):
+    """Match a label attached to a figure or a reference to the sole residual figure."""
+    raw = r"fit_residuals(?:_panel(?:_\d+)?)?\.png|原量纲(?:残差)?图|原始残差图|\braw residual plot\b"
+    if not has_standardized_plot:
+        raw += r"|(?<!standardized )(?<!standardised )\bresidual (?:plot|figure)\b|(?<!标准化)残差图"
+    label = r"(?:\bdimensionless\s+|无量纲\s*)?(?:\bstandardi[sz]ed[ -]+residuals?\b|标准化残差)"
+    following = (r"\s*(?:(?:figure|plot)\s+)?(?:[（(:：]\s*|"
+                 r"(?:is|are|shows?|displays?|presents?|contains?)\s+(?:(?:the|an?)\s+)?|(?:为|是|展示|显示|含|呈现)\s*)?")
+    preceding = (r"\s*(?:plots?|figures?|图)?\s*(?:\]\(\s*|[（(:：]\s*|"
+                 r"(?:are\s+|is\s+)?(?:shown\s+|displayed\s+|provided\s+)?(?:in|at)\s+|(?:见|参见|位于)\s*)")
+    coordinated = r"(?:\braw(?:\s+residuals?)?|\b(?:fit|fitted|fitting)\s+residuals?|拟合残差|原始残差)\s*(?:,\s*)?(?:and|与|及|和|、)\s*$"
+    caption = rf"\s*(?:#+\s*)?(?:the\s+)?{label}\s*(?:plot|figure|图)\s*[:：.]?\s*"
+    for sentence in report_sentences(report):
+        for figure in re.finditer(raw, sentence, re.IGNORECASE):
+            after = sentence[figure.end():]
+            if any(re.fullmatch(following, after[:match.start()], re.IGNORECASE)
+                   for match in affirmative_mentions(label, after)):
+                return True
+            before = sentence[:figure.start()]
+            if any(re.fullmatch(preceding, before[match.end():], re.IGNORECASE)
+                   and not re.search(coordinated, before[:match.start()], re.IGNORECASE)
+                   for match in affirmative_mentions(label, before)):
+                return True
+        if not has_standardized_plot and re.fullmatch(caption, sentence, re.IGNORECASE):
+            return True
+    return False
+
+
+def verify_residual_and_ranking_claims(report: str, result: dict, *, has_standardized_plot: bool | None = None) -> list[str]:
     """Check named report superlatives against the computed linear baselines."""
     failures = []
     channels = result.get("channel_results") or []
-    if any((ch.get("residual_plot") or {}).get("kind") == "raw" for ch in channels):
-        raw_plot = r"fit_residuals(?:_panel(?:_\d+)?)?\.png|原量纲(?:残差)?图|raw residual plot"
-        plot_reference = rf"{raw_plot}|standardized_residuals\.png"
-        standardized = r"\bstandardi[sz]ed[ -]+residuals?\b|标准化残差"
-        for sentence in report_sentences(report):
-            refs = list(re.finditer(plot_reference, sentence, re.IGNORECASE))
-            for claim in affirmative_mentions(standardized, sentence):
-                if refs and re.fullmatch(raw_plot, min(refs, key=lambda ref: max(
-                    claim.start() - ref.end(), ref.start() - claim.end(), 0,
-                )).group(), re.IGNORECASE):
-                    failures.append("Report calls the raw residual plot standardized residuals; expected Raw Residuals (y - y_hat).")
-                    break
-            if failures:
-                break
+    if has_standardized_plot is None:
+        has_standardized_plot = (result.get("standardized_residual_plot") or {}).get("kind") == "standardized"
+    if ((result.get("residual_plot") or {}).get("kind") == "raw"
+        or any((ch.get("residual_plot") or {}).get("kind") == "raw" for ch in channels)
+    ) and raw_residual_plot_mislabeled(report, has_standardized_plot):
+        failures.append("Report calls the raw residual plot standardized residuals; expected Raw Residuals (y - y_hat).")
 
     linear = [ch for ch in channels if ch.get("primary_model") == "linear"]
     heterogeneous = not output_units_homogeneous(linear)

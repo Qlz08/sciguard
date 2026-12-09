@@ -362,6 +362,7 @@ def test_anticheat_blocks_regressions(path, source, rule):
     ("plot", {"MISSING_STANDARDIZED_RESIDUAL_PLOT": "code"}),
     ("metadata", {"MISSING_STANDARDIZED_RESIDUAL_PLOT": "code"}),
     ("smoothing", {"UNDISCLOSED_SMOOTHING_LOCAL_ERROR": "code"}),
+    ("smoothing_prose", {"UNDISCLOSED_SMOOTHING_LOCAL_ERROR": "skill"}),
     ("mixed", {"UC_POPULATED_WITHOUT_UB": "code", "OUTLIER_METHOD_MISMATCH": "skill"}),
 ])
 def test_deterministic_review_enforces_metrology_axioms(tmp_path, capsys, case, expected):
@@ -397,6 +398,7 @@ def test_deterministic_review_enforces_metrology_axioms(tmp_path, capsys, case, 
         result.pop("standardized_residual_plot")
     if case == "smoothing":
         second.pop("local_error_summary")
+    if case in {"smoothing", "smoothing_prose"}:
         prose = "Noisy has excellent overall fit quality.\n"
     _json(result_path, result)
     (delivery / "report_draft.md").write_text(prose, encoding="utf-8")
@@ -489,3 +491,89 @@ def test_review_blocks_heterogeneous_output_rmse_and_missing_deviation_and_misla
         ("UNDOCUMENTED_CLAUSE_DEVIATION", "code", "tier2"),
         ("OUTLIER_RESIDUAL_MISLABELED_AS_VALUE", "skill", "none"),
     }
+
+
+@pytest.mark.parametrize(("prose", "standardized", "expected"), [
+    (("各通道拟合残差与标准化残差组合图见 fit_residuals.png（原始残差 y - y_hat）"
+      "与 standardized_residuals.png（无量纲标准化残差）。"), True, False),
+    (("Raw and standardized residual plots are provided in fit_residuals.png (raw residuals y - y_hat) "
+      "and standardized_residuals.png (dimensionless standardized residuals)."), True, False),
+    ("Raw residuals (fit_residuals.png) and standardized residuals (standardized_residuals.png).", True, False),
+    ("fit_residuals.png（标准化残差）与 standardized_residuals.png（无量纲标准化残差）。", True, True),
+    ("The fit_residuals.png figure displays standardized residuals.", True, True),
+    ("The residual plot displays standardized residuals.", False, True),
+    ("The residual plot does not display standardized residuals.", False, False),
+    ("A standardized residual plot should be exported.", False, False),
+])
+def test_review_matches_residual_labels_to_their_figures(tmp_path, prose, standardized, expected):
+    output = _delivery(tmp_path)
+    if not standardized:
+        (output / "standardized_residuals.png").unlink()
+    (output / "report_draft.md").write_text(prose, encoding="utf-8")
+    review = reviewer.review_artifacts(output, deterministic_only=True)
+    rules = {finding.rule_id for finding in review.findings}
+    assert ("REPORT_RESIDUAL_SPACE" in rules) is expected
+    assert ("MISSING_STANDARDIZED_RESIDUAL_PLOT" in rules) == (not standardized)
+    if standardized and not expected:
+        assert review.verdict == "ACCEPT"
+
+
+@pytest.mark.parametrize(("source", "has_cv", "track", "artifacts"), [
+    ("plan", True, "skill", {"analysis_plan.json"}),
+    ("report", True, "skill", {"report_draft.md"}),
+    ("both", True, "skill", {"analysis_plan.json", "report_draft.md"}),
+    ("both", False, "code", {"analysis_plan.json", "report_draft.md", "compute_result.json"}),
+    ("compute", True, "code", {"compute_result.json"}),
+])
+def test_cross_space_r2_triage_routes_review_to_evolution(tmp_path, monkeypatch, capsys, source, has_cv, track, artifacts):
+    delivery = _delivery(tmp_path)
+    result_path = delivery / "compute_result.json"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    claim = "arrhenius_log_r2 > linear_r2"
+    metrics = {"constant_b": {"same_scale_loocv_rmse": 0.2}, "linear": {"same_scale_loocv_rmse": 0.3}}
+    channel = result["channel_results"][0]
+    channel.update(primary_model="exponential_arrhenius", model_comparison=metrics if has_cv else {})
+    if source == "compute":
+        channel["comparison"] = claim
+    _json(result_path, result)
+    if source in {"plan", "both"}:
+        _json(delivery / "analysis_plan.json", {
+            "plan": {"channel_plans": [{"channel_name": "Precise", "rationale": claim}]},
+            "model_comparisons": {"Precise": {"model_comparison": metrics}},
+        })
+    if source in {"report", "both"}:
+        (delivery / "report_draft.md").write_text(f"Precise: {claim}.\n", encoding="utf-8")
+
+    review_path = tmp_path / "review.json"
+    assert main(["review", str(delivery), "--deterministic-only", "--output", str(review_path)]) == 0
+    capsys.readouterr()
+    review = ReviewReport.model_validate_json(review_path.read_bytes())
+    [finding] = review.findings
+    assert finding.rule_id == "CROSS_SPACE_R2_COMPARISON"
+    assert finding.track == review.root_cause_track == track
+    assert finding.risk_tier == ("none" if track == "skill" else "tier2")
+    assert set(finding.affected_artifacts) == artifacts
+
+    skills, logs, outputs = (tmp_path / name for name in ("skills", "logs", "outputs"))
+    (skills / "v1.0").mkdir(parents=True)
+    (skills / "v1.0" / "report_agent.md").write_text("Original skill", encoding="utf-8")
+    llm = Mock()
+    llm.chat_json.return_value = (
+        {"updates": {"report_agent.md": "Compare original-response LOOCV."}}, LLMCallRecord(model="offline"),
+    )
+    proposer = EvolutionProposer(settings=Settings(), llm_client=llm, skills_dir=skills, logs_dir=logs, outputs_dir=outputs)
+    factory = Mock(return_value=proposer)
+    monkeypatch.setattr(evolve, "EvolutionProposer", factory)
+    monkeypatch.setattr(evolve, "SKILLS_DIR", skills)
+    monkeypatch.setattr(evolve, "load_env", Mock())
+    assert main(["evolve", "propose", "--review-report", str(review_path), "--candidate-version", "v1.1-review",
+                 "--defect-output-dir", str(tmp_path / "ticket")]) == 0
+    status = json.loads(capsys.readouterr().out)
+    if track == "skill":
+        assert status["triage_track"] == "skill"
+        assert (skills / "v1.1-review" / "report_agent.md").is_file()
+        llm.chat_json.assert_called_once()
+    else:
+        assert status["status"] == "BLOCKED_FOR_CODE_DEFECT" and status["risk_tier"] == "tier2"
+        factory.assert_not_called()
+        llm.chat_json.assert_not_called()

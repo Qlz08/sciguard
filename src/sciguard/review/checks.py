@@ -265,12 +265,15 @@ def _curvature_channels(result: dict, plan: dict, channels: list[dict], rows: li
 
 
 def _append_report_checks(
-    report: str, result: dict, plan: dict, channels: list[dict], rows: list[dict], findings: list[Finding],
+    report: str, result: dict, plan: dict, channels: list[dict], rows: list[dict], findings: list[Finding], *,
+    has_standardized_plot: bool,
 ) -> None:
     if lines := list(_uncertainty_placeholders(report)):
         add_finding(findings, "REPORT_NULL_UNCERTAINTY", FORMATTING, f"Uncertainty table cells on lines {lines} contain ok/null.",
                     [REPORT], [REPORT_AGENT], "Render unavailable uncertainty as N/A and preserve its basis.", severity="minor")
-    for failure in verify_residual_and_ranking_claims(report, {**result, "channel_results": channels}):
+    for failure in verify_residual_and_ranking_claims(
+        report, {**result, "channel_results": channels}, has_standardized_plot=has_standardized_plot,
+    ):
         rule = "REPORT_RESIDUAL_SPACE" if "raw residual plot" in failure else (
             "REPORT_RANKING" if "ranking mismatch" in failure else "REPORT_UNCERTAINTY_CLAIM"
         )
@@ -289,11 +292,10 @@ def _append_report_checks(
                     [REPORT], [REPORT_AGENT], "Present the verified metrology statements directly.", track="skill", severity="minor")
 
 
-def _append_axiom_checks(payloads, result, plan, channels, rows, report, findings):
+def _append_axiom_checks(payloads, result, plan, channels, rows, report, findings, *, has_standardized_plot):
     standardized = "standardized_residuals.png"
     registered = result.get("standardized_residual_plot")
-    if result and (not payloads.get(standardized, b"").startswith(b"\x89PNG\r\n\x1a\n")
-                   or registered != {"file": standardized, "kind": "standardized"}):
+    if result and (not has_standardized_plot or registered != {"file": standardized, "kind": "standardized"}):
         add_finding(findings, "MISSING_STANDARDIZED_RESIDUAL_PLOT", "delivery",
                     "Standardized residual figure or matching metadata is missing.",
                     [RESULT, standardized], [RUNTIME, REPLAY], "Publish the separate dimensionless residual figure.")
@@ -329,9 +331,9 @@ def _append_axiom_checks(payloads, result, plan, channels, rows, report, finding
         name = ch["channel_name"]
         fit = ch.get("primary_fit") or {}
         plan_comparison = (plan.get("model_comparisons") or {}).get(name) or {}
-        comparisons = ch.get("model_comparison") or plan_comparison.get("model_comparison", {})
+        comparisons = ch.get("model_comparison")
         has_cv = isinstance(comparisons, dict) and sum(
-            isinstance(candidate, dict) and _number(candidate.get("same_scale_loocv_rmse")) is not None
+            isinstance(candidate, dict) and (rmse := _number(candidate.get("same_scale_loocv_rmse"))) is not None and rmse >= 0
             for candidate in comparisons.values()
         ) >= 2
         legacy_pair = ch.get("primary_model") in _TRANSFORMED and (
@@ -341,12 +343,16 @@ def _append_axiom_checks(payloads, result, plan, channels, rows, report, finding
         for record, source in ((plan_channels.get(name, {}), PLAN), (plan_comparison, PLAN), (ch, RESULT)):
             if any(cross_space_r2_claim(str(record.get(field) or "")) for field in ("rationale", "comparison", "model_comparison")):
                 evidence.add(source)
-        if legacy_pair and not has_cv:
+        missing_cv = not has_cv and bool(evidence or legacy_pair)
+        if missing_cv:
             evidence.add(RESULT)
         if evidence:
+            code_defect = RESULT in evidence
+            problem = ("the result lacks valid same-scale LOOCV RMSE for two models" if missing_cv
+                       else "the comparison uses R² across transformed and original response scales")
             add_finding(findings, "CROSS_SPACE_R2_COMPARISON", "model_comparison",
-                        f"{name}: transformed and original-scale R² are used without a valid same-scale comparison.",
-                        sorted(evidence), [RUNTIME], "Compare original-response LOOCV on identical valid observations.")
+                        f"{name}: {problem}.", sorted(evidence), [RUNTIME] if code_defect else [REPORT_AGENT],
+                        "Compare original-response LOOCV on identical valid observations.", track="code" if code_defect else "skill")
 
         if ch.get("primary_model") == "exponential_arrhenius":
             pairs = [(x, y) for row in rows if (x := _number(row.get(result.get("x_column", "")))) is not None
@@ -370,13 +376,16 @@ def _append_axiom_checks(payloads, result, plan, channels, rows, report, finding
         errors = ch.get("local_error_summary") or fit.get("local_error_summary") or {}
         disclosures = [line for line in report.splitlines() if name.casefold() in line.casefold()]
         if (smoothed is not True or not method
-                or not all(key in errors for key in ("max_rel_error_pct", "max_abs_error", "worst_point_x"))
-                or not any(re.search(r"smooth|平滑", line, re.IGNORECASE) for line in disclosures)
-                or not any(re.search(r"worst|local (?:absolute |relative )?error|局部(?:绝对|相对)?误差", line,
-                                     re.IGNORECASE) for line in disclosures)):
+                or not all(key in errors for key in ("max_rel_error_pct", "max_abs_error", "worst_point_x"))):
             add_finding(findings, "UNDISCLOSED_SMOOTHING_LOCAL_ERROR", "local_error",
-                        f"{name}: smoother lacks local error evidence or report disclosure.",
-                        [RESULT, REPORT], [RUNTIME, REPORT_AGENT], "Publish the smoothing method and worst local errors.")
+                        f"{name}: the result lacks smoothing or local error evidence.",
+                        [RESULT], [RUNTIME], "Publish the smoothing method and worst local errors.")
+        elif (not any(re.search(r"smooth|平滑", line, re.IGNORECASE) for line in disclosures)
+              or not any(re.search(r"worst|local (?:absolute |relative )?error|局部(?:绝对|相对)?误差", line,
+                                   re.IGNORECASE) for line in disclosures)):
+            add_finding(findings, "UNDISCLOSED_SMOOTHING_LOCAL_ERROR", "local_error",
+                        f"{name}: the report omits the verified smoothing method or local error.",
+                        [REPORT], [REPORT_AGENT], "Disclose the published smoothing method and worst local errors.", track="skill")
 
 
 def _append_cross_channel_ranking_checks(result, channels, report, findings):
@@ -486,8 +495,9 @@ def deterministic_checks(payloads: dict[str, bytes], digests: dict[str, str]) ->
                 if isinstance(ch, dict) and isinstance(ch.get("channel_name"), str)]
     _append_fit_checks(result, channels, rows, findings)
     _append_alpha_checks(result, channels, findings)
-    _append_report_checks(report, result, plan, channels, rows, findings)
-    _append_axiom_checks(payloads, result, plan, channels, rows, report, findings)
+    has_standardized_plot = payloads.get("standardized_residuals.png", b"").startswith(b"\x89PNG\r\n\x1a\n")
+    _append_report_checks(report, result, plan, channels, rows, findings, has_standardized_plot=has_standardized_plot)
+    _append_axiom_checks(payloads, result, plan, channels, rows, report, findings, has_standardized_plot=has_standardized_plot)
     _append_cross_channel_ranking_checks(result, channels, report, findings)
     _append_clause_checks(_object(payloads, RULE_BUNDLE, findings), result, channels, findings)
     _append_outlier_value_checks(result, channels, rows, report, findings)

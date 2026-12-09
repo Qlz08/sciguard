@@ -354,6 +354,16 @@ def test_independent_audit_rejects_wrong_residual_label_and_ranking(tmp_path):
     report.write_text(prefix + "![Raw Residuals (y - y_hat)](fit_residuals.png)\n"
                       "Precise has the highest R^2 and the lowest linear LOOCV RMSE.", encoding="utf-8")
     assert _run(sandbox, dataset, output, audit, audit=True)["hard_failures"] == []
+    report.write_text(prefix + "各通道拟合残差与标准化残差组合图见 fit_residuals.png（原始残差 y - y_hat）"
+                      "与 standardized_residuals.png（无量纲标准化残差）。", encoding="utf-8")
+    assert _run(sandbox, dataset, output, audit, audit=True)["hard_failures"] == []
+    report.write_text(prefix + "fit_residuals.png（标准化残差）与 standardized_residuals.png（无量纲标准化残差）。",
+                      encoding="utf-8")
+    assert any("raw residual plot" in failure for failure in _run(sandbox, dataset, output, audit, audit=True)["hard_failures"])
+    (output / "standardized_residuals.png").unlink()
+    report.write_text(prefix + "![Residuals](fit_residuals.png)\nThe residual plot displays standardized residuals.",
+                      encoding="utf-8")
+    assert any("raw residual plot" in failure for failure in _run(sandbox, dataset, output, audit, audit=True)["hard_failures"])
 
 
 

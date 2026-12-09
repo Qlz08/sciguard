@@ -29,6 +29,7 @@ from .metrology import (
     outlier_clause_deviations,
     outlier_prescriptions,
     output_units_homogeneous,
+    raw_residual_plot_mislabeled,
     report_outlier_method_conflicts,
     report_sentences,
     scoped_report_sentences,
@@ -3509,7 +3510,8 @@ if compute_res.get("glyph_warnings"):
 if not plot_path.exists() or plot_path.stat().st_size < 1024:
     hard_failures.append("Plot fit_residuals.png missing or too small")
 standardized_path = out_dir / "standardized_residuals.png"
-if (not standardized_path.is_file() or standardized_path.stat().st_size == 0
+has_standardized_plot = standardized_path.is_file() and standardized_path.stat().st_size > 0
+if (not has_standardized_plot
         or compute_res.get("standardized_residual_plot") != {"kind": "standardized", "file": standardized_path.name}
         or compute_res.get("residual_plot") != {"kind": "raw", "file": plot_path.name}):
     hard_failures.append("Missing residual plot artifact or inconsistent raw/standardized plot metadata")
@@ -3518,7 +3520,7 @@ if not report_path.exists():
     hard_failures.append("report_draft.md missing")
 else:
     rpt = report_path.read_text(encoding="utf-8")
-    hard_failures.extend(verify_residual_and_ranking_claims(rpt, compute_res))
+    hard_failures.extend(verify_residual_and_ranking_claims(rpt, compute_res, has_standardized_plot=has_standardized_plot))
     hard_failures.extend(heterogeneous_rmse_claims(rpt, act_channels_list))
     hard_failures.extend(report_outlier_method_conflicts(rpt, act_channels_list))
     if PLAN["experiment_type"] == "multi_sensor_thermometry":
@@ -3752,7 +3754,7 @@ def build_analysis_plan_audit_script(
         .replace("__INSTRUMENTS_STR__", json.dumps(json.dumps(instruments or {}, ensure_ascii=False)))
     )
     verification = "\n".join(inspect.getsource(helper) for helper in (
-        report_sentences, affirmative_mentions, channel_mentions, scoped_report_sentences,
+        report_sentences, affirmative_mentions, channel_mentions, scoped_report_sentences, raw_residual_plot_mislabeled,
         verify_residual_and_ranking_claims, report_outlier_method_conflicts, heterogeneous_rmse_claims, outlier_prescriptions,
     ))
     return inspect.getsource(secrets) + _math_runtime_for(plan, audit=True) + verification + "\n" + body
