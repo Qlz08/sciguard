@@ -25,6 +25,7 @@ from ..kernel.schemas import (
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.metrology import (
     GRUBBS_REPORT_DETAIL_LIMIT,
+    channel_mentions,
     format_grubbs_exclusion_disclosure,
     format_grubbs_retention_disclosure,
     grubbs_report_examples,
@@ -58,6 +59,7 @@ def _normalize_uncertainty_tables(report: str, compute: dict[str, Any]) -> str:
                if ch.get("channel_name")}
     by_name.update({node["name"]: node.get("u_c_status") for key in ("repeat_group_results", "static_param_results")
                     for node in compute.get(key) or []})
+    indirect = {row["symbol"]: row for row in compute.get("indirect_results") or []}
     combined_label = re.compile(r"(?<![a-z])u_?c(?:_(?:raw|formatted|rounded))?(?![a-z])|合成(?:标准)?不确定度|combined(?:standard)?uncertainty")
     for index, line in enumerate(lines):
         if "|" not in line:
@@ -79,10 +81,17 @@ def _normalize_uncertainty_tables(report: str, compute: dict[str, Any]) -> str:
                         combined_columns.add(position)
         elif not re.fullmatch(r"\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*", line):
             position = int(not cells[0].strip())
-            identity = cells[position].strip(" " + chr(96) + "*$")
-            missing = by_name.get(identity, compute.get("u_c_status")) == "not_evaluated"
+            identity = cells[position].strip(" `*$")
+            symbols = channel_mentions(identity, indirect) if identity not in by_name else set()
+            derived = indirect.get(identity) or (indirect[next(iter(symbols))] if len(symbols) == 1 else None)
+            status = derived.get("u_c_status") if derived else by_name.get(identity, compute.get("u_c_status"))
+            missing = status == "not_evaluated"
             for col in columns:
-                if col < len(cells) and (_uncertainty_cell(cells[col]) == "N/A" or (col in combined_columns and missing)):
+                if col >= len(cells):
+                    continue
+                if col in combined_columns and derived and status == "evaluated":
+                    cells[col] = f" {_uncertainty_cell(derived.get('u_c_formatted'))} "
+                elif _uncertainty_cell(cells[col]) == "N/A" or (col in combined_columns and missing):
                     cells[col] = " N/A "
             if missing and position + 1 < len(cells) and combined_label.search(
                 re.sub(r"[\s{}]", "", identity).casefold()
@@ -511,7 +520,9 @@ class ReportAgent(BaseAgent):
         )
         if compute_data.get("u_b_status") == "not_evaluated":
             mandatory_disclosures.append(
-                "Show u_B and u_c as N/A in tables and disclose not evaluated (missing instrument ledger). The formatted pair uses the A-only standard error when u_c is absent. Never present that pair as combined uncertainty."
+                "Show the primary result's u_B and u_c as N/A in tables and disclose not evaluated (missing instrument ledger). "
+                "The primary result's formatted pair uses the A-only standard error. Label it accordingly. "
+                "Use each derived quantity's own uncertainty status and quote any evaluated u_c from its record."
             )
         if compute_data.get("channel_results"):
             mandatory_disclosures.append(
@@ -712,6 +723,15 @@ class ReportAgent(BaseAgent):
                 or ("阶段 B" not in markdown_report)
             ):
                 markdown_report += self._build_verified_bundle_appendix(compute_data)
+
+        if indirect := compute_data.get("indirect_results"):
+            markdown_report += (
+                "\n\n## 核定派生结果\n\n| 符号 | 派生值 | 单位 | $u_c$ |\n"
+                "| --- | --- | --- | --- |\n"
+            )
+            for row in indirect:
+                u_c = _uncertainty_cell(row.get("u_c_formatted"))
+                markdown_report += f"| `{row['symbol']}` | {row['value_formatted']} | {row['unit']} | {u_c} |\n"
 
         indirect_rows = compute_data.get("indirect_formula_results") or []
         if indirect_rows:

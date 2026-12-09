@@ -978,16 +978,32 @@ def report_combined_uncertainty_conflicts(report, result):
             statuses.setdefault(alias.casefold(), []).append(unavailable or not evaluated)
 
     aliases = {alias for alias, flags in statuses.items() if alias and (len(alias) > 1 or alias not in {"t", "ω"})}
-    uc = r"(?:\bu_?\{?c\}?|合成(?:标准)?不确定度|combined (?:standard )?uncertainty)"
-    assigned = r"[+−-]?(?:\d|\.\d)|u_?\{?a\}?\b"
+    uc = r"(?:\bu_?(?:\{c\}|c)(?:_(?:raw|formatted|rounded))?(?![a-z0-9_])|合成(?:标准)?不确定度|combined (?:standard )?uncertainty)"
+    assigned = r"[+−±-]?\s*(?:\d|\.\d)|u_?(?:\{a\}|a)(?![a-z0-9_])"
     quantity_label = rf"{uc}(?:\s*\(([^)]+)\))?"
-    claim = rf"{quantity_label}\s*(?:(?:=|为|置为|[:：])\s*(?:{assigned})|已评估|\b(?:has been |was |is )evaluated\b)"
+    claim = rf"{quantity_label}\s*(?:(?:=|为|置为|[:：]|\bis\b)\s*(?:{assigned})|已评估|\b(?:has been |was |is )evaluated\b)"
     sections = {}
+    contrast = r"\||\b(?:while|whereas|but)\b|但(?:是)?|而(?=\s*(?:主|派生|[A-Za-zαω]))"
+    clause_break = r"[,，]"
+
+    def mentions(context):
+        # Variables on the right of a formula are inputs to its reported quantity.
+        context = re.sub(r"=\s*[\w.\\]+(?:\s*[*×/^+−-]+\s*[\w.\\]+)+", " ", context)
+        owners = channel_mentions(context, aliases)
+        if "t" in statuses and re.search(r"(?<![a-zA-Z0-9_])T(?![a-zA-Z0-9_])", context):
+            owners.add("t")
+        return owners
 
     def check(qualifier, context):
         owners = channel_mentions(qualifier, statuses) if qualifier else set()
         if not owners:
-            owners = channel_mentions(context, aliases)
+            clauses = re.split(clause_break, context, flags=re.IGNORECASE)
+            owners = mentions(clauses[-1])
+            for prior in reversed(clauses[:-1]):
+                if owners:
+                    break
+                # A preceding formula introduces the quantity on its left-hand side.
+                owners = mentions(prior.partition("=")[0])
         if not owners and sections:
             owners = next(reversed(sections.values()))
         return any(any(statuses[owner]) for owner in owners) if owners else main_unavailable
@@ -996,10 +1012,10 @@ def report_combined_uncertainty_conflicts(report, result):
         if heading := re.match(r"^\s*(#{1,6})\s+", line):
             level = len(heading[1])
             sections = {depth: owners for depth, owners in sections.items() if depth < level}
-            if owners := channel_mentions(line, aliases):
+            if owners := mentions(line):
                 sections[level] = owners
         if cells:
-            owner = " ".join(cells[:2])
+            owner = cells[0] if mentions(cells[0]) else " ".join(cells[:2])
             for header, cell in zip(headers, cells):
                 label = re.match(quantity_label, header, re.IGNORECASE)
                 if label and re.match(assigned, cell, re.IGNORECASE) and check(label[1], owner):
@@ -1008,7 +1024,7 @@ def report_combined_uncertainty_conflicts(report, result):
                 line = f"{cells[0]} = {cells[1]}"
         for sentence in report_sentences(line):
             for match in affirmative_mentions(claim, sentence):
-                context = re.split(r"\||\b(?:while|whereas|but)\b|但(?:是)?|而(?=主|派生)", sentence[:match.start()], flags=re.IGNORECASE)[-1]
+                context = re.split(contrast, sentence[:match.start()], flags=re.IGNORECASE)[-1]
                 if check(match[1], context):
                     return ["Report assigns an evaluated combined uncertainty with an unevaluated component."]
     return []
