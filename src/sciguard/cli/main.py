@@ -73,6 +73,7 @@ from sciguard.tools.format_tools import (
     run_controlled_format_pipeline,
 )
 
+from .autofix import add_autofix_arguments, run_autofix_cli
 from .evolve import add_evolve_arguments, run_evolve
 from .review import add_review_arguments, run_review
 
@@ -1737,6 +1738,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     _add_run_arguments(subcommands.add_parser("run", help="Prepare or analyze a validated catalog dataset"))
     add_review_arguments(subcommands.add_parser("review", help="Independently review public delivery artifacts"))
     add_evolve_arguments(subcommands.add_parser("evolve", help="Propose, evaluate and monitor skill versions"))
+    add_autofix_arguments(subcommands.add_parser("autofix", help="Repair code defects in an isolated worktree"))
     args = parser.parse_args(argv)
     if args.command == "evolve" and args.evolve_action == "propose" and args.review_report is None and args.candidate_version is None:
         parser.error("evolve propose requires --candidate-version without --review-report")
@@ -1753,6 +1755,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_evolve(args)
     if args.command == "review":
         return run_review(args)
+    if args.command == "autofix":
+        return run_autofix_cli(args)
     ui = WorkbenchUI(force_plain=args.plain)
     ui.banner()
 

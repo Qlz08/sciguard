@@ -20,6 +20,8 @@ PROTECTED_PATHS = (
     "src/sciguard/kernel/llm_client.py", "src/sciguard/discovery/_http.py", "src/sciguard/discovery/_zenodo_http.py",
     "src/sciguard/evolver/gatekeeper.py", "src/sciguard/evolver/monitor_rollback.py",
     "src/sciguard/evolver/proposer.py", "src/sciguard/evolver/triage.py", "src/sciguard/cli/evolve.py", "src/sciguard/review/",
+    "src/sciguard/autofix/", "src/sciguard/cli/autofix.py", "src/sciguard/cli/main.py", "src/sciguard/kernel/engine.py",
+    "src/sciguard/__init__.py",
 )
 
 
@@ -143,7 +145,7 @@ def evaluate_patch_anticheat(changed_files: dict[str, tuple[str, str]], policy: 
         if any(path == target or directory and path.startswith(target + "/") for target, directory in protected):
             violations.append(Violation("PROTECTED_PATH", path, "Patch changes a protected path"))
         matcher = difflib.SequenceMatcher(None, _significant_lines(old), _significant_lines(new), autojunk=False)
-        changed_lines += sum(j2 - j1 for op, _, _, j1, j2 in matcher.get_opcodes() if op in {"insert", "replace"})
+        changed_lines += sum(max(i2 - i1, j2 - j1) for op, i1, i2, j1, j2 in matcher.get_opcodes() if op != "equal")
         if not path.endswith(".py"):
             continue
         try:
@@ -161,7 +163,7 @@ def evaluate_patch_anticheat(changed_files: dict[str, tuple[str, str]], policy: 
                 if _special_case(branch.test) and _bypasses_check(branch):
                     violations.append(Violation("SPECIAL_CASE_BYPASS", path, "Fixture or sample selector bypasses a check", branch.lineno))
     if changed_lines > limit:
-        violations.append(Violation("DIFF_BUDGET", "", f"{changed_lines} added or modified code lines exceed {limit}"))
+        violations.append(Violation("DIFF_BUDGET", "", f"{changed_lines} changed code lines exceed {limit}"))
     return AntiCheatReport(not violations, violations, changed_lines)
 
 

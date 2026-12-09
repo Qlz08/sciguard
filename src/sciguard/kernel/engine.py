@@ -40,6 +40,7 @@ from .config import (
 )
 from .gateway import ToolGateway
 from .llm_client import LLMClient
+from .sandbox import sandbox_container_prefix
 from .schemas import (
     ApprovalToken,
     AuditDecision,
@@ -150,7 +151,7 @@ class SciGuardEngine:
     def _cleanup_sandbox_containers() -> list[str]:
         """Kill/remove any lingering sciguard-sbx-* Docker containers on cancellation."""
         ps = subprocess.run(
-            ["docker", "ps", "-aq", "--filter", "name=sciguard-sbx-"],
+            ["docker", "ps", "-aq", "--filter", f"name=^/{sandbox_container_prefix()}"],
             capture_output=True,
             text=True,
             timeout=10,

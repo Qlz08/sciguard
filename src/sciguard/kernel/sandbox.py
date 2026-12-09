@@ -18,6 +18,14 @@ from .config import Settings, load_sandbox_policy
 from .schemas import SandboxErrorCode, SandboxResult, SandboxUnavailableError
 
 
+def sandbox_container_prefix() -> str:
+    """Name autofix containers so one job can clean up only its own runs."""
+    scope = os.environ.get("SCIGUARD_AUTOFIX_SCOPE", "")
+    if len(scope) == 32 and all(char in "0123456789abcdef" for char in scope):
+        return f"sciguard-sbx-{scope}-"
+    return "sciguard-sbx-"
+
+
 def format_stderr_excerpt(
     stderr: str,
     head_chars: int = 300,
@@ -215,7 +223,7 @@ class DockerSandbox:
         resolved_in.mkdir(parents=True, exist_ok=True)
         resolved_out.mkdir(parents=True, exist_ok=True)
 
-        container_name = f"sciguard-sbx-{uuid4().hex[:12]}"
+        container_name = f"{sandbox_container_prefix()}{uuid4().hex[:12]}"
         start = time.monotonic()
 
         with tempfile.TemporaryDirectory(prefix="sciguard_script_") as tmp_dir:
