@@ -132,7 +132,8 @@ with patch.object(optimize, "curve_fit", side_effect=fail_joint):
     assert primary_uncertainty_dimension_failures(result) == []
     assert result["primary_unit"] == result["u_a_unit"] == result["u_c_unit"] == "cm-1"
     assert result["primary_value_raw"] == pytest.approx(720, abs=0.06)
-    assert result["u_c_raw"] > 0
+    assert result["u_a_raw"] > 0
+    assert result["u_c_raw"] is None and result["u_c_status"] == "not_evaluated"
     for channel, scale in zip(result["channel_results"], (1, 0.8)):
         fit = channel["primary_fit"]
         assert fit["fit_method"] == "joint"
@@ -233,7 +234,7 @@ def test_rev_one_spectrum_engine_audits_exclusions_without_rework(tmp_path: Path
                         "dominant_peak_area", "fwhm_unit"} <= channel.keys()
             response = {"markdown_report": (
                 "# Raman spectrum\n\n"
-                f"[V3-CL-05] {compute['primary_value_formatted']} ± {compute['u_c_formatted']} {compute['primary_unit']}\n\n"
+                f"[V3-CL-05] {compute['primary_value_formatted']} ± {compute['u_a_formatted']} {compute['primary_unit']}\n\n"
                 f"{POLICY}\n\n{', '.join(header[-2:])}\n\n![Residuals](fit_residuals.png)\n"
             )}
         elif step == SopStep.SOP_05_AUDIT_VERIFY:

@@ -130,7 +130,7 @@ def test_irregular_damped_fit_residuals_and_sympy_in_docker(tmp_path: Path) -> N
     result = _compute(sandbox, dataset, plan, out_dir)
     assert result["primary_unit"] == result["u_a_unit"] == result["u_c_unit"] == "s"
     assert result["primary_value_raw"] == pytest.approx(period, rel=0.01)
-    assert result["u_c_raw"] == pytest.approx(result["u_a"], rel=1e-12)
+    assert result["u_c_raw"] is None and result["u_c_status"] == "not_evaluated"
     pfit = result["channel_results"][0]["primary_fit"]
     assert pfit["params"]["gamma"] == pytest.approx(gamma, rel=0.05)
     assert pfit["params"]["omega"] == pytest.approx(omega, rel=0.01)

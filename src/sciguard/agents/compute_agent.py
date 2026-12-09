@@ -24,7 +24,7 @@ from ..kernel.schemas import (
 )
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.analysis_plan_runtime import build_analysis_plan_compute_script
-from ..metrology.metrology import format_value_with_uncertainty
+from ..metrology.metrology import combined_uncertainty_fields, format_value_with_uncertainty
 from ..metrology.replay import DATASET_NAME
 from ..tools.compute_tools import compute_read_dataset, compute_run_sandbox
 from ..tools.db_tools import db_list_active_instruments
@@ -150,8 +150,8 @@ class ComputeAgent(BaseAgent):
             policy_notes.append(
                 "POLICY = data_only_no_ledger: Do NOT drop or exclude rows for empty device_id / timer_id / therm_id! "
                 "Keep ALL measurement rows (missing_metadata_records=[]). Compute Type A uncertainty u_a only, "
-                "set u_b = null, u_b_status = not_evaluated and u_c_raw = u_a, and write 'instrument_metadata_policy': 'data_only_no_ledger' and "
-                "'policy_warning': '本数据集声明为无仪器台账纯数据表，已保留全部测量点，合成不确定度仅基于 u_A 评估，未计入仪器台账 u_B。' in compute_result.json."
+                "set u_b and u_c fields to null and both statuses to not_evaluated. Write 'instrument_metadata_policy': 'data_only_no_ledger' and "
+                "'policy_warning': '本数据集声明为无仪器台账纯数据表，已保留全部测量点，仅评估 A 类不确定度，仪器台账 B 类及合成标准不确定度均未评估。' in compute_result.json."
             )
 
         llm_context = {
@@ -312,6 +312,14 @@ class ComputeAgent(BaseAgent):
                         u_b_basis="not evaluated (missing instrument ledger)", uncertainty_basis="type_a_only",
                     )
                     result_path.write_text(json.dumps(parsed_result, ensure_ascii=False, indent=2), encoding="utf-8")
+                for record in (parsed_result, *(parsed_result.get("channel_results") or [])):
+                    if (request.instrument_metadata_policy == "data_only_no_ledger"
+                            or record.get("u_b") is None or record.get("u_b_status") == "not_evaluated"):
+                        record.update(
+                            u_b=None, u_b_status="not_evaluated", u_b_formatted=None,
+                            **combined_uncertainty_fields(None, None, format_value_with_uncertainty, None),
+                        )
+                result_path.write_text(json.dumps(parsed_result, ensure_ascii=False, indent=2), encoding="utf-8")
                 # Enforce deterministic V3-CL-05 Decimal rounding & aligned formatting strings
                 p_raw = parsed_result.get("primary_value_raw")
                 uc_raw = parsed_result.get("u_c_raw")

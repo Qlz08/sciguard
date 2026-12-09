@@ -43,6 +43,7 @@ def _delivery(tmp_path, case="none"):
         "primary_value_raw": 2.0, "x_column": "temperature", "x_unit_literal": "℃",
         "y_columns": ["Precise", "Noisy"], "channel_results": channels,
         "u_b": None, "u_b_status": "not_evaluated",
+        "standardized_residual_plot": {"kind": "standardized", "file": "standardized_residuals.png"},
     }
     if case in {"code", "mixed", "tier2_mixed"}:
         result.update(u_b=0, u_b_status="evaluated")
@@ -53,6 +54,7 @@ def _delivery(tmp_path, case="none"):
     _json(output / "provenance.json", {"source": "synthetic"})
     (output / "compute_script.py").write_text("print('fixture')\n", encoding="utf-8")
     (output / "fit_residuals.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(25))
+    (output / "standardized_residuals.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(25))
     report = "Precise has the highest R^2.\n![Raw residuals](fit_residuals.png)\n"
     if case in {"skill", "mixed"}:
         report = "Noisy is the best linear channel.\n![Standardized residuals](fit_residuals.png)\n"
@@ -170,7 +172,7 @@ def test_review_replay_uses_an_allowlisted_snapshot_and_reports_failure(tmp_path
 
     def verifier(snapshot, sandbox):
         assert snapshot != delivery and {path.name for path in snapshot.iterdir()} == (
-            set(before) - {"fit_residuals.png", "task_hidden.jsonl", "report_agent.md"}
+            set(before) - {"fit_residuals.png", "standardized_residuals.png", "task_hidden.jsonl", "report_agent.md"}
         )
         assert sandbox is injected
         raise ValueError("Synthetic replay mismatch")
@@ -210,6 +212,10 @@ for name in ("Precise", "Noisy"):
     slope = linear_regression(x, [float(row[name]) for row in rows]).slope
     channels.append({"channel_name": name, "primary_fit": {"primary_param": slope}})
 result = {"primary_value_raw": channels[0]["primary_fit"]["primary_param"], "channel_results": channels}
+for key, file, kind in (("residual_plot", "fit_residuals.png", "raw"),
+                        ("standardized_residual_plot", "standardized_residuals.png", "standardized")):
+    result[key] = {"file": file, "kind": kind}
+    (output / file).write_bytes(bytes.fromhex("89504e470d0a1a0a"))
 (output / "compute_result.json").write_text(json.dumps(result), encoding="utf-8")
 """, encoding="utf-8",
     )
@@ -345,3 +351,63 @@ def test_anticheat_blocks_regressions(path, source, rule):
     result = evaluate_patch_anticheat({path: ("", source)}, POLICY)
     assert not result.passed
     assert rule in {violation.rule_id for violation in result.violations}
+
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("clean", {}),
+    ("comparison", {"CROSS_SPACE_R2_COMPARISON": "code", "UNFLAGGED_INV_T_CURVATURE": "code"}),
+    ("combined", {"UC_POPULATED_WITHOUT_UB": "code"}),
+    ("method", {"OUTLIER_METHOD_MISMATCH": "skill"}),
+    ("plot", {"MISSING_STANDARDIZED_RESIDUAL_PLOT": "code"}),
+    ("metadata", {"MISSING_STANDARDIZED_RESIDUAL_PLOT": "code"}),
+    ("smoothing", {"UNDISCLOSED_SMOOTHING_LOCAL_ERROR": "code"}),
+    ("mixed", {"UC_POPULATED_WITHOUT_UB": "code", "OUTLIER_METHOD_MISMATCH": "skill"}),
+])
+def test_deterministic_review_enforces_metrology_axioms(tmp_path, capsys, case, expected):
+    delivery = _delivery(tmp_path)
+    result_path = delivery / "compute_result.json"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    first, second = result["channel_results"]
+    first.update(
+        primary_model="exponential_arrhenius",
+        outlier_method="externally_studentized_residual_bonferroni",
+        outlier_method_label="Externally studentized residuals with Bonferroni correction",
+        model_comparison={"constant_b": {"same_scale_loocv_rmse": 0.2},
+                          "quadratic_inv_t": {"same_scale_loocv_rmse": 0.01}},
+    )
+    first["primary_fit"].update(inv_t_curvature={"detected": True},
+                                model_approximation_status="first_order_constant_b_approximation")
+    second.update(primary_model="piecewise_spline", smoothing_applied=True, smoothing_method="local_linear_blend",
+                  local_error_summary={"max_rel_error_pct": 21, "max_abs_error": 4.2, "worst_point_x": 2})
+    prose = "Noisy uses smoothing. Worst local error at x = 2 is 21% (4.2 V).\n"
+    if case == "comparison":
+        first["model_comparison"] = {}
+        first["primary_fit"].pop("model_approximation_status")
+        _json(delivery / "analysis_plan.json", {"plan": {"channel_plans": [
+            {"channel_name": "Precise", "rationale": "r2_log 0.999 exceeds raw_scale_r2 0.91"},
+        ]}})
+    if case in {"combined", "mixed"}:
+        result["u_c_raw"] = 0.1
+    if case in {"method", "mixed"}:
+        prose += "Precise used two-sided Grubbs.\n"
+    if case == "plot":
+        (delivery / "standardized_residuals.png").unlink()
+    if case == "metadata":
+        result.pop("standardized_residual_plot")
+    if case == "smoothing":
+        second.pop("local_error_summary")
+        prose = "Noisy has excellent overall fit quality.\n"
+    _json(result_path, result)
+    (delivery / "report_draft.md").write_text(prose, encoding="utf-8")
+    before = _digests(delivery)
+    target = tmp_path / "review.json"
+    assert main(["review", str(delivery), "--deterministic-only", "--output", str(target)]) == 0
+    capsys.readouterr()
+    review = ReviewReport.model_validate_json(target.read_bytes())
+    assert {finding.rule_id: finding.track for finding in review.findings} == expected
+    assert all(finding.risk_tier == ("tier2" if finding.track == "code" else "none") for finding in review.findings)
+    assert review.root_cause_track == ("mixed" if case == "mixed" else next(iter(expected.values()), "none"))
+    assert _digests(delivery) == before
+    if case != "plot":
+        assert review.artifact_digests["standardized_residuals.png"] == before["standardized_residuals.png"]

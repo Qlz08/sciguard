@@ -12,8 +12,13 @@ from itertools import pairwise
 from typing import Any
 
 from ..kernel.secrets import redact_secret_patterns
-from ..metrology.curvature import curvature_features
-from ..metrology.metrology import temperature_scale, verify_residual_and_ranking_claims
+from ..metrology.curvature import arrhenius_comparison, curvature_features
+from ..metrology.metrology import (
+    cross_space_r2_claim,
+    report_outlier_method_conflicts,
+    temperature_scale,
+    verify_residual_and_ranking_claims,
+)
 from .schemas import FORMATTING, REPORT_AGENT, Finding, Severity, Track
 
 RESULT = "compute_result.json"
@@ -278,6 +283,85 @@ def _append_report_checks(
                     [REPORT], [REPORT_AGENT], "Present the verified metrology statements directly.", track="skill", severity="minor")
 
 
+def _append_axiom_checks(payloads, result, plan, channels, rows, report, findings):
+    standardized = "standardized_residuals.png"
+    registered = result.get("standardized_residual_plot")
+    if result and (not payloads.get(standardized, b"").startswith(b"\x89PNG\r\n\x1a\n")
+                   or registered != {"file": standardized, "kind": "standardized"}):
+        add_finding(findings, "MISSING_STANDARDIZED_RESIDUAL_PLOT", "delivery",
+                    "Standardized residual figure or matching metadata is missing.",
+                    [RESULT, standardized], [RUNTIME, REPLAY], "Publish the separate dimensionless residual figure.")
+
+    for conflict in report_outlier_method_conflicts(report, channels):
+        add_finding(findings, "OUTLIER_METHOD_MISMATCH", "scientific_narrative", conflict,
+                    [REPORT, RESULT], [REPORT_AGENT], "Use the diagnostic label from the calculation.", track="skill")
+
+    records = [("main", result), *[(ch["channel_name"], ch) for ch in channels]]
+    records += [(f"{name} alpha", record["derived_alpha"]) for name, record in records
+                if isinstance(record.get("derived_alpha"), dict) and "u_a_raw" in record["derived_alpha"]]
+    for name, record in records:
+        if (record.get("u_b_status") == "not_evaluated" or record.get("u_b") is None) and any(
+            _number(record.get(key)) is not None for key in ("u_c", "u_c_raw", "u_c_formatted")
+        ):
+            add_finding(findings, "UC_POPULATED_WITHOUT_UB", "uncertainty",
+                        f"{name}: combined uncertainty is populated with no evaluated u_B.",
+                        [RESULT], [RUNTIME], "Set u_c fields to null and retain the separately evaluated u_A.")
+
+    script = payloads.get(SCRIPT, b"").decode("utf-8-sig", errors="replace")
+    calls_node_smoothing = len(re.findall(r"(?m)^(?!\s*def\s).*\b(?:_smooth_local_knots|median_filter)\s*\(", script)) > 0
+    planner = plan.get("plan") or plan
+    plan_channels = {c["channel_name"]: c for c in planner.get("channel_plans") or []
+                     if isinstance(c, dict) and c.get("channel_name")}
+    for ch in channels:
+        name = ch["channel_name"]
+        fit = ch.get("primary_fit") or {}
+        rationale = str(plan_channels.get(name, {}).get("rationale") or "")
+        if name.casefold() in str(planner.get("planner_notes", "")).casefold():
+            rationale += "\n" + str(planner["planner_notes"])
+        comparisons = ch.get("model_comparison") or (plan.get("model_comparisons") or {}).get(name, {}).get("model_comparison", {})
+        has_cv = isinstance(comparisons, dict) and sum(
+            isinstance(candidate, dict) and _number(candidate.get("same_scale_loocv_rmse")) is not None
+            for candidate in comparisons.values()
+        ) >= 2
+        legacy_pair = ch.get("primary_model") in _TRANSFORMED and (
+            _number(fit.get("r2_log")) is not None and _number((ch.get("comparison_fit") or {}).get("r2")) is not None
+        )
+        if cross_space_r2_claim(rationale) or (legacy_pair and not has_cv):
+            add_finding(findings, "CROSS_SPACE_R2_COMPARISON", "model_comparison",
+                        f"{name}: transformed and original-scale R² are used without a valid same-scale comparison.",
+                        [PLAN, RESULT], [RUNTIME], "Compare original-response LOOCV on identical valid observations.")
+
+        if ch.get("primary_model") == "exponential_arrhenius":
+            pairs = [(x, y) for row in rows if (x := _number(row.get(result.get("x_column", "")))) is not None
+                     and (y := _number(row.get(name))) is not None]
+            independent = arrhenius_comparison(
+                *zip(*pairs), celsius=temperature_scale(result.get("x_unit_literal")) != "K",
+            ) if pairs else {}
+            flagged = any((source.get("inv_t_curvature") or {}).get("detected") is True for source in (fit, ch, independent))
+            if flagged and fit.get("model_approximation_status", ch.get("model_approximation_status")) != (
+                "first_order_constant_b_approximation"
+            ):
+                add_finding(findings, "UNFLAGGED_INV_T_CURVATURE", "model_comparison",
+                            f"{name}: a systematic inverse-temperature curvature signal lacks the constant-B approximation label.",
+                            [RESULT, DATASET], [RUNTIME], "Disclose the first-order approximation and original-scale LOOCV errors.")
+
+        method = fit.get("smoothing_method") or ch.get("smoothing_method")
+        smoothed = ch.get("smoothing_applied", fit.get("smoothing_applied"))
+        model_smooths = ch.get("primary_model") in {"piecewise_spline", "asymmetric_peak"} and calls_node_smoothing
+        if not (smoothed is True or (smoothed is None and method) or model_smooths):
+            continue
+        errors = ch.get("local_error_summary") or fit.get("local_error_summary") or {}
+        disclosures = [line for line in report.splitlines() if name.casefold() in line.casefold()]
+        if (smoothed is not True or not method
+                or not all(key in errors for key in ("max_rel_error_pct", "max_abs_error", "worst_point_x"))
+                or not any(re.search(r"smooth|平滑", line, re.IGNORECASE) for line in disclosures)
+                or not any(re.search(r"worst|local (?:absolute |relative )?error|局部(?:绝对|相对)?误差", line,
+                                     re.IGNORECASE) for line in disclosures)):
+            add_finding(findings, "UNDISCLOSED_SMOOTHING_LOCAL_ERROR", "local_error",
+                        f"{name}: smoother lacks local error evidence or report disclosure.",
+                        [RESULT, REPORT], [RUNTIME, REPORT_AGENT], "Publish the smoothing method and worst local errors.")
+
+
 def deterministic_checks(payloads: dict[str, bytes], digests: dict[str, str]) -> tuple[list[Finding], dict]:
     findings: list[Finding] = []
     result = _object(payloads, RESULT, findings)
@@ -290,4 +374,5 @@ def deterministic_checks(payloads: dict[str, bytes], digests: dict[str, str]) ->
     _append_fit_checks(result, channels, rows, findings)
     _append_alpha_checks(result, channels, findings)
     _append_report_checks(report, result, plan, channels, rows, findings)
+    _append_axiom_checks(payloads, result, plan, channels, rows, report, findings)
     return findings, {"result": result, "report": report, "columns": list(rows[0]) if rows else [], "row_count": len(rows)}

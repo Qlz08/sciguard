@@ -116,7 +116,11 @@ def test_missing_cell_and_missing_ledger_keep_uncertainty_honest(tmp_path):
     assert result["u_b"] is None and result["u_b_status"] == "not_evaluated"
     assert channel["u_b"] is None and channel["u_b_status"] == "not_evaluated"
     assert result["uncertainty_basis"] == "regression_standard_error"
-    assert result["u_c_raw"] == channel["primary_fit"]["slope_stderr"]
+    for record in (result, channel):
+        assert record["u_c"] is record["u_c_raw"] is record["u_c_formatted"] is None
+        assert record["u_c_status"] == "not_evaluated"
+        assert record["u_a_raw"] == channel["primary_fit"]["slope_stderr"]
+        assert record["u_a_basis"] == "regression_standard_error"
     assert result["primary_quantity"] == "slope" and result["primary_unit"] == "kΩ/℃"
 
 
@@ -217,6 +221,7 @@ def test_multichannel_rtd_alpha_audit_replay_and_report(tmp_path, temperature_he
     assert "derived_alpha" not in by_channel["PTC/Ω"]
     assert "derived_alpha" not in by_channel["NTC/kΩ"]
     assert alpha["value_raw"] == pytest.approx(0.003900, abs=1e-8)
+    assert alpha["u_c"] is None and alpha["u_c_status"] == "not_evaluated"
     assert alpha["unit"] == "℃^-1" and alpha["formula"] == "m / R_0" and alpha["symbol"] == "alpha"
     fit = rtd["primary_fit"]
     m = fit["slope"]
@@ -234,8 +239,12 @@ def test_multichannel_rtd_alpha_audit_replay_and_report(tmp_path, temperature_he
     report = (out / "report_draft.md").read_text(encoding="utf-8")
     assert f"{alpha['formatted']} ℃^-1" in report
     assert "| PTC/Ω | N/A | N/A | N/A |" in report
-    assert "| RTD/kΩ | 0.00014 | N/A | 0.00014 |" in report
+    assert "| RTD/kΩ | 0.00014 | N/A | N/A |" in report
     assert "仪器台账 | N/A" in report
+    assert "![Raw Fit Residuals](fit_residuals.png)" in report
+    assert "![Standardized Residuals](standardized_residuals.png)" in report
+    assert "曲线经过平滑预处理" in report and "最大局部相对误差" in report
+    assert "Local smoothing deviation screen" in report
     assert "| N/A | N/A | N/A | not_applicable_local_slope_variation；not evaluated (missing instrument ledger)" in report
     ptc_details = next(line for line in report.splitlines() if "`PTC/Ω` | `all_points`" in line)
     assert "| `N/A` |" in ptc_details and "not_applicable_local_slope_variation" in ptc_details
@@ -342,3 +351,88 @@ def test_independent_audit_rejects_wrong_residual_label_and_ranking(tmp_path):
     report.write_text(prefix + "![Raw Residuals (y - y_hat)](fit_residuals.png)\n"
                       "Precise has the highest R^2 and the lowest linear LOOCV RMSE.", encoding="utf-8")
     assert _run(sandbox, dataset, output, audit, audit=True)["hard_failures"] == []
+
+
+
+def test_inverse_temperature_curvature_uses_original_response_loocv(tmp_path):
+    from statistics import linear_regression
+
+    rows = [(t, math.exp(2 + 4200 * inv_t + 9e6 * inv_t**2))
+            for t in range(-10, 71, 5) for inv_t in [1 / (t + 273.15) - 1 / 298.15]]
+    dataset = _csv(tmp_path / "inverse_temperature.csv", ["t/℃", "Resistance/Ω"], rows)
+    engine = SciGuardEngine(extra_read_roots=[tmp_path], prepare_only=True)
+    [probe] = probe_dataset_modeling_features(engine.gateway, Role.L1_ORCHESTRATOR, dataset)["channels"]
+    x = [1 / (t + 273.15) for t, _ in rows]
+    y = [value for _, value in rows]
+    z = list(map(math.log, y))
+    errors = []
+    for i, value in enumerate(y):
+        m, b = linear_regression(x[:i] + x[i + 1:], z[:i] + z[i + 1:])
+        errors.append(value - math.exp(m * x[i] + b))
+    expected = math.hypot(*errors) / math.sqrt(len(y))
+    plan = _plan("t/℃", "℃", [("Resistance/Ω", "Ω", len(rows), "exponential_arrhenius")])
+    code = build_analysis_plan_compute_script(dataset.name, plan, "3.0", POLICY)
+    [channel] = _run(DockerSandbox(), dataset, tmp_path / "out", code)["channel_results"]
+    for evidence in (probe, channel["primary_fit"]):
+        assert evidence["comparison_metric"] == "same_scale_loocv_rmse"
+        assert evidence["constant_b_same_scale_loocv_rmse"] == pytest.approx(expected, rel=1e-11)
+        assert evidence["quadratic_inv_t_same_scale_loocv_rmse"] < 1e-9
+        assert evidence["model_approximation_status"] == "first_order_constant_b_approximation"
+        assert evidence["inv_t_curvature"]["detected"]
+        scores = evidence["model_comparison"]["constant_b"]
+        assert scores["raw_scale_r2"] != scores["fit_space_r2"]
+
+
+def test_strict_instrument_ledger_produces_combined_uncertainty(tmp_path):
+    rows = [(i, "℃", 100 + 0.39 * i + 0.01 * math.sin(i), "RTD-reference", f"R{i}") for i in range(12)]
+    dataset = _csv(tmp_path / "ledger.csv",
+                   ["temperature", "temp_unit", "resistance_ohm", "device_id", "record_id"], rows)
+    plan = _plan("temperature", "℃", [("resistance_ohm", "Ω", 12, "linear")]).model_copy(
+        update={"experiment_type": "metal_resistance", "builtin_fast_path": True},
+    )
+    instruments = {"RTD-reference": {"delta_instr": 0.08}}
+    args = dataset.name, plan, "3.0", "strict_ledger"
+    result = _run(DockerSandbox(), dataset, tmp_path / "out",
+                  build_analysis_plan_compute_script(*args, instruments=instruments))
+    assert result["u_b"] > 0 and result["u_b_status"] == "evaluated"
+    assert result["u_c"] == pytest.approx(math.hypot(result["u_a"], result["u_b"]))
+    assert result["u_c_status"] == "evaluated" and result["u_c_formatted"]
+
+
+def test_smoothing_errors_and_dual_residual_figures_survive_replay(tmp_path):
+    from sciguard.metrology.replay import export_replay_input
+
+    rows = [(t, r) for t, r in enumerate((0, 2, 4, 6, 50, 100, 170))]
+    dataset = _csv(tmp_path / "breakpoint.csv", ["x", "PTC"], rows)
+    plan = _plan("x", "s", [("PTC", "Ω", len(rows), "piecewise_spline")])
+    output = tmp_path / "delivery"
+    output.mkdir()
+    export_replay_input(output, dataset, "x")
+    args = "normalized_dataset.csv", plan, "3.0", POLICY
+    sandbox = DockerSandbox()
+    code = build_analysis_plan_compute_script(*args)
+    (output / "compute_script.py").write_text(code, encoding="utf-8")
+    result = _run(sandbox, output / args[0], output, code)
+    [channel] = result["channel_results"]
+    assert channel["outlier_method"] == "local_smoothing_screen"
+    assert channel["smoothing_applied"] is True
+    summary = channel["local_error_summary"]
+    assert summary["worst_point_x"] == 3
+    assert summary["worst_point_record_id"] == "REC-0004"
+    assert summary["worst_point_observed_y"] == 6
+    assert summary["worst_point_predicted_y"] == 16.5
+    assert summary["max_rel_error_pct"] == summary["signed_rel_error_pct"] == 175.0
+    assert summary["max_abs_error"] == 10.5 and summary["zero_observed_count"] == 1
+    for plot in ("fit_residuals.png", "standardized_residuals.png"):
+        assert (output / plot).stat().st_size > 1024
+    assert verify_clean_room_replay(output, sandbox)["status"] == "passed"
+    report = output / "report_draft.md"
+    report.write_text(f"Mode: Generic Physics (Statistical & Integrity Audit)\n{POLICY} [V3-CL-05]\n"
+                      "PTC used two-sided Grubbs.\n![Raw Fit Residuals](fit_residuals.png)", encoding="utf-8")
+    audit = build_analysis_plan_audit_script(*args)
+    hard = _run(sandbox, output / args[0], output, audit, audit=True)["hard_failures"]
+    assert any("PTC: report claims Grubbs" in issue and "Local smoothing" in issue for issue in hard)
+    summary["max_rel_error_pct"] -= 1
+    (output / "compute_result.json").write_text(json.dumps(result), encoding="utf-8")
+    with pytest.raises(ValueError, match="local error summaries differ"):
+        verify_clean_room_replay(output, sandbox)

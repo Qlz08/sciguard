@@ -149,6 +149,24 @@ def _replay_values(result: dict[str, Any]) -> dict[str, float | None]:
     return values
 
 
+def _verify_residual_plots(output: Path, result: dict[str, Any]) -> None:
+    for key, filename, kind in (
+        ("residual_plot", "fit_residuals.png", "raw"),
+        ("standardized_residual_plot", "standardized_residuals.png", "standardized"),
+    ):
+        destination = output / filename
+        if (result.get(key) != {"kind": kind, "file": filename} or not destination.is_file()
+                or destination.stat().st_size == 0):
+            raise ValueError(f"Clean-room replay missing {filename} or its matching metadata")
+
+
+def _local_error_summaries(result: dict[str, Any]) -> dict:
+    return {
+        channel["channel_name"]: (channel.get("smoothing_method"), channel.get("local_error_summary"))
+        for channel in result.get("channel_results") or [] if channel.get("smoothing_applied")
+    }
+
+
 def verify_clean_room_replay(delivery: Path, sandbox: DockerSandbox) -> dict[str, Any]:
     """Fail closed before delivery unless the packaged script exactly reproduces all primary values."""
     published = json.loads((delivery / "compute_result.json").read_text(encoding="utf-8"))
@@ -162,7 +180,11 @@ def verify_clean_room_replay(delivery: Path, sandbox: DockerSandbox) -> dict[str
         )
         if not run.success or run.exit_code != 0:
             raise ValueError(f"Clean-room replay exit {run.exit_code}: {format_stderr_excerpt(run.stderr)}")
-        actual = _replay_values(json.loads((output / "compute_result.json").read_text(encoding="utf-8")))
+        recomputed = json.loads((output / "compute_result.json").read_text(encoding="utf-8"))
+        _verify_residual_plots(output, recomputed)
+        actual = _replay_values(recomputed)
+        if _local_error_summaries(published) != _local_error_summaries(recomputed):
+            raise ValueError("Clean-room replay local error summaries differ from recomputation")
     if actual != expected:
         differences = {key: (expected.get(key), actual.get(key)) for key in expected.keys() | actual.keys()
                        if key not in expected or key not in actual or expected[key] != actual[key]}

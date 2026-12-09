@@ -24,6 +24,78 @@ def _divide_units(numerator: str, denominator: str, power: int = 1) -> str:
     return f"{_group_unit(numerator)}/{_group_unit(denominator)}{exponent}"
 
 
+def combined_uncertainty_fields(u_a, u_b, formatter, value):
+    u_c = math.hypot(u_a, u_b) if u_a is not None and u_b is not None else None
+    formatted = formatter(value, u_c) if u_c is not None else {}
+    return {
+        "u_c": u_c, "u_c_raw": u_c,
+        "u_c_status": "evaluated" if u_c is not None else "not_evaluated",
+        "u_c_basis": (
+            "sqrt(u_A^2 + u_B^2)" if u_c is not None
+            else "not evaluated (u_B not evaluated; missing instrument ledger)" if u_b is None
+            else "not evaluated (u_A not evaluated)"
+        ),
+        "u_c_formatted": formatted.get("uncertainty_formatted"),
+        "u_c_rounded": formatted.get("uncertainty_rounded"),
+        "u_c_sig_figs": formatted.get("sig_figs"),
+    }
+
+
+def local_prediction_errors(xs, observed, predicted, labels, unit):
+    points = [(float(x), float(y), float(p), label)
+              for x, y, p, label in zip(xs, observed, predicted, labels) if math.isfinite(p)]
+    if not points:
+        return None
+    largest = max(points, key=lambda row: abs(row[2] - row[1]))
+    relative = [(100 * ((p - y) / abs(y)), (x, y, p, label))
+                for x, y, p, label in points if y and math.isfinite(100 * ((p - y) / abs(y)))]
+    signed, worst = max(relative, key=lambda item: abs(item[0])) if relative else (None, largest)
+    return {
+        "max_abs_error": abs(largest[2] - largest[1]), "unit": unit or "dimensionless",
+        "max_abs_error_x": largest[0], "max_abs_error_record_id": largest[3],
+        "max_rel_error_pct": abs(signed) if signed is not None else None,
+        "worst_point_x": worst[0], "worst_point_observed_y": worst[1], "worst_point_predicted_y": worst[2],
+        "worst_point_record_id": worst[3], "signed_rel_error_pct": signed,
+        "zero_observed_count": sum(y == 0 for _, y, _, _ in points),
+    }
+
+
+def cross_space_r2_claim(text):
+    log_r2 = r"(?:r2_log|arrhenius_log_r2|exp_log_r2|(?:log|fit.space)\s*r(?:\^2|²))"
+    raw_r2 = r"(?:linear_r2|raw(?:_scale)?_r2|(?<![\w_])r2(?![\w_])|(?:raw|linear)\s*r(?:\^2|²))"
+    compare = r"(?:[<>]|exceed|greater|higher|lower|versus|\bvs\.?\b|优于|高于|低于|超过)"
+    direct = re.compile(rf"(?:{log_r2}[^\n]{{0,90}}?{compare}[^\n]{{0,90}}?{raw_r2}|"
+                        rf"{raw_r2}[^\n]{{0,90}}?{compare}[^\n]{{0,90}}?{log_r2})", re.IGNORECASE)
+    return direct.search(text) is not None
+
+
+def report_outlier_method_conflicts(report, channels):
+    names = {str(channel["channel_name"]): channel for channel in channels if channel.get("channel_name")}
+    diagnostics = [name for name, channel in names.items()
+                   if channel.get("outlier_method") not in {None, "two_sided_grubbs", "not_applicable"}]
+    conflicts = set()
+    for segment in re.split(r"[\n。；;]+", report):
+        if not re.search(r"\bgrubbs\b|格拉布斯", segment, re.IGNORECASE):
+            continue
+        if re.search(r"(?:not|no|instead of|rather than)\s+(?:a\s+)?(?:two.sided\s+)?Grubbs|"
+                     r"未(?:使用|执行|采用)|并非|不(?:使用|执行|采用)|grubbs_(?:target|check|summary|retained|exclusions)",
+                     segment, re.IGNORECASE):
+            continue
+        named = [name for name in names if name.casefold() in segment.casefold()]
+        claims_method = re.search(
+            r"two.sided|appl(?:ied|ies|y)|used?|performed|test|诊断|检验|采用|使用|逐次剔除",
+            segment, re.IGNORECASE,
+        )
+        if named:
+            conflicts.update(name for name in named if name in diagnostics)
+        elif claims_method:
+            if re.search(r"repeat.group|重复(?:组|测量)", segment, re.IGNORECASE):
+                continue
+            conflicts.update(diagnostics)
+    return [f"{name}: report claims Grubbs, actual method is {names[name].get('outlier_method_label') or names[name]['outlier_method']}."
+            for name in sorted(conflicts)]
+
+
 def temperature_scale(unit):
     literal = str(unit or "").strip().casefold()
     if literal in {"c", "℃", "°c", "degc", "celsius"}:
@@ -680,7 +752,12 @@ def verify_residual_and_ranking_claims(report: str, result: dict) -> list[str]:
     """Check named report superlatives against the computed linear baselines."""
     failures = []
     channels = result.get("channel_results") or []
-    if any((ch.get("residual_plot") or {}).get("kind") == "raw" for ch in channels) and re.search(r"(?<![\w-])standardi[sz]ed[ -]+residuals?\b|标准化残差", report, re.IGNORECASE):
+    residual_claims = [line for line in report.splitlines()
+                       if "standardized_residuals.png" not in line or "fit_residuals.png" in line]
+    if any((ch.get("residual_plot") or {}).get("kind") == "raw" for ch in channels) and any(
+        re.search(r"(?<![\w-])standardi[sz]ed[ -]+residuals?\b|标准化残差", line, re.IGNORECASE)
+        for line in residual_claims
+    ):
         failures.append("Report calls the raw residual plot standardized residuals; expected Raw Residuals (y - y_hat).")
 
     ranks = {}
@@ -699,6 +776,10 @@ def verify_residual_and_ranking_claims(report: str, result: dict) -> list[str]:
         r"\bu_?\{?b\}?\s*(?:=|置为|为)\s*0(?:\.0+)?(?![\d.])", plain, re.IGNORECASE,
     ):
         failures.append("Report asserts zero Type B uncertainty; expected not evaluated (missing instrument ledger).")
+    if result.get("u_c_status") == "not_evaluated" and re.search(
+        r"\bu_?\{?c\}?\s*(?:=|置为|为)\s*(?:u_?\{?a\}?\b|[+-]?(?:\d|\.\d))", plain, re.IGNORECASE,
+    ):
+        failures.append("Report assigns an evaluated combined uncertainty with an unevaluated component.")
     for line in re.split(r"\n|(?<=[!?。；])|(?<=\.)\s+", plain):
         for key, pattern in (("r2", r2_claim), ("linear_loocv_rmse", cv_claim)):
             claim = re.search(pattern, line, re.IGNORECASE)

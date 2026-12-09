@@ -33,7 +33,7 @@ from ..metrology.bundle_tools import (
     _extract_unit_from_header,
     _parse_tabular_lines,
 )
-from ..metrology.metrology import convert_unit_scale
+from ..metrology.metrology import convert_unit_scale, cross_space_r2_claim
 from ..metrology.modeling_probe import probe_dataset_modeling_features
 from .base import EXPERIMENT_SEMANTICS_POLICY, BaseAgent
 
@@ -70,10 +70,10 @@ Supported `primary_model` / `comparison_model` values (STRICT whitelist):
 
 Strict Modeling Rules:
 1. NEVER skip any dependent numeric channel returned in `probe["channels"]`. Every channel must have one `ChannelAnalysisSpec` with exact `channel_name`.
-2. NEVER lazily assign `"linear"` to ALL channels when a channel shows strong nonlinearity (`linear_r2 < 0.95` with high `arrhenius_log_r2`, `non_monotonic` behavior, high `curvature_gain`, or large `dynamic_range_ratio`). Keep `"linear"` only in `comparison_model` if desired.
+2. NEVER lazily assign `"linear"` to ALL channels when a channel shows strong nonlinearity (`linear_r2 < 0.95` with favorable original-response LOOCV, `non_monotonic` behavior, high `curvature_gain`, or large `dynamic_range_ratio`). Keep `"linear"` only in `comparison_model` if desired.
    - For temperature sensor calibration (`multi_sensor_thermometry`):
      * High-linearity sensors (e.g. `RTD/kΩ`, `LM35/mV`, `AD590/V`, linear `thermocouple`/`PN结` when `linear_r2 >= 0.99`) -> `"linear"` (or `"polynomial_deg2"` if slightly curved with high `curvature_gain_poly2`).
-     * `NTC` thermistors (`arrhenius_log_r2 > linear_r2` and `linear_r2 < 0.95`) -> `"exponential_arrhenius"` (optional `comparison_model="linear"`).
+     * `NTC` thermistors (`constant-B original-response LOOCV RMSE is lower than the linear baseline` and `linear_r2 < 0.95`) -> `"exponential_arrhenius"` (optional `comparison_model="linear"`).
      * `PTC` thermistors (`monotonicity == "non_monotonic"` or steep transition with huge `dynamic_range_ratio` and low `linear_r2`) -> `"piecewise_spline"` (optional `comparison_model="linear"`).
      * Mildly nonlinear sensors (`linear_r2 < 0.995` & `poly2_r2`/`poly3_r2` clearly higher) -> `"polynomial_deg2"` or `"polynomial_deg3"`.
    - Note on curvature probe metrics: `curvature_gain_poly2 = poly2_r2 - linear_r2`, while `curvature_gain_max = max(poly2_r2, poly3_r2) - linear_r2` (achieved at `best_poly_degree`). ALWAYS quote exact field names (`curvature_gain_poly2`, `curvature_gain_max`, `best_poly_degree`) in rationales and NEVER confuse degree 2 gain with degree 3 gain.
@@ -144,17 +144,23 @@ def _model_has_probe_support(model: str | None, pm: dict[str, Any]) -> bool:
     return True
 
 
+def _arrhenius_improves_cv(pm: dict[str, Any], gain: float) -> bool:
+    models = pm.get("model_comparison") or {}
+    baseline = models.get("linear", {}).get("same_scale_loocv_rmse")
+    arrhenius = models.get("constant_b", {}).get("same_scale_loocv_rmse")
+    return baseline is not None and arrhenius is not None and arrhenius < baseline * (1 - gain)
+
+
 def _needs_nonlinear_override(pm: dict[str, Any]) -> bool:
     if _probe_preferred_model(pm):
         return True
     lin_r2 = pm.get("linear_r2")
     if lin_r2 is None or lin_r2 >= 0.95:
         return False
-    arrh_r2 = pm.get("arrhenius_log_r2")
     curv_gain = pm.get("curvature_gain")
     dyn_ratio = pm.get("dynamic_range_ratio")
     mono = str(pm.get("monotonicity") or "")
-    if arrh_r2 is not None and (arrh_r2 - lin_r2) >= 0.05:
+    if _arrhenius_improves_cv(pm, 0.05):
         return True
     if mono == "non_monotonic":
         return True
@@ -167,7 +173,6 @@ def _pick_probe_nonlinear_model(pm: dict[str, Any]) -> SupportedFitModel:
     preferred = _probe_preferred_model(pm)
     if preferred:
         return preferred
-    arrh_r2 = pm.get("arrhenius_log_r2")
     lin_r2 = pm.get("linear_r2") or 0.0
     mono = str(pm.get("monotonicity") or "")
     dyn_ratio = pm.get("dynamic_range_ratio") or 1.0
@@ -175,9 +180,7 @@ def _pick_probe_nonlinear_model(pm: dict[str, Any]) -> SupportedFitModel:
     poly3_r2 = pm.get("poly3_r2") or 0.0
     name_low = str(pm.get("channel_name") or "").lower()
 
-    if arrh_r2 is not None and arrh_r2 >= 0.97 and (arrh_r2 - lin_r2) >= 0.05:
-        return "exponential_arrhenius"
-    if "ntc" in name_low and arrh_r2 is not None and arrh_r2 > lin_r2:
+    if _arrhenius_improves_cv(pm, 0.0 if "ntc" in name_low else 0.05):
         return "exponential_arrhenius"
     if mono == "non_monotonic" or dyn_ratio >= 25.0 or "ptc" in name_low:
         return "piecewise_spline"
@@ -193,6 +196,11 @@ def validate_analysis_plan(plan: AnalysisPlan, probe: dict[str, Any]) -> Analysi
     errors: list[str] = []
     warnings: list[str] = []
     plan_hash = plan.compute_sha256()
+    if cross_space_r2_claim(plan.planner_notes or ""):
+        errors.append("CROSS_SPACE_R2_COMPARISON: use same_scale_loocv_rmse on the original response scale.")
+    for channel in plan.channel_plans:
+        if cross_space_r2_claim(channel.rationale or ""):
+            errors.append(f"CROSS_SPACE_R2_COMPARISON: {channel.channel_name} mixes transformed and raw R².")
 
     probe_channels = {str(c["channel_name"]): c for c in (probe.get("channels") or [])}
     plan_names = [c.channel_name for c in plan.channel_plans]
@@ -257,7 +265,7 @@ def validate_analysis_plan(plan: AnalysisPlan, probe: dict[str, Any]) -> Analysi
             elif pm and ch_spec.primary_model == "linear" and _needs_nonlinear_override(pm):
                 errors.append(
                     f"Channel '{ch_spec.channel_name}' rejected lazy 'linear' model: "
-                    f"linear_r2={pm.get('linear_r2')}, arrhenius_log_r2={pm.get('arrhenius_log_r2')}, "
+                    f"linear_r2={pm.get('linear_r2')}, original-response comparison={pm.get('model_comparison')}, "
                     f"monotonicity={pm.get('monotonicity')}, dynamic_range_ratio={pm.get('dynamic_range_ratio')}."
                 )
 

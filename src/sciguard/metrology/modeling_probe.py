@@ -18,8 +18,8 @@ from ..kernel.gateway import ToolGateway
 from ..kernel.schemas import FormatValidationError, Lease, Role, SopStep, TabularFormatProfile
 from ..kernel.state_machine import TaskStateMachine
 from .bundle_tools import VALID_MISSING_PLACEHOLDERS, detect_hysteresis_pairs, validate_numeric_column_values
-from .curvature import curvature_features
-from .metrology import convert_unit_scale, normalize_unit_to_si
+from .curvature import arrhenius_comparison, curvature_features
+from .metrology import convert_unit_scale, normalize_unit_to_si, temperature_scale
 
 DEFAULT_MISSING_TOKENS: set[str] = {
     "",
@@ -676,7 +676,7 @@ def _probe_dataset_modeling_features_impl(
         tu_vals = [str(r.get("temp_unit", "")).strip() for r in rows if str(r.get("temp_unit", "")).strip()]
         if tu_vals:
             x_unit_literal = tu_vals[0]
-    x_is_temp = bool(_TEMP_COL_RE.search(chosen_x))
+    x_is_temp = bool(_TEMP_COL_RE.search(chosen_x)) or temperature_scale(x_unit_literal) is not None
     x_is_time = _compatible_units(x_unit_literal, "s")
     x_vals = parsed_col_vals[chosen_x]
 
@@ -721,20 +721,11 @@ def _probe_dataset_modeling_features_impl(
             else None
         )
 
-        arrhenius_r2: float | None = None
-        if x_is_temp and len(pos_pairs) >= 4:
-            x_is_kelvin = x_unit_literal.lower() in {"k", "kelvin"} and min(p[0] for p in pos_pairs) > 150.0
-            kelvin_pairs = [
-                (1.0 / (xv if x_is_kelvin else (xv + 273.15)), math.log(yv))
-                for xv, yv in pos_pairs
-                if (xv if x_is_kelvin else (xv + 273.15)) > 0.0
-            ]
-            if len(kelvin_pairs) >= 4:
-                arrhenius_r2 = _polyfit_r2(
-                    [k[0] for k in kelvin_pairs],
-                    [k[1] for k in kelvin_pairs],
-                    1,
-                )
+        inv_t = (
+            arrhenius_comparison(paired_x, paired_y, celsius=temperature_scale(x_unit_literal) != "K")
+            if x_is_temp else {}
+        )
+        arrhenius_r2 = inv_t.get("model_comparison", {}).get("constant_b", {}).get("fit_space_r2")
 
         poly_candidates = [v for v in (poly2_r2, poly3_r2) if v is not None]
         curv_gain_poly2 = (
@@ -776,6 +767,7 @@ def _probe_dataset_modeling_features_impl(
                 "poly2_r2": poly2_r2,
                 "poly3_r2": poly3_r2,
                 "arrhenius_log_r2": arrhenius_r2,
+                **inv_t,
                 "exp_log_r2": exp_log_r2,
                 "curvature_gain_poly2": curv_gain_poly2,
                 "curvature_gain_max": curv_gain_max,

@@ -4,8 +4,8 @@ import math
 from itertools import pairwise
 
 
-def polynomial_press(xs, ys, degree):
-    """Return PRESS RMSE and in-sample residuals using an orthogonal polynomial basis."""
+def polynomial_press(xs, ys, degree, *, log_response=False):
+    """Return original-response PRESS RMSE and residuals in the fitted space."""
     n = len(xs)
     origin = min(xs, default=0)
     span = max(xs, default=0) - origin
@@ -24,15 +24,23 @@ def polynomial_press(xs, ys, degree):
         if norm <= 1e-13:
             return None, []
         basis.append([v / norm for v in column])
-    y_origin = ys[0]
-    y = [v - y_origin for v in ys]
+    observed = [math.log(v) for v in ys] if log_response else ys
+    y_origin = observed[0]
+    y = [v - y_origin for v in observed]
     for q in basis:
         projection = math.fsum(a * b for a, b in zip(y, q))
         y = [v - projection * b for v, b in zip(y, q)]
     complements = [1 - math.fsum(v * v for v in row) for row in zip(*basis)]
     if min(complements) <= 1e-12:
         return None, y
-    return math.hypot(*(e / c for e, c in zip(y, complements))) / math.sqrt(n), y
+    deleted = [e / c for e, c in zip(y, complements)]
+    if log_response:
+        try:
+            deleted = [v - math.exp(z - e) for v, z, e in zip(ys, observed, deleted)]
+        except OverflowError:
+            return None, y
+    rmse = math.hypot(*deleted) / math.sqrt(n)
+    return (rmse if math.isfinite(rmse) else None), y
 
 
 def curvature_features(xs, ys, linear_r2):
@@ -40,18 +48,8 @@ def curvature_features(xs, ys, linear_r2):
     quadratic, _ = polynomial_press(xs, ys, 2)
     floor = 64 * math.ulp(max(map(abs, ys), default=0.0))
     gain = (linear - quadratic) / linear if linear is not None and linear > floor and quadratic is not None else None
-    by_x = {}
-    for x, e in zip(xs, residuals):
-        by_x.setdefault(x, []).append(e)
-    means = [math.fsum(by_x[x]) / len(by_x[x]) for x in sorted(by_x)]
-    signs = [e > 0 for e in means if abs(e) > floor]
-    runs = 1 + sum(a != b for a, b in pairwise(signs)) if signs else 0
-    thirds = len(means) // 3
-    u_shape = False
-    if thirds:
-        first, middle, last = (math.fsum(group) for group in (means[:thirds], means[thirds:-thirds], means[-thirds:]))
-        u_shape = first * middle < 0 and last * middle < 0
-    detected = len(means) >= 7 and gain is not None and gain > 0.30 and (u_shape or runs == 3)
+    runs, u_shape, unique_n = residual_sign_pattern(xs, residuals, floor)
+    detected = unique_n >= 7 and gain is not None and gain > 0.30 and (u_shape or runs == 3)
     evidence = (
         f"Quadratic LOOCV RMSE improves by {gain:.1%}; linear residuals have {runs} sign runs"
         if detected else f"No joint LOOCV and curvature signal; linear residuals have {runs} sign runs"
@@ -64,4 +62,77 @@ def curvature_features(xs, ys, linear_r2):
         "curvature_evidence": evidence,
         "curvature_warning": f"High linear R² ({linear_r2:.6f}) masks systematic curvature. {evidence}."
         if detected and linear_r2 is not None and linear_r2 > 0.999 else None,
+    }
+
+
+def residual_sign_pattern(xs, residuals, floor):
+    by_x = {}
+    for x, e in zip(xs, residuals):
+        by_x.setdefault(x, []).append(e)
+    means = [math.fsum(by_x[x]) / len(by_x[x]) for x in sorted(by_x)]
+    signs = [e > 0 for e in means if abs(e) > floor]
+    runs = 1 + sum(a != b for a, b in pairwise(signs)) if signs else 0
+    thirds = len(means) // 3
+    u_shape = False
+    if thirds:
+        first, middle, last = (math.fsum(group) for group in (means[:thirds], means[thirds:-thirds], means[-thirds:]))
+        u_shape = first * middle < 0 and last * middle < 0
+    return runs, u_shape, len(means)
+
+
+def response_r2(observed, predicted):
+    mean = math.fsum(observed) / len(observed)
+    total = math.hypot(*(v - mean for v in observed))
+    error = math.hypot(*(v - p for v, p in zip(observed, predicted)))
+    return 1 - (error / total) ** 2 if total else (1.0 if not error else None)
+
+
+def arrhenius_comparison(xs, ys, *, celsius):
+    pairs = [(float(x), float(y)) for x, y in zip(xs, ys)]
+    offset = 273.15 if celsius else 0
+    pairs = [(x, y) for x, y in pairs if x + offset > 0 and y > 0]
+    if len(pairs) < 3:
+        return {}
+    x, y = zip(*pairs)
+    inverse = [1 / (v + offset) for v in x]
+    logs = [math.log(v) for v in y]
+    constant, residuals = polynomial_press(inverse, y, 1, log_response=True)
+    quadratic, quadratic_residuals = polynomial_press(inverse, y, 2, log_response=True)
+    linear, linear_residuals = polynomial_press(x, y, 1)
+    runs, shape, unique_n = residual_sign_pattern(x, residuals, 64 * math.ulp(max(map(abs, logs))))
+    floor = 64 * math.ulp(max(y))
+    gain = 1 - quadratic / constant if quadratic is not None and constant is not None and constant > floor else None
+    detected = unique_n >= 7 and gain is not None and gain >= 0.30 and (shape or runs == 3)
+
+    def metrics(error, fitted_residuals, log):
+        observed = logs if log else y
+        fitted = [v - e for v, e in zip(observed, fitted_residuals)]
+        try:
+            raw_fitted = [math.exp(v) for v in fitted] if log else fitted
+        except OverflowError:
+            raw_fitted = []
+        return {
+            "fit_space_r2": response_r2(observed, fitted) if fitted else None,
+            "raw_scale_r2": response_r2(y, raw_fitted) if raw_fitted else None,
+            "same_scale_loocv_rmse": error,
+        }
+
+    return {
+        "comparison_metric": "same_scale_loocv_rmse",
+        "comparison_n": len(x),
+        "model_comparison": {
+            "linear": metrics(linear, linear_residuals, False),
+            "constant_b": metrics(constant, residuals, True),
+            "quadratic_inv_t": metrics(quadratic, quadratic_residuals, True),
+        },
+        "constant_b_same_scale_loocv_rmse": constant,
+        "quadratic_inv_t_same_scale_loocv_rmse": quadratic,
+        "inv_t_quadratic_loocv_gain_ratio": gain,
+        "inv_t_curvature": {"detected": detected, "log_residual_sign_runs": runs, "systematic_shape": shape},
+        "model_approximation_status": "first_order_constant_b_approximation" if detected else None,
+        "model_approximation_warning": (
+            "Constant B is a first-order approximation across the observed temperature range. "
+            "Log-residual curvature and original-response LOOCV favor a quadratic term in inverse temperature."
+            if detected else None
+        ),
     }

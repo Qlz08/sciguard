@@ -49,28 +49,45 @@ def _uncertainty_cell(value: Any) -> str:
     return "N/A" if text.strip("`*$ ").casefold() in missing else text
 
 
-def _normalize_uncertainty_tables(report: str) -> str:
+def _normalize_uncertainty_tables(report: str, compute: dict[str, Any]) -> str:
     """Normalize missing Markdown cells under explicit uncertainty headings."""
     lines = report.splitlines()
     columns: list[int] = []
+    combined_columns: set[int] = set()
+    by_name = {ch["channel_name"]: ch.get("u_c_status") for ch in compute.get("channel_results") or []
+               if ch.get("channel_name")}
+    by_name.update({node["name"]: node.get("u_c_status") for key in ("repeat_group_results", "static_param_results")
+                    for node in compute.get(key) or []})
+    combined_label = re.compile(r"(?<![a-z])u_?c(?:_(?:raw|formatted|rounded))?(?![a-z])|合成(?:标准)?不确定度|combined(?:standard)?uncertainty")
     for index, line in enumerate(lines):
         if "|" not in line:
             columns = []
+            combined_columns = set()
             continue
         cells = re.split(r"(?<!\\)\|", line)
         following = lines[index + 1] if index + 1 < len(lines) else ""
         if re.fullmatch(r"\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*", following):
             columns = []
+            combined_columns = set()
             for position, cell in enumerate(cells):
                 label = re.sub(r"[`*$\s{}\\]", "", cell).casefold()
                 if not re.search(r"basis|method|依据|说明|来源", label) and re.search(
                     r"(?<![a-z])u_?[abc](?:_formatted)?(?![a-z])|(?:a类|b类|合成)(?:标准)?不确定度", label,
                 ):
                     columns.append(position)
-        else:
-            for position in columns:
-                if position < len(cells) and _uncertainty_cell(cells[position]) == "N/A":
-                    cells[position] = " N/A "
+                    if combined_label.search(label):
+                        combined_columns.add(position)
+        elif not re.fullmatch(r"\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*", line):
+            position = int(not cells[0].strip())
+            identity = cells[position].strip(" " + chr(96) + "*$")
+            missing = by_name.get(identity, compute.get("u_c_status")) == "not_evaluated"
+            for col in columns:
+                if col < len(cells) and (_uncertainty_cell(cells[col]) == "N/A" or (col in combined_columns and missing)):
+                    cells[col] = " N/A "
+            if missing and position + 1 < len(cells) and combined_label.search(
+                re.sub(r"[\s{}]", "", identity).casefold()
+            ):
+                cells[position + 1] = " N/A "
             lines[index] = "|".join(cells)
     return "\n".join(lines)
 
@@ -146,20 +163,16 @@ class ReportAgent(BaseAgent):
             "## 通道模型拟合、A 类不确定度 ($u_A$) 与异常点诊断完整明细",
             "",
             "### 1. 分通道多模型拟合结果汇总",
-            "| 通道 | 有效点数 / 缺失 | 主拟合模型 | 主模型拟合优度 / 残差标准差 | 对比模型 ($R^2$) | 核心参数 (只读修约) | 参数单位 | $u_A$ | $u_B$ | $u_c$ | 不确定度依据 |",
+            "| 通道 | 有效点数 / 缺失 | 主拟合模型 | 主模型拟合优度 / 残差标准差 | 同尺度 LOOCV RMSE | 核心参数 (只读修约) | 参数单位 | $u_A$ | $u_B$ | $u_c$ | 不确定度依据 |",
             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
         for cr in ch_rows:
             pf = cr.get("primary_fit") or {}
-            cf = cr.get("comparison_fit") or {}
             y_u = str(cr.get("y_unit_literal") or "").strip()
             r2_str = ReportAgent._format_r2_cell(str(cr.get("primary_model")), pf, y_u)
-            if cf and cf.get("r2") is not None:
-                cf_r2 = float(cf["r2"])
-                cf_r2_s = f"1-R²={max(0.0, 1.0 - cf_r2):.2e}" if cf_r2 > 0.9999 else f"{cf_r2:.4f}"
-                comp_str = f"{cf.get('model')} ({cf_r2_s})"
-            else:
-                comp_str = "-"
+            metrics = cr.get("model_comparison") or {}
+            comp_str = " / ".join(f"{model}: {item['same_scale_loocv_rmse']:.6g} {y_u}" for model, item in metrics.items()
+                                  if item.get("same_scale_loocv_rmse") is not None) or "N/A"
             p_fmt = pf.get("primary_param_formatted")
             u_fmt = _uncertainty_cell(pf.get("u_a_formatted"))
             u_unit = str(pf.get("u_a_unit") or "dimensionless")
@@ -193,13 +206,13 @@ class ReportAgent(BaseAgent):
 
         lines.extend([
             "",
-            "### 3. 分通道异常点诊断（Grubbs 或经 Bonferroni 校正的学生化残差）",
-            "| 通道 | 检验对象 (`grubbs_target`) | 样本量 $n$ | 统计量 | 临界值 | 检出异常点 | 说明 |",
+            "### 3. 分通道异常点诊断",
+            "| 通道 | 诊断方法 | 样本量 $n$ | 统计量 | 临界值 | 待核查或排除记录 | 诊断空间 |",
             "| --- | --- | --- | --- | --- | --- | --- |",
         ])
         for cr in ch_rows:
             gc = cr.get("grubbs_check") or {}
-            tgt = str(gc.get("grubbs_target") or "N/A")
+            method = cr.get("outlier_method_label", "N/A")
             n_val = gc.get("n", "-")
             g_val = f"{float(gc['G']):.4f}" if gc.get("G") is not None else "N/A"
             gc_val = f"{float(gc['G_crit']):.4f}" if gc.get("G_crit") is not None else "N/A"
@@ -208,7 +221,7 @@ class ReportAgent(BaseAgent):
             if not outliers and gc.get("outlier_count"):
                 out_txt = f"{gc['outlier_count']} 条，见 compute_result.json"
             lines.append(
-                f"| `{cr['channel_name']}` | `{tgt}` | {n_val} | {g_val} | {gc_val} | {out_txt} | {gc.get('diagnostic_method') or gc.get('note', '')} |"
+                f"| `{cr['channel_name']}` | {method} | {n_val} | {g_val} | {gc_val} | {out_txt} | {gc.get('fit_space', 'N/A')} |"
             )
         lines.append("")
         return "\n".join(lines)
@@ -443,13 +456,13 @@ class ReportAgent(BaseAgent):
         )
         if compute_data.get("u_b_status") == "not_evaluated":
             mandatory_disclosures.append(
-                "Show u_B as N/A in tables and disclose not evaluated (missing instrument ledger) in the basis or prose."
+                "Show u_B and u_c as N/A in tables and disclose not evaluated (missing instrument ledger). The formatted pair uses the A-only standard error when u_c is absent. Never present that pair as combined uncertainty."
             )
         if compute_data.get("channel_results"):
             mandatory_disclosures.append(
                 "Use primary_quantity with its unit. A fitted slope is a slope; quote a temperature coefficient "
                 "only when the calculation supplies the derived coefficient and basis. "
-                "Describe fit_residuals.png residual panels as Raw Residuals (y - y_hat) in their listed units. "
+                "Describe fit_residuals.png as raw residuals and standardized_residuals.png as dimensionless. "
                 "Check linear_baseline metrics before writing any cross-channel superlative."
             )
         if request.instrument_metadata_policy == "data_only_no_ledger":
@@ -528,7 +541,7 @@ class ReportAgent(BaseAgent):
                     "instruction": (
                         "MUST include ALL channels in channel_results, ALL u_a_entries rows "
                         f"({analysis_plan.expected_u_a_count} items) with exact primary_value_formatted / u_a_formatted, "
-                        "Grubbs grubbs_target details, and ![多通道拟合图](fit_residuals.png). "
+                        "Use each channel outlier_method_label and its actual threshold. Use same_scale_loocv_rmse for model comparisons, and keep raw_scale_r2 and fit_space_r2 distinct. "
                         "For R^2 > 0.9999 quote 1-R^2 scientific notation instead of R^2=1.0000; for piecewise_spline label as PCHIP."
                     ),
                 }
@@ -555,7 +568,7 @@ class ReportAgent(BaseAgent):
             max_tokens=6144,
         )
 
-        markdown_report = _normalize_uncertainty_tables(str(llm_resp.get("markdown_report", "")).strip())
+        markdown_report = _normalize_uncertainty_tables(str(llm_resp.get("markdown_report", "")).strip(), compute_data)
         if not markdown_report:
             raise ValueError("ReportAgent LLM returned empty markdown_report")
         if explicit_title:
@@ -580,6 +593,28 @@ class ReportAgent(BaseAgent):
 
         if compute_data.get("plot_files") and "fit_residuals.png" not in markdown_report:
             markdown_report += "\n\n![拟合及原量纲残差图](fit_residuals.png)\n"
+        if compute_data.get("standardized_residual_plot"):
+            for alt, filename in (("Raw Fit Residuals", "fit_residuals.png"),
+                                  ("Standardized Residuals", "standardized_residuals.png")):
+                reference = f"![{alt}]({filename})"
+                image = r"!\[[^\]\n]*\]\(" + re.escape(filename) + r"\)"
+                if re.search(image, markdown_report):
+                    markdown_report = re.sub(image, lambda _, reference=reference: reference, markdown_report)
+                else:
+                    markdown_report += f"\n\n{reference}\n"
+        if compute_data.get("u_c_status") == "not_evaluated":
+            value = compute_data.get("primary_value_formatted")
+            u_a = _uncertainty_cell(compute_data.get("u_a_formatted"))
+            markdown_report += (
+                "\n\n## 核定主结果\n\n| 主值 | A 类标准不确定度 | $u_B$ | $u_c$ |\n"
+                "| --- | --- | --- | --- |\n"
+                f"| {value} {compute_data.get('primary_unit', '')} | {u_a} | "
+                f"{_uncertainty_cell(compute_data.get('u_b_formatted'))} | N/A |\n\n"
+                f"- 合成标准不确定度 N/A。{compute_data['u_c_basis']}。"
+            )
+            if value is not None and u_a != "N/A":
+                basis = "回归标准误" if compute_data.get("u_a_basis") == "regression_standard_error" else "A 类标准不确定度"
+                markdown_report += f"\n- {value} ± {u_a} {compute_data.get('primary_unit', '')}，± 表示{basis}。"
         if derived := compute_data.get("derived_primary"):
             markdown_report += (
                 f"\n\n- 派生量 `{derived['symbol']}` 的计算依据为 `{derived['basis']}`，"
@@ -642,9 +677,30 @@ class ReportAgent(BaseAgent):
                 markdown_report += (
                     f"\n- {name} 的 RTD 温度系数 $\\alpha = m / R_0$ 为 {alpha['formatted']} {alpha['unit']}。"
                     "取 0 ℃ 处拟合电阻为 $R_0$，按斜率与 $R_0$ 的 OLS 协方差传递 A 类不确定度 [V3-CL-05]。"
+                    + (" 合成标准不确定度 N/A（仪器台账缺失）。" if alpha.get("u_c_status") == "not_evaluated" else "")
                 )
             if warning := channel.get("derived_alpha_warning"):
                 markdown_report += f"\n- {name}。{warning}"
+            if fit.get("model_approximation_status") == "first_order_constant_b_approximation":
+                markdown_report += (
+                    f"\n- {name} 的常数 B 为全观测温区一阶近似（first_order_constant_b_approximation）。"
+                    f"对数残差存在系统曲率，同一原始观测尺度留一 RMSE 为常数 B "
+                    f"{fit['constant_b_same_scale_loocv_rmse']:.6g}、1/T 二次项 "
+                    f"{fit['quadratic_inv_t_same_scale_loocv_rmse']:.6g} {channel.get('y_unit_literal', '')}。"
+                )
+            if channel.get("smoothing_applied") and (errors := channel.get("local_error_summary")):
+                markdown_report += (
+                    f"\n- {name} 的曲线经过平滑预处理（{channel['smoothing_method']}）。最大局部绝对误差 "
+                    f"{errors['max_abs_error']:.6g} {errors['unit']}，x = {errors['max_abs_error_x']:.6g}。"
+                )
+                if errors["signed_rel_error_pct"] is not None:
+                    markdown_report += (
+                        f" 最大局部相对误差位于 x = {errors['worst_point_x']:.6g}，"
+                        f"带符号偏差 {errors['signed_rel_error_pct']:+.6g}%"
+                        f"（实测 {errors['worst_point_observed_y']:.6g}，预测 {errors['worst_point_predicted_y']:.6g}）。"
+                    )
+                else:
+                    markdown_report += " 局部相对误差 N/A（有效观测值为零）。"
             if local := fit.get("local_sensitivity_summary"):
                 markdown_report += (
                     f"\n- {name} 的最小、中位、最大局部割线斜率依次为 "

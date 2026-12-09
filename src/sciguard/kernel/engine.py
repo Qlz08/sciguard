@@ -436,6 +436,15 @@ class SciGuardEngine:
                         "plan_sha256": plan_sha,
                         "synced_dynamic_spec": synced_spec,
                         "validation": plan_validation.model_dump(mode="json"),
+                        "comparison_metric": "same_scale_loocv_rmse",
+                        "model_comparisons": {
+                            c["channel_name"]: {key: c[key] for key in (
+                                "comparison_metric", "comparison_n", "model_comparison", "inv_t_curvature",
+                                "model_approximation_status", "constant_b_same_scale_loocv_rmse",
+                                "quadratic_inv_t_same_scale_loocv_rmse", "inv_t_quadratic_loocv_gain_ratio",
+                            )}
+                            for c in _probe_summary.get("channels", []) if c.get("model_comparison")
+                        },
                         "plan": analysis_plan.model_dump(mode="json"),
                     },
                     ensure_ascii=False,

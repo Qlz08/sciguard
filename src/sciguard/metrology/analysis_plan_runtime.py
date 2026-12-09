@@ -19,8 +19,11 @@ from ._spectrum_runtime import SPECTRUM_RUNTIME
 from .metrology import (
     _divide_units,
     _group_unit,
+    combined_uncertainty_fields,
     derive_parameter_unit,
     derive_rtd_alpha,
+    local_prediction_errors,
+    report_outlier_method_conflicts,
     temperature_scale,
     verify_residual_and_ranking_claims,
 )
@@ -529,7 +532,7 @@ def _is_celsius(x_unit, xs):
     ul = str(x_unit or "").strip().lower()
     if any(tok in ul for tok in ("c", "℃", "degc")):
         return True
-    if "k" in ul and float(np.min(xs)) > 150.0:
+    if "k" in ul:
         return False
     return float(np.min(xs)) < 150.0
 
@@ -805,7 +808,7 @@ def _fit_asymmetric_peak(x, y, x_unit, y_unit):
     return {
         "model": model, "status": "ok", "valid_n": len(x), "r2": r2,
         "residual_std": residual_std, "residual_std_unit": peak_unit,
-        "rmse": rmse, "smoothing_method": smoothing_method,
+        "rmse": rmse, "smoothing_applied": True, "smoothing_method": smoothing_method,
         "x_knots": knots.tolist(), "y_knots": heights.tolist(),
         "minimum_fitted_value": float(np.min(heights)),
         "primary_param": peak_height, "primary_param_formatted": fmt["value_formatted"],
@@ -937,6 +940,7 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
             "use_celsius_offset": use_c,
             "r2_log": r2_log,
             "r2": r2_raw,
+            **arrhenius_comparison(x_arr, y_arr, celsius=use_c),
             "residual_std": res_std,
             "primary_param": B,
             "primary_param_formatted": fmt["value_formatted"],
@@ -1058,6 +1062,7 @@ def fit_channel_model(xs, ys, model_name, x_unit="", y_unit=""):
             "r2": r2,
             "residual_std": res_std,
             "rmse": float(np.sqrt(np.mean(residuals ** 2))),
+            "smoothing_applied": True,
             "smoothing_method": "local_linear_blend",
             "min_abs_sensitivity": min_sens,
             "max_abs_sensitivity": max_sens,
@@ -1153,7 +1158,7 @@ def _regression_removal_limit(model, count):
     return min(maximum, max(1, count // 100))
 
 
-def _regression_diagnostic(fit, x, y, labels):
+def _regression_diagnostic(fit, x, y, labels, *, include_scores=False):
     model = fit["model"]
     transformed = model in {"exponential_arrhenius", "exponential_decay_growth", "power_law"}
     check = {
@@ -1248,19 +1253,21 @@ def _regression_diagnostic(fit, x, y, labels):
     threshold = float(stats.t.isf(0.05 / (2 * n), dof))
     check.update(applicable=True, G_crit=threshold, G=0.0)
     sse = float(residual @ residual)
-    if np.max(np.abs(residual)) <= _sampling_precision(observed):
-        return check, []
     complement = np.maximum(1 - leverage, 0)
     eligible = complement > 1e-10
     scaled = np.divide(residual, np.sqrt(complement), out=np.zeros(n), where=eligible)
     if model in {"piecewise_spline", "asymmetric_peak", "multi_peak_spectrum", "damped_sinusoid"}:
-        statistic = np.abs(scaled) / math.sqrt(sse / (dof + 1))
+        statistic = np.abs(scaled) / math.sqrt(sse / (dof + 1)) if sse else np.zeros(n)
         if check["diagnostic_method"] == "externally_studentized_residual_bonferroni":
             check["diagnostic_method"] = "internally_studentized_jacobian_residual_bonferroni"
     else:
         # Floor the deleted variance at measurement-scale floating-point resolution.
         deleted_sse = np.maximum(sse - scaled ** 2, max(np.finfo(float).tiny, _sampling_precision(observed) ** 2))
         statistic = np.abs(scaled) / np.sqrt(deleted_sse / dof)
+    if np.max(np.abs(residual)) <= _sampling_precision(observed):
+        statistic = np.zeros(n)
+    if include_scores:
+        check["standardized_scores"] = (x[mask][eligible], np.copysign(statistic, residual)[eligible])
     positions = np.flatnonzero(mask)
     ranked = sorted(np.flatnonzero(statistic > threshold), key=lambda j: (-statistic[j], int(positions[j])))
     check["G"] = float(np.max(statistic))
@@ -1458,11 +1465,66 @@ def rtd_alpha_fields(plan, channel, fit, xs):
     if warning:
         return {"derived_alpha_warning": warning}
     formatted = format_value_with_uncertainty(derived["value_raw"], derived["u_a_raw"], preserve_zero=True)
-    return {"derived_alpha": {**derived, "formatted": formatted["formatted_pair"]}}
+    return {"derived_alpha": {**derived, "formatted": formatted["formatted_pair"],
+                              "u_a_basis": "regression_standard_error", "u_b": None,
+                              "u_b_status": "not_evaluated",
+                              **combined_uncertainty_fields(derived["u_a_raw"], None, format_value_with_uncertainty,
+                                                            derived["value_raw"])}}
 
 
 def channel_alphas(channels):
     return {ch["channel_name"]: ch["derived_alpha"] for ch in channels if "derived_alpha" in ch}
+
+
+def channel_model_comparison(xs, ys, primary, comparison, x_unit, y_unit):
+    fits = [fit for fit in (primary, comparison) if fit and fit["status"] == "ok"]
+    if not fits:
+        return {"comparison_metric": "same_scale_loocv_rmse", "model_comparison": {}, "comparison_n": 0}
+    pairs = [(x, y) for x, y in zip(xs, ys) if all(
+        (y > 0 or fit["model"] not in {"exponential_arrhenius", "exponential_decay_growth", "power_law"})
+        and (x > 0 or fit["model"] != "power_law")
+        and (fit["model"] != "exponential_arrhenius" or x + (273.15 if fit["use_celsius_offset"] else 0) > 0)
+        for fit in fits
+    )]
+    x, y = map(list, zip(*pairs)) if pairs else ([], [])
+    metrics = {}
+    for fit in fits:
+        model = fit["model"]
+        matched_fit = fit if len(x) == len(xs) else fit_channel_model(x, y, model, x_unit, y_unit)
+        fit_r2 = matched_fit.get("r2_log", matched_fit.get("r2"))
+        predicted = evaluate_curve(matched_fit, x)
+        raw_r2 = response_r2(y, list(map(float, predicted))) if predicted is not None and len(y) else None
+        press = None
+        if model in {"linear", "polynomial_deg2", "polynomial_deg3", "exponential_decay_growth", "power_law"}:
+            log = model in {"exponential_decay_growth", "power_law"}
+            predictor = [math.log(v) for v in x] if model == "power_law" else x
+            press = polynomial_press(predictor, y, {"polynomial_deg2": 2, "polynomial_deg3": 3}.get(model, 1),
+                                     log_response=log)[0]
+        elif model == "exponential_arrhenius":
+            press = matched_fit.get("constant_b_same_scale_loocv_rmse")
+        metrics[model] = {
+            "fit_space_r2": fit_r2, "raw_scale_r2": raw_r2, "same_scale_loocv_rmse": press,
+        }
+    if "exponential_arrhenius" in metrics:
+        arrhenius = next(fit for fit in fits if fit["model"] == "exponential_arrhenius")
+        if quadratic := arrhenius.get("model_comparison", {}).get("quadratic_inv_t"):
+            metrics["quadratic_inv_t"] = quadratic
+    return {"comparison_metric": "same_scale_loocv_rmse", "comparison_n": len(x), "model_comparison": metrics}
+
+
+def outlier_method_fields(check):
+    implementation = check.get("diagnostic_method", "two_sided_grubbs")
+    method = ("local_smoothing_screen" if implementation in {
+        "local_smoother_leverage_screen", "median_smoother_leverage_screen",
+    } else implementation) if check.get("applicable") else "not_applicable"
+    labels = {
+        "externally_studentized_residual_bonferroni": "Externally studentized residuals with Bonferroni correction",
+        "internally_studentized_jacobian_residual_bonferroni": "Jacobian-based internally studentized residual screen",
+        "local_smoothing_screen": "Local smoothing deviation screen",
+        "two_sided_grubbs": "Two-sided Grubbs",
+        "not_applicable": "N/A (insufficient data for outlier diagnosis)",
+    }
+    return {"outlier_method": method, "outlier_method_label": labels[method]}
 
 
 def compute_u_a_entries_and_channels(rows, plan, rule_version):
@@ -1507,6 +1569,13 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version):
             comp_fit if comp_model == "linear" else fit_channel_model(px, py, "linear", x_unit, y_unit)
         )
 
+        for fit in (primary_fit, comp_fit):
+            if fit and fit.get("smoothing_applied"):
+                fit["local_error_summary"] = local_prediction_errors(
+                    px, py, evaluate_curve(fit, px), [p_labels[i] for i in kept], y_unit,
+                )
+        comparison = channel_model_comparison(px, py, primary_fit, comp_fit, x_unit, y_unit)
+        method = outlier_method_fields(grubbs_check)
         rep_u_unit, _ = derive_parameter_unit("repeat_group_sample_sem", x_unit, y_unit)
 
         if grouping == "per_channel":
@@ -1575,6 +1644,15 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version):
             "primary_fit": primary_fit,
             "comparison_fit": comp_fit,
             "grubbs_check": grubbs_check,
+            **method,
+            **comparison,
+            **{key: primary_fit[key] for key in (
+                "inv_t_curvature", "model_approximation_status", "model_approximation_warning",
+                "constant_b_same_scale_loocv_rmse", "quadratic_inv_t_same_scale_loocv_rmse",
+                "inv_t_quadratic_loocv_gain_ratio",
+            ) if key in primary_fit},
+            **{key: primary_fit[key] for key in ("smoothing_applied", "smoothing_method", "local_error_summary")
+               if key in primary_fit},
             "linear_baseline": {
                 "slope": lin_fit.get("slope"),
                 "intercept": lin_fit.get("intercept"),
@@ -1718,27 +1796,29 @@ def calibration_summary(plan, row_data, channel, instruments):
 def primary_uncertainty(fit, external=None):
     primary = fit.get("primary_param")
     u_a = fit.get("u_a_value")
-    u_b = external.get("u_b_value") if external else None
-    u_c = math.hypot(u_a, u_b or 0) if u_a is not None else None
-    if u_c is not None:
-        fmt = format_value_with_uncertainty(primary, u_c, preserve_zero=True)
-        ua_fmt = format_value_with_uncertainty(primary, u_a, preserve_zero=True)["uncertainty_formatted"]
-    else:
-        value = fit.get("primary_param_formatted")
-        fmt = {"value_rounded": float(value) if value is not None else None, "value_formatted": value,
-               "uncertainty_formatted": None, "uncertainty_rounded": None, "sig_figs": None}
-        ua_fmt = None
+    u_b = external.get("u_b_value") if external and external.get("u_b_status") != "not_evaluated" else None
+    if u_b is not None and (not math.isfinite(u_b) or u_b < 0):
+        raise ValueError("Invalid instrument standard uncertainty")
+    def formatter(value, error):
+        return format_value_with_uncertainty(value, error, preserve_zero=True)
+    combined = combined_uncertainty_fields(u_a, u_b, formatter, primary)
+    ua = formatter(primary, u_a) if u_a is not None else {}
+    value = fit.get("primary_param_formatted")
+    fmt = (formatter(primary, combined["u_c"]) if combined["u_c"] is not None else ua
+           or {"value_rounded": float(value) if value is not None else None, "value_formatted": value})
+    ua_fmt = ua.get("uncertainty_formatted")
     return {
         "primary_quantity": primary_quantity(fit), "primary_value_raw": primary,
         "primary_value_rounded": fmt["value_rounded"], "primary_value_formatted": fmt["value_formatted"],
-        "u_a": u_a, "u_a_raw": u_a, "u_a_formatted": ua_fmt,
+        "u_a": u_a, "u_a_value": u_a, "u_a_raw": u_a, "u_a_formatted": ua_fmt,
+        "u_a_basis": fit_uncertainty_basis(fit),
         "u_b": u_b, "u_b_status": "evaluated" if u_b is not None else "not_evaluated",
         "u_b_formatted": format_value_with_uncertainty(primary, u_b, preserve_zero=True)["uncertainty_formatted"]
         if u_b is not None and primary is not None else None,
         "u_b_basis": external["u_b_basis"] if u_b is not None else "not evaluated (missing instrument ledger)",
-        "uncertainty_basis": "type_a_and_type_b" if u_b is not None and u_c is not None else fit_uncertainty_basis(fit),
-        "u_c_raw": u_c, "u_c_rounded": fmt["uncertainty_rounded"],
-        "u_c_formatted": fmt["uncertainty_formatted"], "u_c_sig_figs": fmt["sig_figs"],
+        "uncertainty_basis": "type_a_and_type_b" if combined["u_c"] is not None else fit_uncertainty_basis(fit),
+        "formatted_pair": fmt.get("formatted_pair"),
+        **combined,
     }
 
 
@@ -2010,11 +2090,12 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
             mean_v = float(np.mean(vals))
             std_v = float(np.std(vals, ddof=1))
             u_a = std_v / math.sqrt(len(vals))
-            u_c = math.hypot(u_a, u_b or 0)
+            combined = combined_uncertainty_fields(u_a, u_b, format_value_with_uncertainty, mean_v)
             g_outliers = [{"channel_name": f"repeat:{pname}", "group_label": pname, **o} for o in gres["outliers"]]
             grubbs_check = {"grubbs_target": "repeat_group_values", **gres, "outliers": g_outliers}
-            fmt_uc = format_value_with_uncertainty(mean_v, u_c, preserve_zero=True)
-            fmt_ua = format_value_with_uncertainty(mean_v, u_a)
+            fmt_ua = format_value_with_uncertainty(mean_v, u_a, preserve_zero=True)
+            fmt_uc = (format_value_with_uncertainty(mean_v, combined["u_c"], preserve_zero=True)
+                      if combined["u_c"] is not None else fmt_ua)
             fmt_ub = format_value_with_uncertainty(mean_v, u_b, preserve_zero=True) if u_b is not None else None
             repeat_group_results.append({
                 "name": pname,
@@ -2036,10 +2117,7 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
                 "uncertainty_basis": "type_a_and_type_b" if u_b is not None else "type_a_only",
                 "u_b_formatted": fmt_ub["uncertainty_formatted"] if fmt_ub else None,
                 "u_b_basis": u_b_basis,
-                "u_c": u_c,
-                "u_c_rounded": fmt_uc["uncertainty_rounded"],
-                "u_c_formatted": fmt_uc["uncertainty_formatted"],
-                "u_c_sig_figs": fmt_uc["sig_figs"],
+                **combined,
                 "grubbs_check": grubbs_check,
                 "ledger_source": l_src_out,
             })
@@ -2160,15 +2238,14 @@ def evaluate_explicit_pendulum_length(plan, channel_results):
     partials = {name: float(derivative.subs(values)) for name, derivative in derivatives.items()}
     u_a_g = abs(partials["omega"]) * omega_u_a
     u_b_g = abs(partials["L"]) * length_u_b_m if length_u_b_m is not None else None
-    u_c = math.hypot(u_a_g, u_b_g or 0)
-    formatted = format_value_with_uncertainty(g, u_c, preserve_zero=True)
+    combined = combined_uncertainty_fields(u_a_g, u_b_g, format_value_with_uncertainty, g)
+    formatted = format_value_with_uncertainty(g, combined["u_c"] if u_b_g is not None else u_a_g, preserve_zero=True)
     return [{
         "symbol": "g", "formula": str(expression), "unit": "m/s^2", "channel_name": channel["channel_name"],
-        "value_raw": g, "u_a": u_a_g, "u_b": u_b_g, "u_c_raw": u_c,
+        "value_raw": g, "u_a": u_a_g, "u_b": u_b_g, **combined,
         "u_b_status": "evaluated" if u_b_g is not None else "not_evaluated",
         "uncertainty_basis": "type_a_and_type_b" if u_b_g is not None else "regression_standard_error",
-        "value_formatted": formatted["value_formatted"], "u_c_formatted": formatted["uncertainty_formatted"],
-        "u_c_sig_figs": formatted["sig_figs"], "clause": "V3-CL-05",
+        "value_formatted": formatted["value_formatted"], "clause": "V3-CL-05",
         "uncertainty_assumption": "Independent fitted frequency and human-supplied length",
         "partial_derivatives": {name: str(derivative) for name, derivative in derivatives.items()},
         "partial_values": partials,
@@ -2499,6 +2576,40 @@ def _plot_residuals(ax, ch_res, x_label):
     ax.grid(True, linestyle=":", alpha=0.5)
     return shown
 
+def _save_standardized_residuals(channels, x_label, path):
+    columns = min(4, len(channels))
+    rows = math.ceil(len(channels) / columns)
+    fig, axes = plt.subplots(rows, columns, squeeze=False, figsize=(4.4 * columns, 3 * rows),
+                             constrained_layout=True)
+    fig.suptitle("Standardized / Studentized Residuals")
+    for ax, channel in zip(axes.flat, channels):
+        fit = channel["primary_fit"]
+        model = fit["model"]
+        ax.set_title(channel["channel_name"])
+        ax.set_xlabel(x_label)
+        ax.set_ylabel("Standardized Residual (dimensionless)")
+        if model in {"piecewise_spline", "asymmetric_peak", "summary_stats"}:
+            reason = "smoothing has no regression standardization" if model != "summary_stats" else "no fitted regression"
+            ax.text(0.5, 0.5, f"N/A: {reason}", ha="center", transform=ax.transAxes, fontsize=8)
+            continue
+        diagnostic, _ = _regression_diagnostic(fit, channel["px"], channel["py"], channel["fit_record_ids"],
+                                               include_scores=True)
+        scores = diagnostic.get("standardized_scores")
+        if scores is None or not len(scores[0]):
+            ax.text(0.5, 0.5, "N/A: insufficient fit degrees of freedom", ha="center", transform=ax.transAxes, fontsize=8)
+            continue
+        if diagnostic["fit_space"] != "y":
+            ax.set_title(f"{channel['channel_name']} ({diagnostic['fit_space']})")
+        for level in (-3, -2, 0, 2, 3):
+            ax.axhline(level, color="#704040" if abs(level) == 3 else "#777777",
+                       linestyle=":" if level else "-", linewidth=0.8)
+        ax.scatter(*scores, s=12, color="#175e81")
+    for ax in list(axes.flat)[len(channels):]:
+        ax.set_visible(False)
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
 def _plot_exclusions(ax, channel):
     if channel["excluded_points"]:
         x, y = np.asarray(channel["excluded_points"]).T
@@ -2727,6 +2838,9 @@ with warnings.catch_warnings(record=True) as wlist:
             "residual_plot_file": plot_path.name if has_residuals else None,
         })
 
+    standardized_path = out_dir / "standardized_residuals.png"
+    _save_standardized_residuals(channel_results_full, x_lbl, standardized_path)
+    plot_files.append(standardized_path.name)
     for w in wlist:
         msg = f"{w.category.__name__}: {w.message}"
         if any(tok in msg.lower() for tok in ("glyph", "missing from", "findfont")):
@@ -2784,10 +2898,17 @@ for item in channel_results_full:
     }
     summary = primary_uncertainty(pf, item.get("external_ledger_uncertainty"))
     entry.update({key: summary[key] for key in (
-        "primary_quantity", "u_a", "u_b", "u_b_status", "u_c_raw", "uncertainty_basis",
+        "primary_quantity", "u_a", "u_a_value", "u_a_raw", "u_a_basis", "u_b", "u_b_status", "u_c",
+        "u_c_raw", "u_c_status", "u_c_basis", "u_c_rounded", "u_c_sig_figs", "uncertainty_basis",
         "u_a_formatted", "u_b_formatted", "u_c_formatted", "u_b_basis",
     )})
     entry.update({key: item[key] for key in ("fit_x_range", "retained_suspect_outliers", "sensitivity_comparison")})
+    entry.update({key: item[key] for key in (
+        "outlier_method", "outlier_method_label", "comparison_metric", "comparison_n", "model_comparison",
+        "inv_t_curvature", "model_approximation_status", "model_approximation_warning",
+        "constant_b_same_scale_loocv_rmse", "quadratic_inv_t_same_scale_loocv_rmse", "inv_t_quadratic_loocv_gain_ratio",
+        "smoothing_applied", "smoothing_method", "local_error_summary",
+    ) if key in item})
     entry["residual_plot"] = residual_plot_metadata(item)
     channel_results.append(entry)
     lin_b = item.get("linear_baseline") or {}
@@ -2887,6 +3008,9 @@ result_payload = {
     "sensitivity_comparison": [{"channel_name": ch["channel_name"], **item}
                                for ch in channel_results for item in ch["sensitivity_comparison"]],
     "plot_file": plot_path.name,
+    "residual_plot": {"kind": "raw", "file": plot_path.name},
+    "standardized_residual_plot": {"kind": "standardized", "file": "standardized_residuals.png"},
+    "comparison_metric": "same_scale_loocv_rmse",
     "plot_files": plot_files,
     "plot_annotations": plot_annotations,
     "glyph_warnings": glyph_warnings,
@@ -3062,9 +3186,12 @@ for exp_ch in expected_channels_full:
         if act_ch.get(key) != exp_ch.get(key):
             hard_failures.append(f"Channel '{cname}' {key} differs from independent recomputation")
     fit_fields = {
-        "asymmetric_peak": ("params", "minimum_fitted_value", "smoothing_method", "r2", "rmse", "residual_std",
+        "asymmetric_peak": ("params", "minimum_fitted_value", "smoothing_method", "local_error_summary", "r2", "rmse", "residual_std",
                             "u_a_value", "primary_param", "primary_param_formatted"),
-        "piecewise_spline": ("params", "smoothing_method", "r2", "rmse", "residual_std", "u_a_value", "local_sensitivity_summary"),
+        "piecewise_spline": ("params", "smoothing_method", "local_error_summary", "r2", "rmse", "residual_std", "u_a_value", "local_sensitivity_summary"),
+        "exponential_arrhenius": ("model_comparison", "inv_t_curvature", "model_approximation_status",
+                                  "model_approximation_warning", "constant_b_same_scale_loocv_rmse",
+                                  "quadratic_inv_t_same_scale_loocv_rmse", "inv_t_quadratic_loocv_gain_ratio"),
         "multi_peak_spectrum": ("params", "peaks", "fit_method", *_DOMINANT_PEAK_FIELDS, "peak_area_basis",
                                 "primary_value_raw", "primary_unit", "u_a_value", "u_c_unit", "rmse"),
     }.get(exp_ch["primary_model"])
@@ -3113,10 +3240,17 @@ for exp_ch in expected_channels_full:
             hard_failures.append(f"Channel '{cname}' Grubbs {key} differs from independent recomputation")
     expected_fields = {key: exp_ch[key] for key in ("fit_x_range", "retained_suspect_outliers",
                                                      "sensitivity_comparison", "linear_baseline")}
+    expected_fields.update({key: exp_ch[key] for key in (
+        "outlier_method", "outlier_method_label", "comparison_metric", "comparison_n", "model_comparison",
+        "inv_t_curvature", "model_approximation_status", "model_approximation_warning",
+        "constant_b_same_scale_loocv_rmse", "quadratic_inv_t_same_scale_loocv_rmse", "inv_t_quadratic_loocv_gain_ratio",
+        "smoothing_applied", "smoothing_method", "local_error_summary",
+    ) if key in exp_ch})
     expected_fields["residual_plot"] = residual_plot_metadata(exp_ch)
     expected_uncertainty = primary_uncertainty(exp_pf, exp_ch.get("external_ledger_uncertainty"))
     expected_fields.update({key: expected_uncertainty[key] for key in (
-        "primary_quantity", "u_a", "u_b", "u_b_status", "u_c_raw", "uncertainty_basis",
+        "primary_quantity", "u_a", "u_a_value", "u_a_raw", "u_a_basis", "u_b", "u_b_status", "u_c",
+        "u_c_raw", "u_c_status", "u_c_basis", "u_c_rounded", "u_c_sig_figs", "uncertainty_basis",
         "u_a_formatted", "u_b_formatted", "u_c_formatted", "u_b_basis",
     )})
     for key, expected in expected_fields.items():
@@ -3291,12 +3425,18 @@ if compute_res.get("glyph_warnings"):
 
 if not plot_path.exists() or plot_path.stat().st_size < 1024:
     hard_failures.append("Plot fit_residuals.png missing or too small")
+standardized_path = out_dir / "standardized_residuals.png"
+if (not standardized_path.is_file() or standardized_path.stat().st_size == 0
+        or compute_res.get("standardized_residual_plot") != {"kind": "standardized", "file": standardized_path.name}
+        or compute_res.get("residual_plot") != {"kind": "raw", "file": plot_path.name}):
+    hard_failures.append("Missing residual plot artifact or inconsistent raw/standardized plot metadata")
 
 if not report_path.exists():
     hard_failures.append("report_draft.md missing")
 else:
     rpt = report_path.read_text(encoding="utf-8")
     hard_failures.extend(verify_residual_and_ranking_claims(rpt, compute_res))
+    hard_failures.extend(report_outlier_method_conflicts(rpt, act_channels_list))
     if PLAN["experiment_type"] == "multi_sensor_thermometry":
         for name, alpha in expected_alphas.items():
             rendered = f"{alpha['formatted']} {alpha['unit']}"
@@ -3426,13 +3566,28 @@ print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": chec
 
 
 def _math_runtime_for(plan: AnalysisPlan) -> str:
-    runtime = (_SHARED_MATH_HELPERS + inspect.getsource(curvature) + "\n"
-               + inspect.getsource(temperature_scale) + "\n" + inspect.getsource(derive_rtd_alpha))
-    if plan.static_params or plan.indirect_formulas:
+    models = {model for channel in plan.channel_plans for model in (channel.primary_model, channel.comparison_model)}
+    diagnostics = inspect.getsource(curvature)
+    if "exponential_arrhenius" not in models:
+        diagnostics = diagnostics.split("\ndef arrhenius_comparison(", 1)[0]
+    helpers = _SHARED_MATH_HELPERS
+    for model, start, end in (
+        ("damped_sinusoid", "def _damped_curve(", "def _smooth_local_knots("),
+        ("asymmetric_peak", "def _fit_asymmetric_peak(", "def fit_channel_model("),
+    ):
+        if model not in models:
+            helpers = helpers[:helpers.index(start)] + helpers[helpers.index(end):]
+    runtime = (helpers + diagnostics + "\n"
+               + "\n".join(inspect.getsource(helper) for helper in (
+                   temperature_scale, derive_rtd_alpha, combined_uncertainty_fields, local_prediction_errors,
+               )))
+    if plan.indirect_formulas:
         runtime += _INDIRECT_RUNTIME
+    elif plan.static_params:
+        runtime += _INDIRECT_RUNTIME.split("\ndef evaluate_indirect_formulas_sympy(", 1)[0]
     if plan.dataset_bundle is not None:
         runtime += _BUNDLE_RUNTIME
-    if any("multi_peak_spectrum" in (c.primary_model, c.comparison_model) for c in plan.channel_plans):
+    if "multi_peak_spectrum" in models:
         runtime += SPECTRUM_RUNTIME
     return runtime
 
@@ -3483,4 +3638,5 @@ def build_analysis_plan_audit_script(
         .replace("__INSTRUMENTS_STR__", json.dumps(json.dumps(instruments or {}, ensure_ascii=False)))
     )
     return (inspect.getsource(secrets) + _math_runtime_for(plan)
-            + inspect.getsource(verify_residual_and_ranking_claims) + "\n" + body)
+            + inspect.getsource(verify_residual_and_ranking_claims) + "\n"
+            + inspect.getsource(report_outlier_method_conflicts) + "\n" + body)

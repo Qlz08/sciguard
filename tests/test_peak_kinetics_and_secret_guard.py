@@ -47,7 +47,8 @@ def test_calorimetry_protected_peaks_complete_rev_one_and_reject_tampering(
         response = {}
         if sop_step == SopStep.SOP_04_REPORT_DRAFT:
             compute = json.loads(user_prompt)["compute_result"]
-            assert compute["primary_value_formatted"] == main_value and compute["u_c_formatted"] == uncertainty
+            assert compute["primary_value_formatted"] == main_value and compute["u_a_formatted"] == uncertainty
+            assert compute["u_c_formatted"] is None
             response["markdown_report"] = (
                 "# Calorimetry fixture\n\n"
                 f"[V3-CL-05] {main_value} ± {uncertainty} mW/g\n\n"
@@ -58,7 +59,7 @@ def test_calorimetry_protected_peaks_complete_rev_one_and_reject_tampering(
             checks = audit["checks"]
             assert not audit["hard_failures"]
             assert checks["expected_primary_formatted"] == main_value
-            assert checks["expected_u_c_formatted"] == uncertainty
+            assert checks["expected_u_c_formatted"] is None
             assert checks["verified_grubbs_exclusions"] == []
             assert [(row["label"], row["excluded"]) for row in checks["verified_grubbs_retained"]] == [
                 (label, False) for label in row_ids
@@ -217,7 +218,8 @@ assert [(o["label"], o["excluded"]) for o in check["outliers"]] == [("duplicate"
     assert fit["valid_n"] == n - 1
     assert result["primary_unit"] == result["u_a_unit"] == result["u_c_unit"] == f"({HEAT_FLOW})/h^{degree}"
     assert fit["params"]["coeff_units"][-2:] == [f"({HEAT_FLOW})/h", HEAT_FLOW]
-    assert result["u_c_raw"] == pytest.approx(fit["coeff_stderrs"][0])
+    assert result["u_c_raw"] is None and result["u_c_status"] == "not_evaluated"
+    assert result["u_a_raw"] == pytest.approx(fit["coeff_stderrs"][0])
     assert result["primary_value_raw"] == pytest.approx(lead, rel=0.02)
     assert float(result["primary_value_formatted"]) != 0
     assert fit["residual_std"] == pytest.approx(0.6, abs=0.01)

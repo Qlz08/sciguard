@@ -26,6 +26,7 @@ from ..kernel.schemas import (
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.analysis_plan_runtime import build_analysis_plan_audit_script
 from ..metrology.metrology import (
+    cross_space_r2_claim,
     format_grubbs_exclusion_disclosure,
     format_grubbs_retention_disclosure,
     primary_uncertainty_dimension_failures,
@@ -352,7 +353,8 @@ if EXPERIMENT_TYPE in ("pendulum_g", "metal_resistance", "iv_characteristic", "m
         u_c = math.sqrt(u_a ** 2 + u_b ** 2)
         tol = max(1e-3, 0.03 * abs(primary_expected))
 
-    v3_fmt = format_value_with_uncertainty_v3(primary_expected, u_c)
+    combined_evaluated = compute_res.get("u_b") is not None and compute_res.get("u_b_status") != "not_evaluated"
+    v3_fmt = format_value_with_uncertainty_v3(primary_expected, u_c if combined_evaluated else u_a)
     val_round_exp = v3_fmt["val_rounded"]
     val_fmt_exp = v3_fmt["val_formatted"]
     u_c_round_exp = v3_fmt["u_c_rounded"]
@@ -380,17 +382,18 @@ if EXPERIMENT_TYPE in ("pendulum_g", "metal_resistance", "iv_characteristic", "m
     except Exception:
         hard_failures.append("Missing or non-numeric primary_value_raw")
 
-    try:
-        actual_uc_rounded = float(compute_res.get("u_c_rounded"))
-        actual_sig_figs = int(compute_res.get("u_c_sig_figs"))
-        uc_tol = max(1e-9, 1e-4 * u_c_round_exp)
-        if actual_sig_figs != sig_figs_exp or abs(actual_uc_rounded - u_c_round_exp) > uc_tol:
-            hard_failures.append(
-                f"Rounding mismatch per [V3-CL-05]: got u_c_rounded={actual_uc_rounded} (sig_figs={actual_sig_figs}), "
-                f"expected u_c_rounded={u_c_fmt_exp} (sig_figs={sig_figs_exp})"
-            )
-    except Exception:
-        hard_failures.append("Missing or invalid u_c_rounded / u_c_sig_figs")
+    if combined_evaluated:
+        try:
+            actual_uc_rounded = float(compute_res.get("u_c_rounded"))
+            actual_sig_figs = int(compute_res.get("u_c_sig_figs"))
+            uc_tol = max(1e-9, 1e-4 * u_c_round_exp)
+            if actual_sig_figs != sig_figs_exp or abs(actual_uc_rounded - u_c_round_exp) > uc_tol:
+                hard_failures.append(
+                    f"Rounding mismatch per [V3-CL-05]: got u_c_rounded={actual_uc_rounded} (sig_figs={actual_sig_figs}), "
+                    f"expected u_c_rounded={u_c_fmt_exp} (sig_figs={sig_figs_exp})"
+                )
+        except Exception:
+            hard_failures.append("Missing or invalid u_c_rounded / u_c_sig_figs")
 
     try:
         actual_p_rounded = float(compute_res.get("primary_value_rounded"))
@@ -407,7 +410,7 @@ if EXPERIMENT_TYPE in ("pendulum_g", "metal_resistance", "iv_characteristic", "m
         hard_failures.append(
             f"primary_value_formatted mismatch per [V3-CL-05]: got '{compute_res.get('primary_value_formatted')}', expected '{val_fmt_exp}'"
         )
-    if "u_c_formatted" in compute_res:
+    if combined_evaluated and "u_c_formatted" in compute_res:
         got_uc_fmt = str(compute_res.get("u_c_formatted"))
         if got_uc_fmt != u_c_fmt_exp and not (float(u_c_fmt_exp) == 0.0 and got_uc_fmt in ("0.0", "0.000000")):
             hard_failures.append(
@@ -422,16 +425,17 @@ if EXPERIMENT_TYPE in ("pendulum_g", "metal_resistance", "iv_characteristic", "m
     else:
         rpt_txt = report_path.read_text(encoding="utf-8")
         check_common_report(rpt_txt)
-        check_report_v3_precision(rpt_txt, val_fmt_exp, u_c_fmt_exp, dec_places_exp)
+        if combined_evaluated:
+            check_report_v3_precision(rpt_txt, val_fmt_exp, u_c_fmt_exp, dec_places_exp)
 
     checks = {
         "expected_missing_metadata": expected_missing,
         "expected_outliers": expected_outliers,
         "expected_primary_raw": round(primary_expected, 6),
         "expected_primary_formatted": val_fmt_exp,
-        "expected_u_c_raw": round(u_c, 6),
-        "expected_u_c_rounded": u_c_round_exp,
-        "expected_u_c_formatted": u_c_fmt_exp,
+        "expected_u_c_raw": round(u_c, 6) if combined_evaluated else None,
+        "expected_u_c_rounded": u_c_round_exp if combined_evaluated else None,
+        "expected_u_c_formatted": u_c_fmt_exp if combined_evaluated else None,
         "expected_sig_figs": sig_figs_exp,
         "actual_primary_raw": compute_res.get("primary_value_raw"),
         "actual_primary_rounded": compute_res.get("primary_value_rounded"),
@@ -512,12 +516,13 @@ elif EXPERIMENT_TYPE == "multi_sensor_thermometry":
             except Exception:
                 hard_failures.append(f"Channel '{ch}' missing numeric linear_slope or linear_r2")
 
-    try:
-        sf = int(compute_res.get("u_c_sig_figs"))
-        if sf not in (1, 2):
-            hard_failures.append(f"Invalid u_c_sig_figs={sf}; expected 1 or 2")
-    except Exception:
-        hard_failures.append("Missing u_c_sig_figs")
+    if compute_res.get("u_c_status") != "not_evaluated":
+        try:
+            sf = int(compute_res.get("u_c_sig_figs"))
+            if sf not in (1, 2):
+                hard_failures.append(f"Invalid u_c_sig_figs={sf}; expected 1 or 2")
+        except Exception:
+            hard_failures.append("Missing u_c_sig_figs")
 
     if not plot_path.exists() or plot_path.stat().st_size == 0:
         hard_failures.append("Plot fit_residuals.png missing or empty")
@@ -732,6 +737,10 @@ class AuditorAgent(BaseAgent):
             state_machine=state_machine,
             lease=lease,
         )
+        if cross_space_r2_claim(report_text):
+            independent_verify.setdefault("hard_failures", []).append(
+                "Report compares transformed and raw R² directly. Use original-response LOOCV."
+            )
         if secrets.contains_secret(report_text):
             failure = "Security violation: secret leaked in report_draft.md"
             failures = independent_verify.setdefault("hard_failures", [])
@@ -751,6 +760,8 @@ class AuditorAgent(BaseAgent):
                     "expected_u_a_count": analysis_plan.expected_u_a_count,
                     "plot_strategy": analysis_plan.plot_strategy,
                     "channel_models": {c.channel_name: c.primary_model for c in analysis_plan.channel_plans},
+                    "comparison_metric": "same_scale_loocv_rmse",
+                    "comparison_scale": "original observed response; fit-space R² is diagnostic only",
                 }
                 if (analysis_plan is not None and not analysis_plan.builtin_fast_path)
                 else None

@@ -105,7 +105,7 @@ def _check_replay(payloads: dict[str, bytes], findings: list[Finding], sandbox: 
         with TemporaryDirectory(prefix="sciguard_review_") as temp:
             snapshot = Path(temp)
             for name, content in payloads.items():
-                if name != "fit_residuals.png":
+                if not name.endswith(".png"):
                     (snapshot / name).write_bytes(content)
             verify_clean_room_replay(snapshot, sandbox if sandbox is not None else DockerSandbox(settings=Settings()))
     except (OSError, ValueError, TypeError, KeyError, SyntaxError, SandboxUnavailableError, SubprocessError) as exc:
