@@ -6,6 +6,13 @@ import stat
 from pathlib import Path
 
 from ..kernel.config import PROJECT_ROOT
+from ..reporting.schemas import REPORT_IR
+
+PUBLIC_ARTIFACTS = (
+    "compute_result.json", "analysis_plan.json", "report_draft.md", "normalized_dataset.csv",
+    "row_mapping.json", "compute_script.py", "provenance.json", "fit_residuals.png", "standardized_residuals.png",
+    "rule_bundle.json", REPORT_IR,
+)
 
 
 def unlinked_path(path: Path) -> Path:

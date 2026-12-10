@@ -140,7 +140,7 @@ def job_details(spec: AutofixJobSpec) -> dict:
     data = asdict(spec)
     data["code_findings"] = [
         {key: [safe_excerpt(item, 400) for item in value] if isinstance(value, list) else safe_excerpt(value)
-         for key, value in finding.model_dump().items()}
+         for key, value in finding.model_dump().items() if value is not None}
         for finding in spec.code_findings
     ]
     if spec.repro_test_skeleton_path:

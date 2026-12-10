@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from collections.abc import Callable, Iterable
 from html import escape
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from ..experiments import get_default_registry
@@ -30,6 +32,10 @@ from ..metrology.metrology import (
     format_grubbs_retention_disclosure,
     grubbs_report_examples,
 )
+from ..reporting.extractor import REPORT, RESULT, extract_observations, extract_typed_facts
+from ..reporting.renderer import render_report_from_ir
+from ..reporting.schemas import REPORT_IR, ObservationInterpretation, ObservationItem, ReportContractError, ReportIR
+from ..review.io import unlinked_path
 from ..tools.report_tools import report_read_upstream, report_write_draft
 from .base import EXPERIMENT_SEMANTICS_POLICY, BaseAgent
 
@@ -147,6 +153,30 @@ class ReportAgent(BaseAgent):
 
     role = Role.L3_REPORT
     skill_filename = "report_agent.md"
+
+    @staticmethod
+    def generate_typed_report(
+        artifact_dir: Path, *,
+        interpret: Callable[[tuple[ObservationItem, ...]], Iterable[ObservationInterpretation]] | None = None,
+    ) -> ReportIR:
+        """Generate the opt-in V1 delivery using only local facts and an optional interpreter."""
+        directory = unlinked_path(Path(artifact_dir))
+        facts = extract_typed_facts(directory / RESULT, directory)
+        if facts.violations:
+            raise ReportContractError(facts.violations)
+        observations = extract_observations(facts)
+        interpretations = tuple(interpret(observations)) if interpret is not None else ()
+        ir = ReportIR(facts, observations, interpretations)
+        markdown, sidecar = render_report_from_ir(ir)
+        destinations = {name: unlinked_path(directory / name) for name in (REPORT, REPORT_IR)}
+        with TemporaryDirectory(dir=directory) as temporary:
+            draft = Path(temporary) / REPORT
+            typed = Path(temporary) / REPORT_IR
+            draft.write_text(markdown, encoding="utf-8", newline="\n")
+            typed.write_text(json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+            draft.replace(destinations[REPORT])
+            typed.replace(destinations[REPORT_IR])
+        return ir
 
     @staticmethod
     def _render_linear_ranking(ranking: dict[str, Any]) -> str:

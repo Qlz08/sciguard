@@ -66,7 +66,7 @@ def _mutations(code: list[Finding]) -> list[str]:
 
 
 def _repro_skeleton(code: list[Finding]) -> str:
-    cases = [(item.finding_id, item.rule_id, item.recommended_action) for item in code]
+    cases = [(item.finding_id, item.rule_id, item.recommended_action, item.entity_id, item.field_path) for item in code]
     skeleton = f'''"""Offline regression skeleton for public SciGuard artifacts.
 
 Use an isolated synthetic reproduction generated with the patched code.
@@ -83,20 +83,22 @@ from sciguard.review.reviewer import review_artifacts
 CASES = {cases!r}
 
 
-@pytest.mark.parametrize(("finding_id", "rule_id", "invariant"), CASES)
-def test_review_invariant(finding_id, rule_id, invariant):
+@pytest.mark.parametrize(("finding_id", "rule_id", "invariant", "entity_id", "field_path"), CASES)
+def test_review_invariant(finding_id, rule_id, invariant, entity_id, field_path):
     directory = os.environ.get("SCIGUARD_REPRO_ARTIFACT_DIR")
     assert directory, f"{{finding_id}}: supply an offline synthetic delivery for {{invariant}}"
     review = review_artifacts(
         Path(directory), deterministic_only=True, check_replay=rule_id == "CLEAN_ROOM_REPLAY_FAILED",
     )
-    if rule_id not in {{
+    if not (entity_id and field_path) and rule_id not in {{
         "MISSING_DELIVERY_ARTIFACT", "INVALID_ARTIFACT", "ROW_MAPPING_MISMATCH", "HOST_PATH_LITERAL",
         "MISSING_TYPE_B", "SPLINE_SECANT_UNCERTAINTY", "OUTLIER_FIT_SPACE", "ADJACENT_EXCLUSIONS",
         "RTD_DERIVED_ALPHA", "REPORT_NULL_UNCERTAINTY", "CLEAN_ROOM_REPLAY_FAILED",
     }}:
         pytest.fail(f"{{finding_id}}: add a fixture and a deterministic assertion for {{invariant}}")
-    matching = [item.evidence for item in review.findings if item.rule_id == rule_id]
+    matching = [item.evidence for item in review.findings if item.rule_id == rule_id
+                and (entity_id is None or item.entity_id == entity_id)
+                and (field_path is None or item.field_path == field_path)]
     assert not matching, f"{{finding_id}} {{invariant}}: {{matching}}"
 '''
     ast.parse(skeleton)
@@ -154,7 +156,7 @@ def issue_defect_ticket(
         )
         with ticket_path.open("x", encoding="utf-8") as stream:
             created.append(ticket_path)
-            stream.write(json.dumps(ticket.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n")
+            stream.write(json.dumps(ticket.model_dump(mode="json", exclude_unset=True), ensure_ascii=False, indent=2) + "\n")
     except (OSError, ValueError):
         for path in reversed(created):
             path.unlink(missing_ok=True)

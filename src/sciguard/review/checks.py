@@ -25,6 +25,8 @@ from ..metrology.metrology import (
     temperature_scale,
     verify_residual_and_ranking_claims,
 )
+from ..reporting.audit import audit_typed_snapshot
+from ..reporting.schemas import REPORT_IR, REPORT_MARKER, ContractViolation
 from .schemas import FORMATTING, REPORT_AGENT, Finding, Severity, Track
 
 RESULT = "compute_result.json"
@@ -47,7 +49,7 @@ _RANK_CLAIM = re.compile(
 def add_finding(
     findings: list[Finding], rule: str, category: str, evidence: str,
     artifacts: list[str], modules: list[str], action: str, *,
-    track: Track = "code", severity: Severity = "major",
+    track: Track = "code", severity: Severity = "major", location: ContractViolation | None = None,
 ) -> None:
     tier = "none" if track == "skill" else "tier1" if category == FORMATTING else "tier2"
     findings.append(Finding(
@@ -55,6 +57,13 @@ def add_finding(
         severity=severity, track=track, risk_tier=tier,
         evidence=redact_secret_patterns(evidence)[:1200], affected_artifacts=artifacts,
         suspected_modules=modules, recommended_action=action,
+        **({
+            "entity_id": redact_secret_patterns(location.entity_id),
+            "field_path": redact_secret_patterns(location.field_path),
+            "expected": redact_secret_patterns(location.expected)[:1200],
+            "actual": redact_secret_patterns(location.actual)[:1200],
+            "fault_layer": location.fault_layer,
+        } if location is not None else {}),
     ))
 
 
@@ -267,7 +276,7 @@ def _curvature_channels(result: dict, plan: dict, channels: list[dict], rows: li
 
 def _append_report_checks(
     report: str, result: dict, plan: dict, channels: list[dict], rows: list[dict], findings: list[Finding], *,
-    has_standardized_plot: bool,
+    has_standardized_plot: bool, typed: bool = False,
 ) -> None:
     if lines := list(_uncertainty_placeholders(report)):
         add_finding(findings, "REPORT_NULL_UNCERTAINTY", FORMATTING, f"Uncertainty table cells on lines {lines} contain ok/null.",
@@ -278,6 +287,8 @@ def _append_report_checks(
         rule = "REPORT_RESIDUAL_SPACE" if "raw residual plot" in failure else (
             "REPORT_RANKING" if "ranking mismatch" in failure else "REPORT_UNCERTAINTY_CLAIM"
         )
+        if typed and rule in {"REPORT_RESIDUAL_SPACE", "REPORT_UNCERTAINTY_CLAIM"}:
+            continue
         add_finding(findings, rule, "scientific_narrative", failure, [REPORT, RESULT], [REPORT_AGENT],
                     "Align the narrative with the measured values and definitions.", track="skill")
     for name in sorted(_curvature_channels(result, plan, channels, rows)):
@@ -293,10 +304,12 @@ def _append_report_checks(
                     [REPORT], [REPORT_AGENT], "Present the verified metrology statements directly.", track="skill", severity="minor")
 
 
-def _append_axiom_checks(payloads, result, plan, channels, rows, report, findings, *, has_standardized_plot):
+def _append_axiom_checks(payloads, result, plan, channels, rows, report, findings, *, has_standardized_plot, typed=False):
     standardized = "standardized_residuals.png"
     registered = result.get("standardized_residual_plot")
-    if result and (not has_standardized_plot or registered != {"file": standardized, "kind": "standardized"}):
+    registered_file = registered.get("filename", registered.get("file")) if typed and isinstance(registered, dict) else None
+    valid_registration = registered == {"file": standardized, "kind": "standardized"} or registered_file == standardized
+    if result and (not has_standardized_plot or not valid_registration):
         add_finding(findings, "MISSING_STANDARDIZED_RESIDUAL_PLOT", "delivery",
                     "Standardized residual figure or matching metadata is missing.",
                     [RESULT, standardized], [RUNTIME, REPLAY], "Publish the separate dimensionless residual figure.")
@@ -488,15 +501,37 @@ def deterministic_checks(payloads: dict[str, bytes], digests: dict[str, str]) ->
     plan = _object(payloads, PLAN, findings)
     rows = _csv_rows(payloads, findings)
     report = payloads.get(REPORT, b"").decode("utf-8-sig", errors="replace")
+    typed = REPORT_IR in payloads or REPORT_MARKER in report or "derived_quantities" in result
     _append_delivery_checks(payloads, digests, rows, findings)
     channels = [ch for ch in result.get("channel_results") or []
                 if isinstance(ch, dict) and isinstance(ch.get("channel_name"), str)]
     _append_fit_checks(result, channels, rows, findings)
     _append_alpha_checks(result, channels, findings)
     has_standardized_plot = payloads.get("standardized_residuals.png", b"").startswith(b"\x89PNG\r\n\x1a\n")
-    _append_report_checks(report, result, plan, channels, rows, findings, has_standardized_plot=has_standardized_plot)
-    _append_axiom_checks(payloads, result, plan, channels, rows, report, findings, has_standardized_plot=has_standardized_plot)
+    _append_report_checks(report, result, plan, channels, rows, findings,
+                          has_standardized_plot=has_standardized_plot, typed=typed)
+    _append_axiom_checks(payloads, result, plan, channels, rows, report, findings,
+                        has_standardized_plot=has_standardized_plot, typed=typed)
     _append_cross_channel_ranking_checks(result, channels, report, findings)
     _append_clause_checks(_object(payloads, RULE_BUNDLE, findings), result, channels, findings)
     _append_outlier_value_checks(result, channels, rows, report, findings)
+    if typed:
+        _append_typed_checks(payloads, digests, findings)
     return findings, {"result": result, "report": report, "columns": list(rows[0]) if rows else [], "row_count": len(rows)}
+
+
+def _append_typed_checks(payloads: dict[str, bytes], digests: dict[str, str], findings: list[Finding]) -> None:
+    modules = {
+        "computation": RUNTIME,
+        "fact_mapping": "src/sciguard/reporting/extractor.py",
+        "rendering": "src/sciguard/reporting/renderer.py",
+        "interpretation": "src/sciguard/reporting/schemas.py",
+    }
+    for issue in audit_typed_snapshot(payloads, digests):
+        artifacts = [RESULT, REPORT]
+        if REPORT_IR in payloads and issue.fault_layer in {"fact_mapping", "interpretation"}:
+            artifacts.append(REPORT_IR)
+        add_finding(findings, issue.rule_id, "typed_report",
+                    f"{issue.entity_id} at {issue.field_path}: expected {issue.expected}, got {issue.actual}.",
+                    artifacts, [modules[issue.fault_layer]], "Restore the located field from its verified source.",
+                    severity="critical", location=issue)

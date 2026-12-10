@@ -4,6 +4,9 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from ..reporting.schemas import FaultLayer
+from .io import PUBLIC_ARTIFACTS
+
 Track = Literal["skill", "code"]
 RootTrack = Literal["none", "skill", "code", "mixed"]
 RiskTier = Literal["tier1", "tier2"]
@@ -12,11 +15,6 @@ Verdict = Literal["ACCEPT", "MINOR_REVISION", "MAJOR_REVISION", "REJECT"]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
-PUBLIC_ARTIFACTS = (
-    "compute_result.json", "analysis_plan.json", "report_draft.md", "normalized_dataset.csv",
-    "row_mapping.json", "compute_script.py", "provenance.json", "fit_residuals.png", "standardized_residuals.png",
-    "rule_bundle.json",
-)
 REPORT_AGENT = "src/sciguard/agents/report_agent.py"
 FORMATTING = "report_formatting"
 
@@ -36,6 +34,11 @@ class Finding(Contract):
     affected_artifacts: list[Nonempty] = Field(min_length=1)
     suspected_modules: list[Nonempty]
     recommended_action: Nonempty
+    entity_id: str | None = None
+    field_path: str | None = None
+    expected: str | None = None
+    actual: str | None = None
+    fault_layer: FaultLayer | None = None
 
     @model_validator(mode="after")
     def validate_scope(self):

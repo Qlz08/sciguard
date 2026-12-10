@@ -87,8 +87,9 @@ def _supplement(client: ReviewClient, summary: dict, payloads: dict, findings: l
             invalid += 1
             continue
         fields = finding.model_dump()
-        for key in ("rule_id", "category", "evidence", "recommended_action"):
-            fields[key] = redact_secret_patterns(fields[key])[:1200]
+        for key in ("rule_id", "category", "evidence", "recommended_action", "entity_id", "field_path", "expected", "actual"):
+            if fields[key] is not None:
+                fields[key] = redact_secret_patterns(fields[key])[:1200]
         fields["suspected_modules"] = [redact_secret_patterns(name)[:240] for name in finding.suspected_modules]
         fields["finding_id"] = f"F-{len(findings) + 1:03d}"
         findings.append(Finding.model_validate(fields))
@@ -142,7 +143,7 @@ def write_review_report(report: ReviewReport, output: Path | None = None) -> Pat
     dest = checked_output_path(Path(output) if output is not None else Path(report.artifact_dir) / "review_report.json")
     if dest.suffix.casefold() != ".json" or dest.name.casefold() in {name.casefold() for name in PUBLIC_ARTIFACTS}:
         raise ValueError("Review output must be a separate JSON file")
-    content = report.model_dump_json(indent=2) + "\n"
+    content = report.model_dump_json(indent=2, exclude_none=True) + "\n"
     with dest.open("x", encoding="utf-8") as stream:
         stream.write(content)
     return dest
