@@ -30,6 +30,7 @@ from sciguard.metrology.analysis_plan_runtime import (
 from sciguard.metrology.curvature import input_referred_loocv_fields
 from sciguard.metrology.modeling_probe import probe_dataset_modeling_features
 from sciguard.metrology.replay import export_replay_input, verify_clean_room_replay
+from sciguard.reporting.audit import audit_typed_report
 from sciguard.tools.format_tools import execute_format_mapping
 
 POLICY = "data_only_no_ledger"
@@ -242,7 +243,8 @@ def test_multichannel_rtd_alpha_audit_replay_and_report(tmp_path, temperature_he
     report = (out / "report_draft.md").read_text(encoding="utf-8")
     assert f"{alpha['formatted']} ℃^-1" in report
     assert "| PTC/Ω | N/A | N/A | N/A |" in report
-    assert "| RTD/kΩ | 0.00014 | N/A | N/A |" in report
+    assert f"| RTD/kΩ | {rtd['u_a_formatted']} | N/A | N/A |" in report
+    assert "| RTD/kΩ | 0.00014 |" not in report
     assert "仪器台账 | N/A" in report
     assert "![Raw Fit Residuals](fit_residuals.png)" in report
     assert "![Standardized Residuals](standardized_residuals.png)" in report
@@ -255,12 +257,12 @@ def test_multichannel_rtd_alpha_audit_replay_and_report(tmp_path, temperature_he
 
     if zero == 0:
         plan = AnalysisPlan.model_validate(json.loads((out / "analysis_plan.json").read_text(encoding="utf-8"))["plan"])
-        dataset = Path(task.dataset_path)
-        audit = build_analysis_plan_audit_script(dataset.name, plan, "3.0", POLICY)
+        dataset = out / "normalized_dataset.csv"
+        audit = build_analysis_plan_audit_script(dataset.name, plan, "3.0", POLICY, versioned=True)
         draft = out / "report_draft.md"
         draft.write_text(report + "\nRTD u_c(α) = 0.001 ℃⁻¹.\n", encoding="utf-8")
-        hard = _run(engine.gateway.sandbox, dataset, out, audit, audit=True)["hard_failures"]
-        assert any("unevaluated component" in issue for issue in hard)
+        assert any("RTD u_c(α) = 0.001" in item.actual and item.fault_layer == "rendering"
+                   for item in audit_typed_report(out))
         draft.write_text(report, encoding="utf-8")
         # Preserve the top/channel agreement while tampering with the derived value.
         alpha["value_raw"] *= 2

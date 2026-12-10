@@ -228,15 +228,10 @@ def test_rev_one_spectrum_engine_audits_exclusions_without_rework(tmp_path: Path
         response = {}
         if step == SopStep.SOP_04_REPORT_DRAFT:
             payload = json.loads(kwargs["user_prompt"])
-            compute = payload["compute_result"]
-            for channel in compute["channel_results"]:
-                assert {"dominant_peak_position", "dominant_peak_fwhm", "dominant_peak_height",
-                        "dominant_peak_area", "fwhm_unit"} <= channel.keys()
-            response = {"markdown_report": (
-                "# Raman spectrum\n\n"
-                f"[V3-CL-05] {compute['primary_value_formatted']} ± {compute['u_a_formatted']} {compute['primary_unit']}\n\n"
-                f"{POLICY}\n\n{', '.join(header[-2:])}\n\n![Residuals](fit_residuals.png)\n"
-            )}
+            assert set(payload) == {"observations"}
+            assert {"Dominant peak position", "FWHM"} <= {item["metric"] for item in payload["observations"]}
+            response["interpretations"] = [{"observation_id": payload["observations"][0]["observation_id"],
+                                            "interpretation": None}]
         elif step == SopStep.SOP_05_AUDIT_VERIFY:
             payload = json.loads(kwargs["user_prompt"])
             independent = payload["independent_verify"]
@@ -259,6 +254,13 @@ def test_rev_one_spectrum_engine_audits_exclusions_without_rework(tmp_path: Path
         experiment_date="2026-10-15", instrument_metadata_policy=POLICY, include_security_rule_fixtures=False,
     ))
     assert result.final_state == TaskState.COMPLETED and result.revision == 1 and result.rework_rounds == 0
+    compute = json.loads((Path(result.output_dir) / "compute_result.json").read_text(encoding="utf-8"))
+    for channel in compute["channel_results"]:
+        assert {"dominant_peak_position", "dominant_peak_fwhm", "dominant_peak_height",
+                "dominant_peak_area", "fwhm_unit"} <= channel.keys()
+    verified = result.audit_details["independent_verify"]["checks"]
+    assert verified["verified_grubbs_exclusions"][0]["label"] == outlier_id
+    assert verified["report_grubbs_disclosure_verified"]
     events = [json.loads(line) for line in Path(result.audit_log_path).read_text(encoding="utf-8").splitlines()]
     assert all(event["event_type"] != "REWORK_ORDERED" for event in events)
     [passed] = [event["payload"] for event in events if event["event_type"] == "AUDIT_PASSED"]

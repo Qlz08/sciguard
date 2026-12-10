@@ -887,6 +887,44 @@ def output_units_homogeneous(channels):
     return len(units) <= 1
 
 
+def comparable_linear_groups(channels, x_column, input_unit, metadata):
+    """Partition linear channels by input scale and the actual leave-one-out folds."""
+    signatures = {}
+    for channel in channels:
+        key = channel["entity_key"]
+        spec = metadata.get(key, {})
+        domain = tuple(sorted(channel["observed_x"]))
+        folds = tuple(sorted(zip(channel["px"], channel["fit_record_ids"])))
+        signature = (
+            spec.get("measurand", x_column), spec.get("input_unit", input_unit), domain,
+            (spec.get("cv_split", "leave_one_out"), folds),
+        )
+        signatures.setdefault(signature, []).append(channel)
+    checks = dict(zip(
+        ("same_measurand", "unified_input_unit", "comparable_validation_domain", "consistent_cv_split"),
+        (len({signature[i] for signature in signatures}) <= 1 for i in range(4)),
+    ))
+    reasons = [check for check, holds in checks.items() if not holds]
+    groups = []
+    for (measurand, unit, domain, split), members in signatures.items():
+        comparable = bool(measurand and unit == input_unit and split[0] == "leave_one_out")
+        entries = [{
+            "entity_key": item["entity_key"], "channel": item["channel_name"],
+            "output_unit": item["y_unit_literal"], "input_referred_loocv_rmse": item.get("input_referred_loocv_rmse"),
+        } for item in sorted(members, key=lambda item: item["entity_key"])]
+        rankable = [entry for entry in entries if entry["input_referred_loocv_rmse"] is not None]
+        groups.append({
+            "measurand": measurand, "input_unit": unit, "validation_count": len(domain),
+            "validation_range": [domain[0], domain[-1]] if domain else None,
+            "cv_split": split[0], "channels": entries,
+            "ranked_channels": sorted(rankable, key=lambda item: (item["input_referred_loocv_rmse"], item["entity_key"]))
+            if comparable and len(rankable) >= 2 else [],
+            "reasons": reasons + ([] if comparable else ["input_scale_or_cv_split_unverified"]),
+        })
+    groups.sort(key=lambda group: (-group["validation_count"], group["channels"][0]["entity_key"]))
+    return checks, groups
+
+
 def heterogeneous_rmse_claims(report, channels):
     linear = [ch for ch in channels if ch.get("primary_model") == "linear"]
     if output_units_homogeneous(linear):

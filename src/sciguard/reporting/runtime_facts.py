@@ -1,0 +1,112 @@
+"""Supplementary V1 findings and disclosures sourced from the calculation."""
+
+from __future__ import annotations
+
+import re
+from html import escape
+
+from ..metrology.metrology import format_grubbs_exclusion_disclosure, format_grubbs_retention_disclosure
+from .schemas import RankingEntry, RankingFact, RankingGroup, ReportSectionFact, finite_number
+
+BACKGROUND = "## Experiment Context"
+DETAILS = "## Measurement Details"
+RANKING = "## Input-referred LOOCV"
+CROSS_CHANNEL = "### Cross-channel Comparison"
+_PRECONDITIONS = {"same_measurand", "unified_input_unit", "comparable_validation_domain", "consistent_cv_split"}
+
+
+def plain(text: str, *, preserve_whitespace: bool = False) -> str:
+    """Keep evidence and interpretation text inside its Markdown slot."""
+    value = text if preserve_whitespace else " ".join(text.split())
+    return re.sub(r"[\\|`*\[\]~\n\r]", lambda match: f"&#{ord(match[0])};", escape(value))
+
+
+def runtime_sections(result: dict) -> tuple[ReportSectionFact, ...]:
+    context = result.get("experiment_semantics") or {}
+    background = tuple(
+        f"{label} — {plain(value, preserve_whitespace=True)}"
+        for field, label in (("experiment_name", "Experiment"), ("experiment_context", "Context"))
+        if isinstance((value := context.get(field)), str)
+    )
+    details = []
+    if mode := result.get("mode"):
+        details.append(f"Mode: {mode}")
+    if policy := result.get("instrument_metadata_policy"):
+        details.append(f"Instrument metadata policy — {policy}")
+        if policy == "data_only_no_ledger":
+            details.append("仪器台账 | N/A")
+    if trace := result.get("clause_trace"):
+        details.append(" ".join(f"[{clause}]" for clause in trace))
+    for field in ("static_param_results", "repeat_group_results"):
+        for item in result.get(field) or []:
+            details.append(f"- {item['name']}: {item.get('value_formatted') or item.get('value_raw')} {item.get('unit', '')}".rstrip())
+    for item in result.get("indirect_formula_results") or []:
+        scientific = item.get("scientific_result") or {}
+        if scientific.get("formatted_scientific"):
+            details.append(scientific["formatted_scientific"])
+        for constant in item.get("constants_disclosed") or []:
+            details.append(f"- Constant {constant['symbol']} = {constant.get('value')} {constant.get('unit', '')}".rstrip())
+    rows = result.get("channel_results") or []
+    if rows and all("u_b_status" in channel for channel in rows):
+        ordered = sorted(rows, key=lambda row: row.get("entity_key", row["channel_name"]))
+        details.extend((
+            "| Channel | u_A | u_B | u_c |",
+            "| --- | --- | --- | --- |",
+            *(f"| {ch['channel_name']} | {_component(ch, 'u_a')} | {_component(ch, 'u_b')} | {_component(ch, 'u_c')} |"
+              for ch in ordered),
+            "| Channel | Type A | Type B | Combined | Basis |",
+            "| --- | --- | --- | --- | --- |",
+            *(f"| {ch['channel_name']} | {_component(ch, 'u_a')} | {_component(ch, 'u_b')} | {_component(ch, 'u_c')} | "
+              + "；".join(str(item) for item in ((ch.get("primary_fit") or {}).get("u_a_basis"), ch.get("u_b_basis")) if item)
+              + " |" for ch in ordered),
+        ))
+    if entries := result.get("u_a_entries"):
+        details.extend(("| Channel | Group | u_A | Unit | Basis |", "| --- | --- | --- | --- | --- |"))
+        details.extend(
+            f"| `{row['channel_name']}` | `{row['group_label']}` | `{_component(row, 'u_a')}` | "
+            f"{row.get('u_a_unit', '')} | {row.get('u_a_basis', '')} |" for row in entries
+        )
+    sections = [ReportSectionFact(heading, tuple(lines)) for heading, lines in ((BACKGROUND, background), (DETAILS, details)) if lines]
+    for key, format_rows in (("grubbs_exclusions", format_grubbs_exclusion_disclosure),
+                             ("grubbs_retained", format_grubbs_retention_disclosure)):
+        if records := result.get(key):
+            heading, _, body = format_rows(records).partition("\n\n")
+            sections.append(ReportSectionFact(heading, tuple(body.splitlines())))
+    return tuple(sections)
+
+
+def _component(record: dict, component: str) -> str:
+    if record.get(component + "_status") == "not_evaluated":
+        return "N/A"
+    value = record.get(component + "_formatted")
+    if value in (None, "", "null", "ok", "None"):
+        return "N/A"
+    return str(value)
+
+
+def extract_ranking(result: dict) -> RankingFact | None:
+    ranking = result.get("cross_channel_linear_ranking") or {}
+    if "ranking_mode" not in ranking or not ranking.get("groups"):
+        return None
+    preconditions = ranking["comparability_preconditions"]
+    mode = ranking["ranking_mode"]
+    if (preconditions.keys() != _PRECONDITIONS or any(type(value) is not bool for value in preconditions.values())
+            or mode not in ("global_ranking", "grouped_rankings")
+            or (mode == "global_ranking" and (not all(preconditions.values()) or len(ranking["groups"]) != 1))
+            or (mode == "grouped_rankings" and ranking.get("ranked_channels"))):
+        raise ValueError("Inconsistent global ranking and comparability preconditions")
+    channel_keys = {channel.get("entity_key"): channel["channel_name"] for channel in result.get("channel_results", [])}
+    groups = tuple(RankingGroup(
+        group["input_unit"], group["measurand"], group["validation_count"], tuple(group["validation_range"] or ()),
+        group["cv_split"], tuple(RankingEntry(
+            item["entity_key"], item["channel"], finite_number(item["input_referred_loocv_rmse"]),
+        ) for item in group["channels"]),
+        tuple(item["entity_key"] for item in group["ranked_channels"]), tuple(group["reasons"]),
+    ) for group in ranking["groups"])
+    for group in groups:
+        entries = {item.entity_key: item for item in group.channels}
+        if any(channel_keys.get(item.entity_key) != item.channel_name for item in entries.values()):
+            raise ValueError("Comparability group refers to an unknown channel entity")
+        if set(group.ranked_keys) - entries.keys() or any(entries[key].rmse is None for key in group.ranked_keys):
+            raise ValueError("Ranked channel is outside its comparability group or lacks numeric LOOCV")
+    return RankingFact(mode, tuple(preconditions.items()), groups)

@@ -27,6 +27,7 @@ def run_review(args: argparse.Namespace, *, client: ReviewClient | None = None) 
         return 1
     print(json.dumps({
         "verdict": report.verdict, "root_cause_track": report.root_cause_track, "review_report": str(path),
+        **({"narrative_warning": report.narrative_warning} if report.narrative_warning else {}),
     }, ensure_ascii=False, indent=2))
     return int(any(finding.category == "typed_report" and finding.severity == "critical"
                    for finding in report.findings))

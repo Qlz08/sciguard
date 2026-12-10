@@ -88,6 +88,7 @@ class ReviewReport(Contract):
     root_cause_track: RootTrack
     summary: Nonempty
     findings: list[Finding]
+    narrative_warning: dict[str, str] | None = None
 
     @model_validator(mode="after")
     def validate_aggregation(self):

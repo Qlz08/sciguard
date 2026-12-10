@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,8 @@ from ..agents import (
     SkillLoader,
 )
 from ..metrology.bundle_tools import stage_dataset_bundle_inputs
-from ..metrology.replay import DATASET_NAME, export_replay_input, verify_clean_room_replay
+from ..metrology.replay import DATASET_NAME, MAPPING_NAME, export_replay_input, verify_clean_room_replay
+from ..reporting.schemas import REPORT_IR, ReportContractError
 from .audit_log import AuditLogger
 from .config import (
     DATA_DIR,
@@ -505,11 +507,17 @@ class SciGuardEngine:
                 manifest_path=manifest_path, source_line_offset=source_line_offset, delimiter=delimiter,
                 expected_raw_sha256=request.metadata.get("raw_sha256")
                 if request.requested_by == "discovery" and manifest_path is not None else None,
+                channel_names=[channel.channel_name for channel in analysis_plan.channel_plans],
+                acquisition={**request.metadata, "experiment_semantics": {
+                    key: value for key in ("experiment_name", "experiment_context")
+                    if (value := getattr(effective_request, key)) is not None
+                }},
             )
             replay_workspace = tempfile.TemporaryDirectory(prefix="sciguard_input_", dir=self.outputs_dir)
             compute_input = Path(replay_workspace.name)
             replay_dataset = compute_input / DATASET_NAME
             shutil.copyfile(task_out_dir / DATASET_NAME, replay_dataset)
+            shutil.copyfile(task_out_dir / MAPPING_NAME, compute_input / MAPPING_NAME)
             if staged_input_dir is not None:
                 shutil.copytree(staged_input_dir, compute_input / "inputs_staged")
 
@@ -584,6 +592,12 @@ class SciGuardEngine:
                     analysis_plan=analysis_plan,
                 )
                 artifacts["report_draft"] = report_artifact
+                if report_artifact.summary_data.get("report_contract_version") == "1.0":
+                    artifacts["report_ir"] = self.report_agent.make_artifact(
+                        task_id=request.task_id, producer_role=Role.L3_REPORT, generation=sm.generation, revision=sm.revision,
+                        artifact_type="report_ir", artifact_path=task_out_dir / REPORT_IR,
+                        summary_data=report_artifact.summary_data,
+                    )
                 sm.audit.log(
                     sop_step=SopStep.SOP_04_REPORT_DRAFT,
                     role=Role.L3_REPORT,
@@ -626,6 +640,8 @@ class SciGuardEngine:
                 iv_payload = audit_details.get("independent_verify") or {}
                 if decision == AuditDecision.PASS:
                     payload = {"revision": sm.revision, "summary": audit_details.get("audit_summary", "")}
+                    if warning := audit_details.get("narrative_warning"):
+                        payload["narrative_warning"] = warning
                     verified = iv_payload.get("checks") or {}
                     if "verified_grubbs_exclusions" in verified:
                         payload["grubbs_exclusions"] = verified["verified_grubbs_exclusions"]
@@ -794,6 +810,18 @@ class SciGuardEngine:
                 last_leases=leases,
             )
 
+        except ReportContractError as exc:
+            findings = [asdict(item) for item in exc.violations]
+            sm.transition(
+                target=TaskState.BLOCKED, sop_step=SopStep.SOP_04_REPORT_DRAFT, role=Role.L1_ORCHESTRATOR,
+                event_type="TYPED_REPORT_CONTRACT_FAILED", payload={"findings": findings},
+            )
+            return EngineResult(
+                task_id=request.task_id, trace_id=contract.trace_id, final_state=sm.state,
+                generation=sm.generation, revision=sm.revision, rework_rounds=sm.rework_rounds,
+                audit_log_path=str(sm.audit.log_path), output_dir=str(task_out_dir), artifacts=artifacts,
+                audit_details={"typed_findings": findings}, budget_used=sm.budget_used, last_leases=leases,
+            )
         except BudgetExceededError:
             return EngineResult(
                 task_id=request.task_id,

@@ -46,14 +46,10 @@ def test_calorimetry_protected_peaks_complete_rev_one_and_reject_tampering(
     def offline_reply(*, sop_step, user_prompt, **_kwargs):
         response = {}
         if sop_step == SopStep.SOP_04_REPORT_DRAFT:
-            compute = json.loads(user_prompt)["compute_result"]
-            assert compute["primary_value_formatted"] == main_value and compute["u_a_formatted"] == uncertainty
-            assert compute["u_c_formatted"] is None
-            response["markdown_report"] = (
-                "# Calorimetry fixture\n\n"
-                f"[V3-CL-05] {main_value} ± {uncertainty} mW/g\n\n"
-                f"{POLICY}\n\nHeat flow A (mW/g), Heat flow B (mW/g).\n\n![Residuals](fit_residuals.png)"
-            )
+            payload = json.loads(user_prompt)
+            assert set(payload) == {"observations"}
+            response["interpretations"] = [{"observation_id": payload["observations"][0]["observation_id"],
+                                            "interpretation": None}]
         elif sop_step == SopStep.SOP_05_AUDIT_VERIFY:
             audit = json.loads(user_prompt)["independent_verify"]
             checks = audit["checks"]
@@ -88,12 +84,20 @@ def test_calorimetry_protected_peaks_complete_rev_one_and_reject_tampering(
     result_path = out / "compute_result.json"
     raw = result_path.read_text(encoding="utf-8")
     compute = json.loads(raw)
+    assert compute["primary_value_formatted"] == main_value and compute["u_a_formatted"] == uncertainty
+    assert compute["u_c_formatted"] is None
+    checked = result.audit_details["independent_verify"]
+    assert checked["hard_failures"] == []
+    assert checked["checks"]["report_grubbs_retention_verified"]
+    assert [(row["label"], row["excluded"]) for row in checked["checks"]["verified_grubbs_retained"]] == [
+        (label, False) for label in row_ids
+    ]
     assert compute["grubbs_retained"] == passed["grubbs_retained"]
     plan_json = json.loads((out / "analysis_plan.json").read_text(encoding="utf-8"))
     plan = AnalysisPlan.model_validate(plan_json["plan"])
     assert all(channel.primary_model == "asymmetric_peak" for channel in plan.channel_plans)
     dataset = out / "normalized_dataset.csv"
-    audit = build_analysis_plan_audit_script(dataset.name, plan, "3.0", POLICY)
+    audit = build_analysis_plan_audit_script(dataset.name, plan, "3.0", POLICY, versioned=True)
     sandbox = DockerSandbox(settings=Settings())
 
     compute["grubbs_outliers"][0]["excluded"] = True

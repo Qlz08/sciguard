@@ -25,7 +25,7 @@ from ..kernel.schemas import (
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.analysis_plan_runtime import build_analysis_plan_compute_script
 from ..metrology.metrology import combined_uncertainty_fields, format_value_with_uncertainty
-from ..metrology.replay import DATASET_NAME
+from ..metrology.replay import DATASET_NAME, MAPPING_NAME
 from ..tools.compute_tools import compute_read_dataset, compute_run_sandbox
 from ..tools.db_tools import db_list_active_instruments
 from .base import BaseAgent
@@ -196,6 +196,7 @@ class ComputeAgent(BaseAgent):
                     if tbl.table_id == analysis_plan.primary_series_table_id:
                         staged_dataset_file = tbl.staged_filename or Path(tbl.source_path).name
                         break
+            versioned = input_dir_override is not None and (sandbox_in_dir / MAPPING_NAME).is_file()
             planned_script = build_analysis_plan_compute_script(
                 dataset_filename=staged_dataset_file,
                 plan=analysis_plan,
@@ -204,6 +205,7 @@ class ComputeAgent(BaseAgent):
                 dynamic_spec=request.dynamic_spec,
                 instruments={row["device_id"]: row for row in instruments},
                 rule_bundle=rule_bundle,
+                versioned=versioned,
             )
             planned_script = self._ensure_matplotlib_cjk_preamble(planned_script)
             sbx_res = compute_run_sandbox(
@@ -216,7 +218,7 @@ class ComputeAgent(BaseAgent):
                 state_machine=state_machine,
                 lease=lease,
             )
-            if not sbx_res.success or not result_path.exists() or not plot_path.exists():
+            if not sbx_res.success or not result_path.exists() or (not versioned and not plot_path.exists()):
                 raise SandboxUnavailableError(
                     f"AnalysisPlan compute sandbox failed: error={sbx_res.error_code.value}, "
                     f"exit={sbx_res.exit_code}, stderr={format_stderr_excerpt(sbx_res.stderr)}"
@@ -262,6 +264,7 @@ class ComputeAgent(BaseAgent):
                 known_limitations=known_limitations,
                 summary_data={
                     "compute_result": parsed_result,
+                    "report_contract_version": parsed_result.get("report_contract_version"),
                     "plan_sha256": analysis_plan.compute_sha256(),
                     "channel_count": len(analysis_plan.channel_plans),
                     "u_a_count": analysis_plan.expected_u_a_count,

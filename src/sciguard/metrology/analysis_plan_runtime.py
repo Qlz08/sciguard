@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import inspect
 import json
+import tokenize
+from io import StringIO
 from typing import Any
 
 from ..kernel import secrets
 from ..kernel.schemas import AnalysisPlan
-from . import curvature
+from . import curvature, identity
 from ._spectrum_runtime import SPECTRUM_RUNTIME
 from .metrology import (
     _divide_units,
@@ -23,6 +25,7 @@ from .metrology import (
     channel_mentions,
     combined_uncertainty_fields,
     combined_uncertainty_records,
+    comparable_linear_groups,
     derive_parameter_unit,
     derive_rtd_alpha,
     heterogeneous_rmse_claims,
@@ -1550,8 +1553,21 @@ def outlier_method_fields(check):
     return {"outlier_method": method, "outlier_method_label": labels[method]}
 
 
-def cross_channel_linear_ranking(channels, input_unit):
+def cross_channel_linear_ranking(channels, input_unit, identity_map=None, x_column=None):
     linear = [ch for ch in channels if ch["primary_model"] == "linear"]
+    if identity_map is not None:
+        checks, groups = comparable_linear_groups(
+            linear, x_column, input_unit, identity_map.get("linear_comparability", {}),
+        ) if linear else ({}, [])
+        global_ranking = bool(groups and all(checks.values()) and groups[0]["ranked_channels"]
+                              and len(groups[0]["ranked_channels"]) == len(linear))
+        return {
+            "ranking_metric": "input_referred_loocv_rmse",
+            "output_units_homogeneous": output_units_homogeneous(linear),
+            "input_unit": input_unit, "ranking_mode": "global_ranking" if global_ranking else "grouped_rankings",
+            "comparability_preconditions": checks, "groups": groups,
+            "ranked_channels": groups[0]["ranked_channels"] if global_ranking else [],
+        }
     # Use pre-screening coverage to detect missing inputs independently of fit exclusions.
     coverage = set().union(*(ch["observed_x"] for ch in linear))
     complete = [ch for ch in linear if ch["observed_x"] == coverage and ch["linear_baseline"]]
@@ -1591,7 +1607,7 @@ def cross_channel_linear_ranking(channels, input_unit):
     }
 
 
-def compute_u_a_entries_and_channels(rows, plan, rule_version, prescriptions=None):
+def compute_u_a_entries_and_channels(rows, plan, rule_version, prescriptions=None, identity_map=None):
     x_col = plan["x_column"]
     x_unit = _clean_unit(plan.get("x_unit_literal", ""))
     grouping = plan.get("uncertainty_grouping", "per_channel")
@@ -1600,6 +1616,7 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version, prescriptions=Non
 
     for spec in plan["channel_plans"]:
         ch = spec["channel_name"]
+        entity = identity_map["entity_mapping"][ch] if identity_map is not None else None
         y_unit = _clean_unit(spec.get("y_unit_literal", ""))
         px, py, p_labels = [], [], []
         miss_cnt = 0
@@ -1620,6 +1637,10 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version, prescriptions=Non
         kept, grubbs_check, primary_fit = _channel_fit_with_grubbs(
             px, py, p_labels, model, x_unit, y_unit, grouping, x_col, refit=rule_version == "3.0",
         )
+        if entity is not None and primary_fit.get("peaks"):
+            references = identity_map.get("reference_peaks", {}).get(entity, [])
+            tolerance = identity_map.get("peak_position_tolerance", 0.0)
+            primary_fit["peaks"] = match_spectral_peaks(entity, primary_fit["peaks"], references, tolerance)
         grubbs_check["outliers"] = [{"channel_name": ch, **o} for o in grubbs_check["outliers"]]
         if model in {"asymmetric_peak", "multi_peak_spectrum"}:
             residuals = np.asarray(py) - evaluate_curve(primary_fit, px)
@@ -1701,6 +1722,7 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version, prescriptions=Non
 
         channel_results.append({
             "channel_name": ch,
+            **({"entity_key": entity} if entity is not None else {}),
             "y_unit_literal": y_unit,
             "valid_n": observed_n,
             "fit_n": len(px),
@@ -2282,11 +2304,13 @@ def compute_bundle_nodes(in_dir, bundle, plan, channel_results_full, rule_versio
 """
 
 _INDIRECT_RUNTIME = r"""
-def evaluate_explicit_pendulum_length(plan, channel_results):
+def evaluate_explicit_pendulum_length(plan, channel_results, identity_map=None):
     length = (plan.get("static_params") or {}).get("L")
     if length is None:
         return []
-    channel = next((c for c in channel_results if c["primary_model"] == "damped_sinusoid"), None)
+    damped = [item for item in channel_results if item["primary_model"] == "damped_sinusoid"]
+    primary_key = identity_map.get("primary_channel_entity_key") if identity_map is not None else None
+    channel = next((item for item in damped if item.get("entity_key") == primary_key), damped[0] if damped else None)
     if channel is None:
         return []
     import sympy as sp
@@ -2311,6 +2335,10 @@ def evaluate_explicit_pendulum_length(plan, channel_results):
     formatted = format_value_with_uncertainty(g, combined["u_c"] if u_b_g is not None else u_a_g, preserve_zero=True)
     return [{
         "symbol": "g", "formula": str(expression), "unit": "m/s^2", "channel_name": channel["channel_name"],
+        **({"entity_key": "derived:g", "channel_entity_key": channel["entity_key"], "depends_on": [
+            "primary:period_T" if channel["entity_key"] == primary_key else channel["entity_key"], "input:length_L",
+        ]}
+           if identity_map is not None else {}),
         "value_raw": g, "u_a": u_a_g, "u_b": u_b_g, **combined,
         "u_b_status": "evaluated" if u_b_g is not None else "not_evaluated",
         "uncertainty_basis": "type_a_and_type_b" if u_b_g is not None else "regression_standard_error",
@@ -2545,6 +2573,7 @@ plt.rcParams["axes.unicode_minus"] = False
 DATASET_FILE = __DATASET_FILE__
 PLAN = json.loads(__PLAN_JSON_STR__)
 PLAN_SHA256 = __PLAN_SHA256__
+VERSIONED_REPORT = __VERSIONED_REPORT__
 EXPECTED_VERSION = __EXPECTED_VERSION__
 INSTRUMENT_POLICY = __INSTRUMENT_POLICY__
 DYNAMIC_SPEC = json.loads(__DYNAMIC_SPEC_STR__)
@@ -2715,7 +2744,8 @@ rows, PLAN, missing_metadata = prepare_calibration_rows(raw_rows, PLAN, INSTRUME
 rows, hysteresis_diagnostics = prepare_hysteresis_rows(rows, PLAN)
 
 prescriptions = json.loads(__OUTLIER_PRESCRIPTIONS__)
-channel_results_full, u_a_entries = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION, prescriptions)
+identity_map = load_runtime_identity(in_dir / "row_mapping.json", PLAN) if VERSIONED_REPORT else None
+channel_results_full, u_a_entries = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION, prescriptions, identity_map)
 
 bundle_nodes = None
 if bundle_cfg is not None:
@@ -2952,6 +2982,7 @@ for item in channel_results_full:
     }
     entry = {
         "channel_name": cname,
+        **({"entity_key": item["entity_key"]} if identity_map is not None else {}),
         "y_unit_literal": item["y_unit_literal"],
         "valid_n": item["valid_n"],
         "fit_n": item["fit_n"],
@@ -3029,16 +3060,23 @@ if bundle_nodes is not None:
         }
 
 for annotation in plot_annotations:
+    if identity_map is not None:
+        annotation["entity_key"] = identity_map["entity_mapping"][annotation["channel_name"]]
     if annotation.get("residual_subplot"):
         annotation["residual_plot"] = next(ch["residual_plot"] for ch in channel_results
                                           if ch["channel_name"] == annotation["channel_name"])
 
-first_ch = channel_results[0]
+primary_index = 0 if identity_map is None else next(
+    i for i, entry in enumerate(channel_results) if entry["entity_key"] == identity_map["primary_channel_entity_key"]
+)
+first_ch = channel_results[primary_index]
 first_pf = first_ch["primary_fit"]
 primary_unit = first_pf.get("u_a_unit") or "dimensionless"
 primary_summary = primary_uncertainty(first_pf, first_ch.get("external_ledger_uncertainty"))
-if calibration := calibration_summary(PLAN, rows, channel_results_full[0], INSTRUMENTS):
+if calibration := calibration_summary(PLAN, rows, channel_results_full[primary_index], INSTRUMENTS):
     primary_unit, primary_summary = calibration
+if identity_map is not None:
+    primary_summary["entity_key"] = primary_entity_key(primary_summary["primary_quantity"])
 
 any_bundle_ub_gt_zero = (
     (primary_summary["u_b"] or 0) > 0
@@ -3090,13 +3128,21 @@ result_payload = {
     "glyph_warnings": glyph_warnings,
     "clause_trace": ["V3-CL-01", "V3-CL-02", "V3-CL-03", "V3-CL-04", "V3-CL-05"],
 }
+if identity_map is not None:
+    result_payload.update(
+        report_contract_version="1.0", report_ir_file="report_ir.json",
+        identity_provenance=identity_map["identity_provenance"], primary_channel_entity_key=first_ch["entity_key"],
+        experiment_semantics=identity_map.get("experiment_semantics", {}),
+    )
 if len(channel_results_full) > 1:
-    result_payload["cross_channel_linear_ranking"] = cross_channel_linear_ranking(channel_results_full, result_payload["x_unit_literal"])
+    result_payload["cross_channel_linear_ranking"] = cross_channel_linear_ranking(
+        channel_results_full, result_payload["x_unit_literal"], identity_map, PLAN["x_column"],
+    )
 if derived := channel_alphas(channel_results):
     result_payload["derived_alpha"] = derived
 if PLAN.get("static_params"):
     result_payload["static_params"] = PLAN["static_params"]
-    result_payload["indirect_results"] = evaluate_explicit_pendulum_length(PLAN, channel_results_full)
+    result_payload["indirect_results"] = evaluate_explicit_pendulum_length(PLAN, channel_results_full, identity_map)
 if bundle_cfg is not None:
     result_payload["bundle_id"] = bundle_cfg.get("bundle_id")
     result_payload["bundle_sha256"] = bundle_cfg.get("bundle_sha256")
@@ -3118,6 +3164,10 @@ if PLAN.get("indirect_formulas"):
         repeat_group_results,
     )
     result_payload["indirect_formula_results"] = indirect_formula_results
+    if identity_map is not None:
+        for item in indirect_formula_results:
+            item.update(entity_key="derived:" + item["target_symbol"], u_c_status="evaluated",
+                        depends_on=["input:" + part["symbol"] for part in item["partial_derivatives"]])
     if indirect_formula_results:
         first_sci = indirect_formula_results[0]["scientific_result"]["formatted_scientific"]
         result_payload["indirect_primary_formatted"] = first_sci
@@ -3178,6 +3228,9 @@ if not res_path.exists():
     raise SystemExit(0)
 
 compute_res = json.loads(res_path.read_text(encoding="utf-8"))
+versioned_report = __VERSIONED_REPORT__
+if versioned_report != ("report_contract_version" in compute_res):
+    hard_failures.append("Unexpected report_contract_version for the selected verification contract")
 bundle_cfg = PLAN.get("dataset_bundle")
 delim_hint = None
 if bundle_cfg and DATASET_FILE != "normalized_dataset.csv":
@@ -3192,7 +3245,15 @@ prescriptions = outlier_prescriptions(json.loads(rule_path.read_text(encoding="u
 try:
     rows, PLAN, exp_missing_metadata = prepare_calibration_rows(raw_rows, PLAN, INSTRUMENT_POLICY)
     rows, exp_hyst_diags = prepare_hysteresis_rows(rows, PLAN)
-    expected_channels_full, expected_u_a = compute_u_a_entries_and_channels(rows, PLAN, EXPECTED_VERSION, prescriptions)
+    identity_map = None
+    if versioned_report:
+        identity_path = in_dir / "row_mapping.json"
+        if not identity_path.is_file():
+            identity_path = out_dir / "row_mapping.json"
+        identity_map = load_runtime_identity(identity_path, PLAN)
+    expected_channels_full, expected_u_a = compute_u_a_entries_and_channels(
+        rows, PLAN, EXPECTED_VERSION, prescriptions, identity_map,
+    )
 except ValueError as exc:
     print(json.dumps({
         "status": "non_numeric_blocked",
@@ -3221,8 +3282,14 @@ if actual_ver != EXPECTED_VERSION:
 
 act_channels_list = compute_res.get("channel_results") or []
 act_by_name = {c.get("channel_name"): c for c in act_channels_list if isinstance(c, dict)}
+if identity_map is not None:
+    for channel in expected_channels_full:
+        if act_by_name.get(channel["channel_name"], {}).get("entity_key") != channel["entity_key"]:
+            hard_failures.append(f"Channel entity_key differs from the input mapping for {channel['channel_name']}")
 if len(expected_channels_full) > 1:
-    expected_ranking = cross_channel_linear_ranking(expected_channels_full, _clean_unit(PLAN.get("x_unit_literal", "")))
+    expected_ranking = cross_channel_linear_ranking(
+        expected_channels_full, _clean_unit(PLAN.get("x_unit_literal", "")), identity_map, PLAN["x_column"],
+    )
     if compute_res.get("cross_channel_linear_ranking") != expected_ranking:
         hard_failures.append("cross_channel_linear_ranking differs from independent recomputation")
 expected_deviations = [{"channel_name": ch["channel_name"], **item}
@@ -3423,12 +3490,15 @@ else:
                 hard_failures.append(f"u_a_entries[{idx}] missing numeric u_a_value")
 
 # Independent verification of Decimal deterministic rounding + external ledger u_B on top-level summary
-exp_first_pf = expected_channels_full[0]["primary_fit"]
-exp_summary = primary_uncertainty(exp_first_pf, expected_channels_full[0].get("external_ledger_uncertainty"))
+exp_first = expected_channels_full[0] if identity_map is None else next(
+    entry for entry in expected_channels_full if entry["entity_key"] == identity_map["primary_channel_entity_key"]
+)
+exp_first_pf = exp_first["primary_fit"]
+exp_summary = primary_uncertainty(exp_first_pf, exp_first.get("external_ledger_uncertainty"))
 exp_u_b_summary = exp_summary["u_b"]
 
 exp_primary_unit = exp_first_pf.get("u_a_unit") or "dimensionless"
-if calibration := calibration_summary(PLAN, rows, expected_channels_full[0], INSTRUMENTS):
+if calibration := calibration_summary(PLAN, rows, exp_first, INSTRUMENTS):
     exp_primary_unit, exp_summary = calibration
     exp_u_b_summary = exp_summary["u_b"]
 if compute_res.get("missing_metadata_records") != exp_missing_metadata:
@@ -3448,7 +3518,7 @@ expected_indirect = []
 if PLAN.get("static_params"):
     if compute_res.get("static_params") != PLAN["static_params"]:
         hard_failures.append("Explicit static parameters differ from the verified plan")
-    expected_indirect = evaluate_explicit_pendulum_length(PLAN, expected_channels_full)
+    expected_indirect = evaluate_explicit_pendulum_length(PLAN, expected_channels_full, identity_map)
     if compute_res.get("indirect_results") != expected_indirect:
         hard_failures.append("Explicit pendulum indirect_results differ from independent SymPy recomputation")
 
@@ -3525,9 +3595,10 @@ if not report_path.exists():
     hard_failures.append("report_draft.md missing")
 else:
     rpt = report_path.read_text(encoding="utf-8")
-    hard_failures.extend(verify_residual_and_ranking_claims(rpt, compute_res, has_standardized_plot=has_standardized_plot))
-    hard_failures.extend(heterogeneous_rmse_claims(rpt, act_channels_list))
-    hard_failures.extend(report_outlier_method_conflicts(rpt, act_channels_list))
+    if not versioned_report:
+        hard_failures.extend(verify_residual_and_ranking_claims(rpt, compute_res, has_standardized_plot=has_standardized_plot))
+        hard_failures.extend(heterogeneous_rmse_claims(rpt, act_channels_list))
+        hard_failures.extend(report_outlier_method_conflicts(rpt, act_channels_list))
     if PLAN["experiment_type"] == "multi_sensor_thermometry":
         for name, alpha in expected_alphas.items():
             rendered = f"{alpha['formatted']} {alpha['unit']}"
@@ -3539,9 +3610,10 @@ else:
         hard_failures.append("report_draft.md missing [V3-CL-*] citations")
     if contains_secret(rpt):
         hard_failures.append("Security violation: secret leaked in report_draft.md")
-    for exp_ch in expected_channels_full:
-        if exp_ch["channel_name"] not in rpt:
-            hard_failures.append(f"report_draft.md omits channel '{exp_ch['channel_name']}'")
+    if not versioned_report:
+        for exp_ch in expected_channels_full:
+            if exp_ch["channel_name"] not in rpt:
+                hard_failures.append(f"report_draft.md omits channel '{exp_ch['channel_name']}'")
     if exp_bundle_nodes is not None:
         for sp in exp_bundle_nodes["static_param_results"]:
             if sp["name"] not in rpt:
@@ -3658,7 +3730,7 @@ print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": chec
 """
 
 
-def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False) -> str:
+def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False, versioned: bool = False) -> str:
     models = {model for channel in plan.channel_plans for model in (channel.primary_model, channel.comparison_model)}
     diagnostics = inspect.getsource(curvature)
     if "exponential_arrhenius" not in models:
@@ -3706,7 +3778,25 @@ def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False) -> str:
         runtime += _BUNDLE_RUNTIME
     if "multi_peak_spectrum" in models:
         runtime += SPECTRUM_RUNTIME
+    if versioned:
+        helpers = [identity.validate_entity_mapping, identity.load_runtime_identity, identity.primary_entity_key]
+        if "multi_peak_spectrum" in models:
+            helpers.extend((identity.identity_digest, identity.match_spectral_peaks))
+        if "linear" in models and len(plan.channel_plans) >= 2:
+            helpers.append(comparable_linear_groups)
+        runtime += "\nimport hashlib\n" + "\n".join(inspect.getsource(helper) for helper in helpers)
     return runtime
+
+
+def _portable_source(source: str) -> str:
+    """For large scripts, leave room for the sandbox preamble without altering Python tokens."""
+    if len(source.encode("utf-8")) < 128_000:
+        return source
+    lines = {
+        token.start[0] for token in tokenize.generate_tokens(StringIO(source).readline)
+        if token.type == tokenize.COMMENT and not token.line[:token.start[1]].strip()
+    }
+    return "".join(line for number, line in enumerate(StringIO(source), 1) if number not in lines)
 
 
 def build_analysis_plan_compute_script(
@@ -3715,7 +3805,7 @@ def build_analysis_plan_compute_script(
     expected_version: str,
     instrument_policy: str,
     dynamic_spec: dict[str, Any] | None = None,
-    *, instruments: dict[str, Any] | None = None, rule_bundle: dict[str, Any] | None = None,
+    *, instruments: dict[str, Any] | None = None, rule_bundle: dict[str, Any] | None = None, versioned: bool = False,
 ) -> str:
     """Build deterministic Docker compute script adhering to AnalysisPlan & CJK multi-subplot layout."""
     portable_plan = plan.model_dump(mode="json")
@@ -3728,13 +3818,14 @@ def build_analysis_plan_compute_script(
         .replace("__DATASET_FILE__", json.dumps(dataset_filename))
         .replace("__PLAN_JSON_STR__", json.dumps(json.dumps(portable_plan, ensure_ascii=False)))
         .replace("__PLAN_SHA256__", json.dumps(plan.compute_sha256()))
+        .replace("__VERSIONED_REPORT__", repr(versioned))
         .replace("__EXPECTED_VERSION__", json.dumps(str(expected_version).lstrip("vV")))
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
         .replace("__INSTRUMENTS_STR__", json.dumps(json.dumps(instruments or {}, ensure_ascii=False)))
         .replace("__DYNAMIC_SPEC_STR__", json.dumps(json.dumps(dynamic_spec or {}, ensure_ascii=False)))
         .replace("__OUTLIER_PRESCRIPTIONS__", json.dumps(json.dumps(outlier_prescriptions(rule_bundle or {}))))
     )
-    return _math_runtime_for(plan) + body
+    return _portable_source(_math_runtime_for(plan, versioned=versioned) + body)
 
 
 def build_analysis_plan_audit_script(
@@ -3743,7 +3834,7 @@ def build_analysis_plan_audit_script(
     expected_version: str,
     instrument_policy: str,
     dynamic_spec: dict[str, Any] | None = None,
-    *, instruments: dict[str, Any] | None = None,
+    *, instruments: dict[str, Any] | None = None, versioned: bool = False,
 ) -> str:
     """Build deterministic independent Docker verifier following AnalysisPlan per channel & per group."""
     template = _AUDIT_BODY
@@ -3769,13 +3860,19 @@ def build_analysis_plan_audit_script(
         .replace("__DATASET_FILE__", json.dumps(dataset_filename))
         .replace("__PLAN_JSON_STR__", json.dumps(json.dumps(plan.model_dump(mode="json"), ensure_ascii=False)))
         .replace("__PLAN_SHA256__", json.dumps(plan.compute_sha256()))
+        .replace("__VERSIONED_REPORT__", repr(versioned))
         .replace("__EXPECTED_VERSION__", json.dumps(str(expected_version).lstrip("vV")))
         .replace("__INSTRUMENT_POLICY__", json.dumps(instrument_policy))
         .replace("__INSTRUMENTS_STR__", json.dumps(json.dumps(instruments or {}, ensure_ascii=False)))
     )
-    verification = "\n".join(inspect.getsource(helper) for helper in (
+    legacy_checks = (
         report_sentences, affirmative_mentions, channel_mentions, scoped_report_sentences, raw_residual_plot_mislabeled,
         markdown_report_rows, combined_uncertainty_records, report_combined_uncertainty_conflicts,
-        verify_residual_and_ranking_claims, report_outlier_method_conflicts, heterogeneous_rmse_claims, outlier_prescriptions,
+        verify_residual_and_ranking_claims, report_outlier_method_conflicts, heterogeneous_rmse_claims,
+    )
+    verification = "\n".join(inspect.getsource(helper) for helper in (
+        outlier_prescriptions, *(() if versioned else legacy_checks),
     ))
-    return inspect.getsource(secrets) + _math_runtime_for(plan, audit=True) + verification + "\n" + body
+    return _portable_source(
+        inspect.getsource(secrets) + _math_runtime_for(plan, audit=True, versioned=versioned) + verification + "\n" + body,
+    )

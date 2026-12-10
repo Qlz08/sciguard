@@ -131,11 +131,15 @@ def review_artifacts(
     if before != after:
         raise ValueError("Public artifact SHA-256 changed during review")
     verdict = aggregate_verdict(findings)
+    warning = context.get("narrative_warning")
+    if warning:
+        note += " " + warning["message"]
     return ReviewReport(
         schema_version="1.0", review_id=f"review-{uuid4().hex[:12]}", reviewed_at=datetime.now(UTC).isoformat(),
         artifact_dir=str(directory), artifact_digests=after, reviewer_mode="hybrid" if hybrid else "deterministic_only",
         verdict=verdict, root_cause_track=aggregate_track(findings),
         summary=f"{verdict}: {len(findings)} findings across {len(after)} public artifacts." + note, findings=findings,
+        narrative_warning=warning,
     )
 
 

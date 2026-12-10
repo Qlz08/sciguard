@@ -12,6 +12,7 @@ Number = int | float
 UncertaintyState = Literal["not_evaluated", "evaluated", "legacy_unspecified"]
 FaultLayer = Literal["computation", "fact_mapping", "rendering", "interpretation"]
 REPORT_IR = "report_ir.json"
+REPORT_CONTRACT_VERSION = "1.0"
 REPORT_MARKER = "<!-- sciguard:report-ir:v1 -->"
 
 
@@ -48,6 +49,8 @@ class QuantityFact:
     u_c: Number | None
     uncertainty_state: UncertaintyState
     uncertainty_path: str
+    entity_key: str | None = None
+    depends_on: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -81,12 +84,55 @@ class MetricValue:
 
 
 @dataclass(frozen=True)
+class PeakFact:
+    entity_key: str
+    identity_status: Literal["initial", "matched", "undetermined"]
+    metrics: tuple[MetricValue, ...]
+
+
+@dataclass(frozen=True)
 class ChannelMetricFact:
     entity_id: str
     channel_name: str
     metrics: tuple[MetricValue, ...]
     figure_caption: str
     smoothing_method: str
+    entity_key: str | None = None
+    primary_model: str = ""
+    peaks: tuple[PeakFact, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReportSectionFact:
+    heading: str
+    lines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RankingEntry:
+    entity_key: str
+    channel_name: str
+    rmse: Number | None
+
+
+@dataclass(frozen=True)
+class RankingGroup:
+    input_unit: str
+    measurand: str
+    validation_count: int
+    validation_range: tuple[Number, ...]
+    cv_split: str
+    channels: tuple[RankingEntry, ...]
+    ranked_keys: tuple[str, ...]
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RankingFact:
+    mode: str
+    preconditions: tuple[tuple[str, bool], ...]
+    groups: tuple[RankingGroup, ...]
 
 
 @dataclass(frozen=True)
@@ -96,6 +142,9 @@ class TypedFactBundle:
     deviations: tuple[MethodDeviationFact, ...]
     channels: tuple[ChannelMetricFact, ...]
     violations: tuple[ContractViolation, ...] = ()
+    version: str | None = None
+    sections: tuple[ReportSectionFact, ...] = ()
+    ranking: RankingFact | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +171,20 @@ class ReportIR:
     facts: TypedFactBundle
     observations: tuple[ObservationItem, ...]
     interpretations: tuple[ObservationInterpretation, ...] = ()
+    narrative_status: Literal["complete", "degraded_missing"] = "complete"
+    narrative_warning: NarrativeWarning | None = None
+
+
+@dataclass(frozen=True)
+class NarrativeWarning:
+    code: str
+    message: str
+
+
+NARRATIVE_WARNINGS = {
+    "INTERPRETER_UNAVAILABLE": "Observation interpretation was unavailable. The report contains verified facts.",
+    "INTERPRETER_INVALID": "No valid observation interpretation was returned. The report contains verified facts.",
+}
 
 
 def finite_number(value: object) -> Number | None:

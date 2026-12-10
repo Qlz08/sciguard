@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import asdict
-from html import escape
+from itertools import combinations
 
 from .extractor import extract_observations
+from .runtime_facts import CROSS_CHANNEL, RANKING, plain
 from .schemas import (
+    REPORT_IR,
     REPORT_MARKER,
     ContractViolation,
     ObservationItem,
@@ -28,11 +29,6 @@ CHANNELS = "## Multi-channel Trend Summary"
 OBSERVATIONS = "## Evidence Observations"
 UNCERTAINTY_COLUMNS = ("Quantity", "Value", "Unit", "u_A", "u_B", "u_c", "Uncertainty status")
 METHOD_COLUMNS = ("Entity", "Clause", "Prescribed Method", "Actual Method", "Rationale")
-
-
-def plain(text: str) -> str:
-    """Keep evidence and interpretation text inside their Markdown slot."""
-    return re.sub(r"[\\|`*\[\]~]", lambda match: f"&#{ord(match[0])};", escape(" ".join(text.split())))
 
 
 def cell(value: object) -> str:
@@ -80,7 +76,8 @@ def _validate(ir: ReportIR) -> None:
                           "empty file" if plot.file_exists else "missing", "fact_mapping")
         for plot in ir.facts.plots if not plot.file_exists or not plot.file_nonempty
     )
-    if ir.observations != extract_observations(ir.facts):
+    expected = {item.observation_id: item for item in extract_observations(ir.facts)}
+    if len(ir.observations) != len(expected) or {item.observation_id: item for item in ir.observations} != expected:
         violations.append(ContractViolation("OBSERVATION_FACT_MISMATCH", "report", "observations",
                                             "observations derived from facts", "mismatched observations", "fact_mapping"))
     violations.extend(validate_interpretations(ir.observations, ir.interpretations))
@@ -89,7 +86,63 @@ def _validate(ir: ReportIR) -> None:
 
 
 def ir_payload(ir: ReportIR) -> dict:
-    return json.loads(json.dumps({"schema_version": "1.0", **asdict(ir)}, allow_nan=False))
+    data = {"schema_version": "1.0", **asdict(ir)}
+    if ir.facts.version is not None:
+        data.update(report_contract_version=ir.facts.version, report_ir_file=REPORT_IR)
+    return json.loads(json.dumps(data, allow_nan=False))
+
+
+def channel_lines(channel) -> list[str]:
+    name = plain(channel.channel_name)
+    lines = [f"- {name} · Primary model = {plain(channel.primary_model)}."] if channel.primary_model else []
+    lines.extend(f"- {name} · {metric.metric} = {with_unit(str(metric.value), metric.unit)}." for metric in channel.metrics)
+    if channel.figure_caption:
+        lines.append(f"- {name} · Figure caption — {plain(channel.figure_caption)}")
+    if channel.smoothing_method:
+        lines.append(f"- {name} · Smoothing — {plain(channel.smoothing_method)}")
+        if channel.primary_model:
+            lines.append(f"- {name} 的曲线经过平滑预处理。最大局部相对误差见上列通道指标。")
+    lines.extend(f"- {name} · {plain(note)}" for note in channel.notes)
+    for peak in channel.peaks:
+        metrics = ", ".join(f"{metric.metric} = {with_unit(str(metric.value), metric.unit)}" for metric in peak.metrics)
+        lines.append(f"- {name} · {plain(peak.entity_key)} ({peak.identity_status}) · {metrics}.")
+    return lines
+
+
+def trend_lines(channels) -> list[str]:
+    lines = []
+    for left, right in combinations(channels, 2):
+        right_metrics = {(metric.metric, metric.unit): metric.value for metric in right.metrics}
+        for metric in left.metrics:
+            if metric.metric not in {"Dominant peak position", "FWHM", "Fitted value", "Peak position", "Integrated area"}:
+                continue
+            other = right_metrics.get((metric.metric, metric.unit))
+            if other is not None:
+                phrasing = ("wider than" if metric.metric == "FWHM" else "higher than") if metric.value > other else (
+                    ("narrower than" if metric.metric == "FWHM" else "lower than") if metric.value < other else "similar to"
+                )
+                lines.append(f"{plain(left.channel_name)} {metric.metric} is {phrasing} {plain(right.channel_name)}.")
+    return lines
+
+
+def ranking_lines(ranking) -> list[str]:
+    lines = [f"Ranking mode — {ranking.mode}.",
+             "Comparability — " + ", ".join(f"{key} = {'yes' if value else 'no'}" for key, value in ranking.preconditions) + "."]
+    for group in ranking.groups:
+        unit = plain(group.input_unit)
+        domain = " to ".join(map(str, group.validation_range))
+        lines.append(f"- {group.validation_count} validation points ({domain} {unit}). "
+                     f"Measurand — {plain(group.measurand)}. CV split — {plain(group.cv_split)}.")
+        if group.reasons:
+            lines.append("- Separate group — " + ", ".join(plain(reason) for reason in group.reasons) + ".")
+        entries = {entry.entity_key: entry for entry in group.channels}
+        for rank, key in enumerate(group.ranked_keys, 1):
+            entry = entries[key]
+            lines.append(f"  {rank}. {plain(entry.channel_name)} · input-referred LOOCV RMSE = {entry.rmse} {unit}.")
+        for entry in group.channels:
+            if entry.entity_key not in group.ranked_keys:
+                lines.append(f"- {plain(entry.channel_name)} · No rank within this group.")
+    return lines
 
 
 def render_report_from_ir(ir: ReportIR) -> tuple[str, dict]:
@@ -97,6 +150,8 @@ def render_report_from_ir(ir: ReportIR) -> tuple[str, dict]:
     _validate(ir)
     facts = ir.facts
     lines = [REPORT_MARKER, "", TITLE]
+    for section in facts.sections:
+        lines.extend(("", section.heading, "", *section.lines))
     if facts.quantities:
         lines.extend(("", SUMMARY, ""))
         for quantity in facts.quantities:
@@ -125,15 +180,15 @@ def render_report_from_ir(ir: ReportIR) -> tuple[str, dict]:
         ))
     if facts.channels:
         lines.extend(("", CHANNELS))
-        for channel in facts.channels:
+        channels = sorted(facts.channels, key=lambda item: item.entity_id) if facts.version else facts.channels
+        for channel in channels:
             name = plain(channel.channel_name)
             lines.extend(("", f"### {name}"))
-            for metric in channel.metrics:
-                lines.append(f"- {name} · {metric.metric} = {with_unit(str(metric.value), metric.unit)}.")
-            if channel.figure_caption:
-                lines.append(f"- {name} · Figure caption — {plain(channel.figure_caption)}")
-            if channel.smoothing_method:
-                lines.append(f"- {name} · Smoothing — {plain(channel.smoothing_method)}")
+            lines.extend(channel_lines(channel))
+        if facts.version and (comparisons := trend_lines(channels)):
+            lines.extend(("", CROSS_CHANNEL, "", *comparisons))
+    if facts.ranking:
+        lines.extend(("", RANKING, "", *ranking_lines(facts.ranking)))
     if ir.observations:
         lines.extend(("", OBSERVATIONS))
         interpretations = {item.observation_id: plain(item.interpretation or "") for item in ir.interpretations}

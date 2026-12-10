@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,9 @@ from ..metrology.metrology import (
     verify_report_v3_consistency,
 )
 from ..metrology.replay import DATASET_NAME
+from ..reporting.audit import audit_typed_report, narrative_warning, uses_typed_contract
+from ..reporting.schemas import REPORT_IR, ReportContractError
+from ..review.io import read_public_file
 from ..tools.audit_tools import audit_read_output, audit_verify_in_sandbox
 from ..tools.db_tools import db_list_active_instruments
 from ..tools.format_tools import validate_format_mapping_plan
@@ -667,6 +671,25 @@ class AuditorAgent(BaseAgent):
     ) -> tuple[AuditDecision, ReworkOrder | None, dict[str, Any]]:
         """Execute independent read-only Docker verification + LLM decision."""
         target_out_dir = output_dir or (OUTPUTS_DIR / request.task_id)
+        compute_path = target_out_dir / "compute_result.json"
+        sidecar_path = target_out_dir / REPORT_IR
+        mapping_path = target_out_dir / "row_mapping.json"
+        result = json.loads(read_public_file(compute_path)[1]) if compute_path.is_file() else {}
+        mapping = json.loads(read_public_file(mapping_path)[1]) if mapping_path.is_file() else {}
+        typed = uses_typed_contract(result, mapping, has_ir=sidecar_path.exists())
+        warning = None
+        if typed:
+            if issues := audit_typed_report(target_out_dir):
+                message = str(ReportContractError(issues))
+                roles = {Role.L3_COMPUTE if issue.fault_layer == "computation" else Role.L3_REPORT for issue in issues}
+                return AuditDecision.REWORK, ReworkOrder(
+                    task_id=request.task_id, round_number=state_machine.rework_rounds + 1,
+                    target_roles=sorted(roles), failed_checks=[message], corrective_instructions=message,
+                ), {
+                    "typed_findings": [asdict(issue) for issue in issues],
+                    "independent_verify": {"hard_failures": [message], "checks": {}},
+                }
+            warning = narrative_warning(json.loads(read_public_file(sidecar_path)[1]))
         if request.instrument_metadata_policy in {"data_only_no_ledger", "external_bundle_ledger"}:
             instruments_map: dict[str, Any] = {}
         else:
@@ -694,6 +717,7 @@ class AuditorAgent(BaseAgent):
                 instrument_policy=request.instrument_metadata_policy,
                 dynamic_spec=request.dynamic_spec,
                 instruments=instruments_map,
+                versioned=typed,
             )
         else:
             verify_script = (
@@ -793,14 +817,18 @@ class AuditorAgent(BaseAgent):
                 "A retained diagnostic is consistent with the verified refit. A method named in the prescribed-method "
                 "column or a deviation statement identifies the rule requirement. Use the actual-method column for execution."
             )
-        llm_resp, llm_rec = self.llm.chat_json(
-            system_prompt=self.system_prompt(),
-            user_prompt=json.dumps(llm_input, ensure_ascii=False, indent=2),
-            sop_step=SopStep.SOP_05_AUDIT_VERIFY,
-            role=self.role,
-            state_machine=state_machine,
-            max_tokens=4096,
-        )
+        if typed:
+            llm_resp, llm_record = {"decision": "PASS"}, None
+        else:
+            llm_resp, llm_rec = self.llm.chat_json(
+                system_prompt=self.system_prompt(),
+                user_prompt=json.dumps(llm_input, ensure_ascii=False, indent=2),
+                sop_step=SopStep.SOP_05_AUDIT_VERIFY,
+                role=self.role,
+                state_machine=state_machine,
+                max_tokens=4096,
+            )
+            llm_record = llm_rec.model_dump()
 
         hard_failures = list(independent_verify.get("hard_failures", []))
         llm_decision = str(llm_resp.get("decision", "REWORK")).upper()
@@ -845,7 +873,7 @@ class AuditorAgent(BaseAgent):
             return (
                 AuditDecision.REWORK,
                 rework_order,
-                {"independent_verify": independent_verify, "llm_record": llm_rec.model_dump()},
+                {"independent_verify": independent_verify, "llm_record": llm_record},
             )
 
         return (
@@ -854,7 +882,8 @@ class AuditorAgent(BaseAgent):
             {
                 "independent_verify": independent_verify,
                 "audit_summary": llm_resp.get("audit_summary", "All verification checks passed."),
-                "llm_record": llm_rec.model_dump(),
+                "llm_record": llm_record,
+                **({"narrative_status": "degraded_missing", "narrative_warning": warning} if warning else {}),
             },
         )
 

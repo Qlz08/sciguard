@@ -25,8 +25,8 @@ from ..metrology.metrology import (
     temperature_scale,
     verify_residual_and_ranking_claims,
 )
-from ..reporting.audit import audit_typed_snapshot
-from ..reporting.schemas import REPORT_IR, REPORT_MARKER, ContractViolation
+from ..reporting.audit import audit_typed_snapshot, narrative_warning, uses_typed_contract
+from ..reporting.schemas import REPORT_IR, ContractViolation
 from .schemas import FORMATTING, REPORT_AGENT, Finding, Severity, Track
 
 RESULT = "compute_result.json"
@@ -406,10 +406,12 @@ def _append_cross_channel_ranking_checks(result, channels, report, findings):
     rule = "HETEROGENEOUS_UNIT_RMSE_COMPARISON"
     action = "Use common-domain input-referred LOOCV RMSE and disclose input units and coverage."
     ranking = result.get("cross_channel_linear_ranking")
+    versioned = "report_contract_version" in result
+    required = ({"ranking_mode", "comparability_preconditions", "groups"} if versioned else
+                {"common_domain_count", "common_domain_range", "ranked_channels", "excluded_incomplete_channels"})
     if (not isinstance(ranking, dict) or ranking.get("ranking_metric") != "input_referred_loocv_rmse"
             or ranking.get("output_units_homogeneous") is not False
-            or not {"input_unit", "common_domain_count", "common_domain_range", "ranked_channels",
-                    "excluded_incomplete_channels"}.issubset(ranking)):
+            or not ({"input_unit"} | required).issubset(ranking)):
         add_finding(findings, rule, "model_comparison", "Linear channels have heterogeneous units and lack a common-domain input ranking.",
                     [RESULT], [RUNTIME], action)
     for conflict in heterogeneous_rmse_claims(report, channels):
@@ -501,7 +503,13 @@ def deterministic_checks(payloads: dict[str, bytes], digests: dict[str, str]) ->
     plan = _object(payloads, PLAN, findings)
     rows = _csv_rows(payloads, findings)
     report = payloads.get(REPORT, b"").decode("utf-8-sig", errors="replace")
-    typed = REPORT_IR in payloads or REPORT_MARKER in report or "derived_quantities" in result
+    mapping = _object(payloads, MAPPING, []) if MAPPING in payloads else {}
+    typed = uses_typed_contract(result, mapping, has_ir=REPORT_IR in payloads)
+    warning = None
+    if typed:
+        _append_typed_checks(payloads, digests, findings)
+        if not findings:
+            warning = narrative_warning(_object(payloads, REPORT_IR, []))
     _append_delivery_checks(payloads, digests, rows, findings)
     channels = [ch for ch in result.get("channel_results") or []
                 if isinstance(ch, dict) and isinstance(ch.get("channel_name"), str)]
@@ -515,9 +523,8 @@ def deterministic_checks(payloads: dict[str, bytes], digests: dict[str, str]) ->
     _append_cross_channel_ranking_checks(result, channels, report, findings)
     _append_clause_checks(_object(payloads, RULE_BUNDLE, findings), result, channels, findings)
     _append_outlier_value_checks(result, channels, rows, report, findings)
-    if typed:
-        _append_typed_checks(payloads, digests, findings)
-    return findings, {"result": result, "report": report, "columns": list(rows[0]) if rows else [], "row_count": len(rows)}
+    return findings, {"result": result, "report": report, "columns": list(rows[0]) if rows else [],
+                      "row_count": len(rows), "narrative_warning": warning}
 
 
 def _append_typed_checks(payloads: dict[str, bytes], digests: dict[str, str], findings: list[Finding]) -> None:

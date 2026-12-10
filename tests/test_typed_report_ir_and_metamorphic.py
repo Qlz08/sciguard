@@ -48,6 +48,7 @@ def delivery(tmp_path):
     directory.mkdir()
     method = "internally_studentized_jacobian_residual_bonferroni"
     result = {
+        "report_contract_version": "1.0", "report_ir_file": "report_ir.json",
         "primary_quantity": "period", "primary_value_raw": 1.23, "primary_unit": "s",
         "u_a": 0.003, "u_b": None, "u_b_status": "not_evaluated", "u_c_status": "not_evaluated", "u_c": None,
         "derived_quantities": {"g": {"value_raw": 9.81, "unit": "m/s^2", "u_a": 0.01,
