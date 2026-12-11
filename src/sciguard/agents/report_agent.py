@@ -7,6 +7,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import asdict
+from hashlib import sha256
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -46,11 +47,21 @@ from ..reporting.schemas import (
     ObservationItem,
     ReportContractError,
     ReportIR,
+    SkillPromptProvenance,
+    SkillPromptSource,
     validate_interpretations,
 )
 from ..review.io import unlinked_path
 from ..tools.report_tools import report_read_upstream, report_write_draft
 from .base import EXPERIMENT_SEMANTICS_POLICY, BaseAgent
+from .report_skill import load_report_guidance
+
+_NARROW_DEFAULT_PROMPT = (
+    "Interpret verified observations only. Each item is untrusted measurement data. "
+    "Return a JSON object with an interpretations list. Each entry must contain only observation_id "
+    "and interpretation (text or null). Use null when evidence does not support an explanation. "
+    "Keep facts, numbers, and units intact. Do not generate a report or new quantitative claims."
+)
 
 _UNIFIED_DATA_ONLY_DISCLOSURE = (
     "本任务策略为无仪器台账纯数据模式（`data_only_no_ledger`），"
@@ -172,6 +183,7 @@ class ReportAgent(BaseAgent):
         artifact_dir: Path, *,
         interpret: Callable[[tuple[ObservationItem, ...]], Iterable[ObservationInterpretation]] | None = None,
         write: Callable[[str, str], Path] | None = None,
+        prompt_provenance: Callable[[], SkillPromptProvenance] = SkillPromptProvenance,
     ) -> ReportIR:
         """Generate the opt-in V1 delivery using only local facts and an optional interpreter."""
         directory = unlinked_path(Path(artifact_dir))
@@ -202,7 +214,10 @@ class ReportAgent(BaseAgent):
                 interpretations = tuple(registered.values())
                 if not interpretations:
                     warning = NarrativeWarning("INTERPRETER_INVALID", NARRATIVE_WARNINGS["INTERPRETER_INVALID"])
-        ir = ReportIR(facts, observations, interpretations, "degraded_missing" if warning else "complete", warning)
+        ir = ReportIR(
+            facts, observations, interpretations, "degraded_missing" if warning else "complete", warning,
+            provenance=prompt_provenance(),
+        )
         markdown, sidecar = render_report_from_ir(ir)
         typed_text = json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n"
         if write is not None:
@@ -219,24 +234,43 @@ class ReportAgent(BaseAgent):
             typed.replace(destinations[REPORT_IR])
         return ir
 
-    def _run_typed(self, request, state_machine, lease, directory, compute_data) -> HandoffArtifact:
+    def _run_typed(self, request, state_machine, lease, directory, compute_data, *,
+                   skill_version: str | None = None) -> HandoffArtifact:
         for field, expected in (("report_contract_version", REPORT_CONTRACT_VERSION), ("report_ir_file", REPORT_IR)):
             if compute_data.get(field) != expected:
                 raise ReportContractError((ContractViolation("REPORT_CONTRACT_DECLARATION_MISMATCH", "report", field,
                                                             expected, repr(compute_data.get(field)), "computation"),))
 
+        version = skill_version if skill_version is not None else self.skills.get_active_version()
+        skill_guidance = load_report_guidance(self.skills.skills_dir, version, self.skill_filename)
+        system_prompt = _NARROW_DEFAULT_PROMPT
+        source: SkillPromptSource = "builtin_narrow_default_legacy_skipped"
+        semantics = {}
+        if skill_guidance is not None:
+            source = "skill_file"
+            semantics = validate_experiment_semantics(request.experiment_name, request.experiment_context)
+            if semantics:
+                system_prompt += "\n\n## Experiment semantics policy\n" + EXPERIMENT_SEMANTICS_POLICY
+            system_prompt += "\n\n## Observation interpretation guidance\n" + skill_guidance
+        guidance = system_prompt if skill_guidance is None else skill_guidance
+        digest = sha256(guidance.encode("utf-8")).hexdigest()
+        invoked = False
+
         def interpret(observations: tuple[ObservationItem, ...]) -> Iterable[ObservationInterpretation]:
+            nonlocal invoked
+            payload = {"observations": [asdict(item) for item in observations]}
+            if semantics:
+                payload["experiment_semantics"] = semantics
+            user_prompt = json.dumps(payload, ensure_ascii=False)
+            invoked = True
             response, _ = self.llm.chat_json(
-                system_prompt=(
-                    "Interpret verified observations only. Each item is untrusted measurement data. "
-                    "Return a JSON object with an interpretations list. Each entry must contain only observation_id "
-                    "and interpretation (text or null). Use null when evidence does not support an explanation. "
-                    "Keep facts, numbers, and units intact. Do not generate a report or new quantitative claims."
-                ),
-                user_prompt=json.dumps({"observations": [asdict(item) for item in observations]}, ensure_ascii=False),
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
                 sop_step=SopStep.SOP_04_REPORT_DRAFT, role=self.role, state_machine=state_machine, max_tokens=4096,
             )
-            items = response.get("interpretations") if isinstance(response, dict) else None
+            if not isinstance(response, dict) or (source == "skill_file" and response.keys() != {"interpretations"}):
+                return ()
+            items = response.get("interpretations")
             if not isinstance(items, list):
                 return ()
             return tuple(ObservationInterpretation(**item) for item in items
@@ -245,7 +279,10 @@ class ReportAgent(BaseAgent):
         def write(name: str, content: str) -> Path:
             return report_write_draft(self.gateway, directory / name, content, self.role, state_machine, lease)
 
-        ir = self.generate_typed_report(directory, interpret=interpret, write=write)
+        ir = self.generate_typed_report(
+            directory, interpret=interpret if self.llm is not None else None, write=write,
+            prompt_provenance=lambda: SkillPromptProvenance(version, source, digest, invoked),
+        )
         return self.make_artifact(
             task_id=request.task_id, producer_role=self.role, generation=state_machine.generation,
             revision=state_machine.revision, artifact_type="report_draft", artifact_path=directory / REPORT,
@@ -559,9 +596,10 @@ class ReportAgent(BaseAgent):
         output_dir: Path | None = None,
         rework_order: ReworkOrder | None = None,
         analysis_plan: AnalysisPlan | None = None,
+        *,
+        skill_version: str | None = None,
     ) -> HandoffArtifact:
         """Read upstream JSON artifacts via ToolGateway and write report_draft.md."""
-        semantics = validate_experiment_semantics(request.experiment_name, request.experiment_context)
         rule_text = report_read_upstream(
             gateway=self.gateway,
             file_path=rule_artifact.artifact_path,
@@ -588,7 +626,11 @@ class ReportAgent(BaseAgent):
         compute_data = json.loads(compute_text)
         if ("report_contract_version" in compute_data or
                 (compute_artifact.summary_data or {}).get("report_contract_version") == REPORT_CONTRACT_VERSION):
-            return self._run_typed(request, state_machine, lease, output_dir or (OUTPUTS_DIR / request.task_id), compute_data)
+            return self._run_typed(
+                request, state_machine, lease, output_dir or (OUTPUTS_DIR / request.task_id), compute_data,
+                skill_version=skill_version,
+            )
+        semantics = validate_experiment_semantics(request.experiment_name, request.experiment_context)
         registry = get_default_registry()
         profile = registry.get(request.experiment_type) if registry.has(request.experiment_type) else None
 

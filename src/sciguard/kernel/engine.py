@@ -241,6 +241,7 @@ class SciGuardEngine:
             logs_dir=self.logs_dir,
         )
         sm = TaskStateMachine(contract=contract, audit_logger=audit_logger)
+        bound_skill_version = self.skills.get_active_version()
         expected_outcome = str(
             request.metadata.get("expected_outcome")
             or ("PENDING_APPROVAL" if request.require_external_publish else "COMPLETED")
@@ -261,7 +262,7 @@ class SciGuardEngine:
                 "title": request.title,
                 "dataset": str(dataset_path.name),
                 "experiment_date": request.experiment_date,
-                "skill_version": self.skills.get_active_version(),
+                "skill_version": bound_skill_version,
                 "expected_outcome": expected_outcome,
                 **({"input_provenance": provenance} if provenance else {}),
             },
@@ -590,6 +591,7 @@ class SciGuardEngine:
                     output_dir=task_out_dir,
                     rework_order=rework_order,
                     analysis_plan=analysis_plan,
+                    skill_version=bound_skill_version,
                 )
                 artifacts["report_draft"] = report_artifact
                 if report_artifact.summary_data.get("report_contract_version") == "1.0":

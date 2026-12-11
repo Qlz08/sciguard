@@ -16,6 +16,7 @@ from .schemas import (
     QuantityFact,
     ReportContractError,
     ReportIR,
+    decode_skill_prompt_provenance,
     finite_number,
     validate_interpretations,
 )
@@ -87,6 +88,10 @@ def _validate(ir: ReportIR) -> None:
 
 def ir_payload(ir: ReportIR) -> dict:
     data = {"schema_version": "1.0", **asdict(ir)}
+    provenance = data.pop("provenance")
+    if any(value is not None for value in provenance.values()):
+        decode_skill_prompt_provenance(provenance)
+        data.update(provenance)
     if ir.facts.version is not None:
         data.update(report_contract_version=ir.facts.version, report_ir_file=REPORT_IR)
     return json.loads(json.dumps(data, allow_nan=False))

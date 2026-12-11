@@ -34,6 +34,8 @@ from .schemas import (
     ContractViolation,
     FaultLayer,
     ObservationInterpretation,
+    ReportContractError,
+    decode_skill_prompt_provenance,
     validate_interpretations,
 )
 
@@ -209,6 +211,10 @@ class _Audit:
         self.violations.extend(validate_interpretations(observations, tuple(delivered)))
 
     def sidecar(self, sidecar: dict, facts, observations) -> dict[str, str | None] | None:
+        try:
+            decode_skill_prompt_provenance(sidecar)
+        except ReportContractError as exc:
+            self.violations.extend(exc.violations)
         self.compare("INVALID_REPORT_IR", "report", "schema_version", "1.0",
                      sidecar.get("schema_version"), "fact_mapping")
         expected = json.loads(json.dumps(asdict(facts)))

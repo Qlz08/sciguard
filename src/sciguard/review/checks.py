@@ -536,7 +536,8 @@ def _append_typed_checks(payloads: dict[str, bytes], digests: dict[str, str], fi
     }
     for issue in audit_typed_snapshot(payloads, digests):
         artifacts = [RESULT, REPORT]
-        if REPORT_IR in payloads and issue.fault_layer in {"fact_mapping", "interpretation"}:
+        if REPORT_IR in payloads and (issue.fault_layer in {"fact_mapping", "interpretation"}
+                                      or issue.field_path.startswith(f"{REPORT_IR}.")):
             artifacts.append(REPORT_IR)
         add_finding(findings, issue.rule_id, "typed_report",
                     f"{issue.entity_id} at {issue.field_path}: expected {issue.expected}, got {issue.actual}.",

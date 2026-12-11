@@ -6,7 +6,7 @@ import math
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Literal
+from typing import Literal, get_args
 
 Number = int | float
 UncertaintyState = Literal["not_evaluated", "evaluated", "legacy_unspecified"]
@@ -166,6 +166,45 @@ class ObservationInterpretation:
     interpretation: str | None
 
 
+SkillPromptSource = Literal["skill_file", "builtin_narrow_default_legacy_skipped"]
+
+
+@dataclass(frozen=True)
+class SkillPromptProvenance:
+    skill_version: str | None = None
+    skill_prompt_source: SkillPromptSource | None = None
+    skill_prompt_sha256: str | None = None
+    narrative_llm_invoked: bool | None = None
+
+
+def decode_skill_prompt_provenance(sidecar: dict) -> SkillPromptProvenance:
+    """Read the optional flat group. An absent group preserves an unknown historical origin."""
+    version = sidecar.get("skill_version")
+    source = sidecar.get("skill_prompt_source")
+    digest = sidecar.get("skill_prompt_sha256")
+    invoked = sidecar.get("narrative_llm_invoked")
+    sources = get_args(SkillPromptSource)
+    contract = (
+        ("skill_version", isinstance(version, str) and bool(version.strip()), "nonempty string"),
+        ("skill_prompt_source", source in sources, " or ".join(sources)),
+        ("skill_prompt_sha256", isinstance(digest, str) and bool(re.fullmatch(r"[0-9a-f]{64}", digest)),
+         "64 lowercase hexadecimal characters"),
+        ("narrative_llm_invoked", type(invoked) is bool, "boolean"),
+    )
+    if not any(field in sidecar for field, _, _ in contract):
+        return SkillPromptProvenance()
+    issues = tuple(
+        ContractViolation(
+            "INVALID_SKILL_PROMPT_PROVENANCE", "report", f"{REPORT_IR}.{field}", expected,
+            repr(sidecar[field]) if field in sidecar else "missing", "rendering",
+        )
+        for field, valid, expected in contract if not valid
+    )
+    if issues:
+        raise ReportContractError(issues)
+    return SkillPromptProvenance(version, source, digest, invoked)
+
+
 @dataclass(frozen=True)
 class ReportIR:
     facts: TypedFactBundle
@@ -173,6 +212,7 @@ class ReportIR:
     interpretations: tuple[ObservationInterpretation, ...] = ()
     narrative_status: Literal["complete", "degraded_missing"] = "complete"
     narrative_warning: NarrativeWarning | None = None
+    provenance: SkillPromptProvenance = SkillPromptProvenance()
 
 
 @dataclass(frozen=True)
