@@ -28,6 +28,7 @@ from ..agents import (
 )
 from ..metrology.bundle_tools import stage_dataset_bundle_inputs
 from ..metrology.replay import DATASET_NAME, MAPPING_NAME, export_replay_input, verify_clean_room_replay
+from ..metrology.selection import SelectionBlocked
 from ..reporting.schemas import REPORT_IR, ReportContractError
 from .audit_log import AuditLogger
 from .config import (
@@ -402,6 +403,7 @@ class SciGuardEngine:
             # ------------------------------------------------------------------
             x_col_hint = str((effective_request.dynamic_spec or {}).get("x_column") or "").strip() or None
             analysis_plan, _probe_summary, plan_validation = self.modeling_planner.plan(
+                **({"structured_planning": True} if request.metadata.get("structured_planning") is True else {}),
                 experiment_type=effective_request.experiment_type,
                 dataset_path=active_dataset_path,
                 x_column=x_col_hint,
@@ -442,6 +444,8 @@ class SciGuardEngine:
                         "validation": plan_validation.model_dump(mode="json"),
                         "comparison_metric": "same_scale_loocv_rmse",
                         "candidate_ledgers": _probe_summary.get("candidate_ledgers", {}),
+                        **({"selection_decisions": _probe_summary["selection_decisions"]}
+                           if "selection_decisions" in _probe_summary else {}),
                         "model_comparisons": {
                             c["channel_name"]: {key: c[key] for key in (
                                 "comparison_metric", "comparison_n", "model_comparison", "inv_t_curvature",
@@ -813,6 +817,21 @@ class SciGuardEngine:
                 last_leases=leases,
             )
 
+        except SelectionBlocked as exc:
+            (task_out_dir / "selection_pending.json").write_text(
+                json.dumps(exc.evidence, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+            sm.transition(
+                target=TaskState.BLOCKED, sop_step=SopStep.SOP_02_RULE_CHECK, role=Role.L1_ORCHESTRATOR,
+                event_type="MODEL_SELECTION_NEEDS_CLARIFICATION",
+                payload={"evidence": "selection_pending.json"},
+            )
+            return EngineResult(
+                task_id=request.task_id, trace_id=contract.trace_id, final_state=sm.state,
+                generation=sm.generation, revision=sm.revision, rework_rounds=sm.rework_rounds,
+                audit_log_path=str(sm.audit.log_path), output_dir=str(task_out_dir), artifacts=artifacts,
+                audit_details={"selection_pending": exc.evidence}, budget_used=sm.budget_used, last_leases=leases,
+            )
         except ReportContractError as exc:
             findings = [asdict(item) for item in exc.violations]
             sm.transition(

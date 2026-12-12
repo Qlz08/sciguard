@@ -788,6 +788,7 @@ class AnalysisPlan(BaseModel):
     hysteresis_pairs: list[HysteresisPairSpec] = Field(default_factory=list)
     primary_series_table_id: str | None = None
     indirect_formulas: list[IndirectFormulaSpec] = Field(default_factory=list)
+    selection_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     static_params: StaticParameters = Field(default_factory=dict)
 
     def compute_sha256(self) -> str:
@@ -795,6 +796,8 @@ class AnalysisPlan(BaseModel):
         fields = self.model_dump(mode="json")
         if not self.static_params:
             fields.pop("static_params")
+        if self.selection_sha256 is None:
+            fields.pop("selection_sha256")
         canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

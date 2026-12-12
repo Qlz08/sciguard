@@ -3085,6 +3085,7 @@ any_bundle_ub_gt_zero = (
 )
 
 result_payload = {
+    **({"selection_sha256": PLAN["selection_sha256"]} if PLAN.get("selection_sha256") else {}),
     "experiment_type": PLAN["experiment_type"],
     "dataset": DATASET_FILE,
     "active_rule_version": EXPECTED_VERSION,

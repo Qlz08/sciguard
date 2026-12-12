@@ -1592,6 +1592,8 @@ def _run_discover(args: argparse.Namespace) -> int:
 
 
 def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--structured-planning", action="store_true",
+                        help="Use the candidate ledger and block unresolved model selections")
     parser.add_argument("--catalog", type=Path, default=BENCHMARKS_DIR / "catalog.json")
     parser.add_argument("--dataset-id", required=True, help="Exact ID of a VALIDATED manifest")
     parser.add_argument("--output-dir", type=Path, default=OUTPUTS_DIR, help="Base directory for analysis results")
@@ -1673,6 +1675,8 @@ def _run_catalog_task(args: argparse.Namespace) -> int:
             experiment_name=args.experiment_name, experiment_context=args.context, experiment_input_source="cli",
             auto_format=args.auto_format,
         )
+        if getattr(args, "structured_planning", False):
+            request.metadata["structured_planning"] = True
         assert request.manifest_path is not None
         read_roots = [Path(request.manifest_path).parent]
         task_output = (outputs / request.task_id).resolve()

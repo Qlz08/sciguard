@@ -25,6 +25,7 @@ from ..metrology.metrology import (
     temperature_scale,
     verify_residual_and_ranking_claims,
 )
+from ..metrology.selection import audit_selection
 from ..reporting.audit import audit_typed_snapshot, narrative_warning, uses_typed_contract
 from ..reporting.schemas import REPORT_IR, ContractViolation
 from .schemas import FORMATTING, REPORT_AGENT, Finding, Severity, Track
@@ -501,6 +502,9 @@ def deterministic_checks(payloads: dict[str, bytes], digests: dict[str, str]) ->
     findings: list[Finding] = []
     result = _object(payloads, RESULT, findings)
     plan = _object(payloads, PLAN, findings)
+    for error in audit_selection(plan, result):
+        add_finding(findings, "SELECTION_CONTRACT", "model_comparison", error, [PLAN, RESULT],
+                    ["src/sciguard/metrology/selection.py"], "Rebuild the model decision from its channel ledger.")
     rows = _csv_rows(payloads, findings)
     report = payloads.get(REPORT, b"").decode("utf-8-sig", errors="replace")
     mapping = _object(payloads, MAPPING, []) if MAPPING in payloads else {}

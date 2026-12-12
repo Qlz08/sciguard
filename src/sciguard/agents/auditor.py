@@ -34,6 +34,7 @@ from ..metrology.metrology import (
     verify_report_v3_consistency,
 )
 from ..metrology.replay import DATASET_NAME
+from ..metrology.selection import audit_selection
 from ..reporting.audit import audit_typed_report, narrative_warning, uses_typed_contract
 from ..reporting.schemas import REPORT_IR, ReportContractError
 from ..review.io import read_public_file
@@ -754,6 +755,15 @@ class AuditorAgent(BaseAgent):
             units = independent_verify.get("checks", {}).get("result_units", {})
             independent_verify.setdefault("hard_failures", []).extend(primary_uncertainty_dimension_failures(units))
 
+        if analysis_plan is not None and analysis_plan.selection_sha256:
+            try:
+                document = json.loads(read_public_file(target_out_dir / "analysis_plan.json")[1])
+                if not isinstance(document, dict) or document.get("plan_sha256") != analysis_plan.compute_sha256():
+                    raise ValueError("Unexpected plan fingerprint")
+                errors = audit_selection(document, result)
+            except (OSError, ValueError):
+                errors = ["Structured plan evidence unavailable or altered"]
+            independent_verify.setdefault("hard_failures", []).extend(errors)
         report_text = audit_read_output(
             gateway=self.gateway,
             file_path=report_artifact.artifact_path,

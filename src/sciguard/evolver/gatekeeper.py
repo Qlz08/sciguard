@@ -40,6 +40,7 @@ from ..kernel.schemas import (
 from ..kernel.secrets import contains_secret, redact_secret_patterns
 from ..kernel.state_machine import TaskStateMachine
 from ..metrology.metrology import primary_uncertainty_dimension_failures
+from ..metrology.selection import audit_selection
 from ..tools.rule_tools import select_rule_for_date
 
 _MODEL_TERMS = {
@@ -355,16 +356,19 @@ def _generic_checks(
         name = channel["channel_name"]
         if expected and model != expected:
             failures.append(f"{name}: expected {expected}, selected {model}")
-        if spectrum or settings.get("require_rationale_model_alignment"):
+        if not plan["plan"].get("selection_sha256") and (spectrum or settings.get("require_rationale_model_alignment")):
             rationale = channel["rationale"]
             conflict = _model_conflict(model, rationale, (channel["comparison_model"],) if channel.get("comparison_model") else ())
             if not rationale.strip() or conflict:
                 failures.append(f"{name}: rationale conflicts with {model}" + (f" ({conflict})" if conflict else " (empty)"))
     compute_result = json.loads(resolve_safe_task_child(out, "compute_result.json").read_text(encoding="utf-8"))
+    failures.extend(audit_selection(plan, compute_result))
     failures.extend(primary_uncertainty_dimension_failures(compute_result))
     report_text = _report_text(report)
     if spectrum:
-        if conflict := _model_conflict(expected, plan["plan"].get("planner_notes") or "", comparison_models):
+        if not plan["plan"].get("selection_sha256") and (
+            conflict := _model_conflict(expected, plan["plan"].get("planner_notes") or "", comparison_models)
+        ):
             failures.append(f"Planner notes conflict with {expected} ({conflict})")
         if conflict := _model_conflict(expected, report_text, comparison_models):
             failures.append(f"Report model conflicts with {expected} ({conflict})")
