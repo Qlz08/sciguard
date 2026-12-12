@@ -6,18 +6,17 @@ import csv
 import json
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
+from ..experiments.operators import OPERATORS
+from ..experiments.template_registry import load_template
 from ..kernel.schemas import (
     AnalysisPlan,
     AnalysisPlanValidationResult,
     ChannelAnalysisSpec,
     ExperimentDatasetBundle,
-    FormulaVariableBinding,
     HysteresisPairSpec,
-    IndirectFormulaSpec,
     Lease,
-    PhysicalConstantSpec,
     Role,
     SciGuardError,
     SopStep,
@@ -655,150 +654,13 @@ class ModelingPlannerAgent(BaseAgent):
                 continue
             for r in rows:
                 pname = str(r.get(param_col, "")).strip()
-                if not pname or pname in units:
+                if not pname:
                     continue
                 uval = str(r.get(unit_col, "")).strip() if unit_col else ""
                 if not uval:
                     uval = _extract_unit_from_header(pname)
-                units[pname] = uval
+                units[pname] = uval if units.get(pname, uval) == uval else ""
         return units
-
-    def _auto_build_indirect_formulas(
-        self,
-        plan: AnalysisPlan,
-        experiment_type: str,
-        dataset_bundle: ExperimentDatasetBundle | None,
-        state_machine: TaskStateMachine | None = None,
-    ) -> list[IndirectFormulaSpec]:
-        """Automatically construct SymPy IndirectFormulaSpec for Young's modulus optical lever."""
-        if dataset_bundle is None:
-            return []
-        static_set = set(dataset_bundle.static_param_names)
-        repeat_set = set(dataset_bundle.repeat_group_names)
-        all_params = static_set | repeat_set
-
-        has_geom = {"L", "D", "b", "d"}.issubset(all_params)
-        if experiment_type != "youngs_modulus_optical_lever" and not has_geom:
-            return []
-        if not has_geom:
-            return []
-
-        linear_channels = [c for c in plan.channel_plans if c.primary_model == "linear"]
-        if not linear_channels:
-            return []
-        k_chan = next(
-            (c for c in linear_channels if any(tok in c.channel_name.lower() for tok in ("avg", "mean", "delta_n", "n_"))),
-            linear_channels[0],
-        )
-
-        param_units = self._extract_bundle_param_units(dataset_bundle, state_machine=state_machine)
-        x_unit = str(plan.x_unit_literal or "").strip()
-        if not x_unit and plan.x_column.lower().endswith("_kg"):
-            x_unit = "kg"
-        y_unit = str(k_chan.y_unit_literal or "").strip()
-        if not y_unit and k_chan.channel_name.lower().endswith("_mm"):
-            y_unit = "mm"
-
-        if y_unit and x_unit:
-            k_raw_unit = f"{y_unit}/{x_unit}"
-        else:
-            k_raw_unit = "mm/kg"
-
-        def _param_kind(sym: str) -> Literal["static_param", "repeat_group"]:
-            return "repeat_group" if sym in repeat_set else "static_param"
-
-        variables: list[FormulaVariableBinding] = [
-            FormulaVariableBinding(
-                symbol="L",
-                description="金属丝原长",
-                source_kind=_param_kind("L"),
-                source_name="L",
-                raw_unit=param_units.get("L", "mm") or "mm",
-                si_target_unit="m",
-            ),
-            FormulaVariableBinding(
-                symbol="D",
-                description="镜尺间距（反射镜到标尺距离）",
-                source_kind=_param_kind("D"),
-                source_name="D",
-                raw_unit=param_units.get("D", "mm") or "mm",
-                si_target_unit="m",
-            ),
-            FormulaVariableBinding(
-                symbol="b",
-                description="光杠杆后足到两前足连线的垂直臂长",
-                source_kind=_param_kind("b"),
-                source_name="b",
-                raw_unit=param_units.get("b", "mm") or "mm",
-                si_target_unit="m",
-            ),
-            FormulaVariableBinding(
-                symbol="d",
-                description="金属丝直径",
-                source_kind=_param_kind("d"),
-                source_name="d",
-                raw_unit=param_units.get("d", "mm") or "mm",
-                si_target_unit="m",
-            ),
-            FormulaVariableBinding(
-                symbol="k",
-                description=f"标尺读数均值 ({k_chan.channel_name}) 对载荷 ({plan.x_column}) 的线性拟合斜率 dn/dm",
-                source_kind="channel_fit_slope",
-                source_name=k_chan.channel_name,
-                raw_unit=k_raw_unit,
-                si_target_unit="m/kg",
-            ),
-        ]
-
-        constants: list[PhysicalConstantSpec] = []
-        if "g" in all_params:
-            variables.append(
-                FormulaVariableBinding(
-                    symbol="g",
-                    description="本地重力加速度",
-                    source_kind=_param_kind("g"),
-                    source_name="g",
-                    raw_unit=param_units.get("g", "m/s^2") or "m/s^2",
-                    si_target_unit="m/s^2",
-                )
-            )
-        else:
-            constants.append(
-                PhysicalConstantSpec(
-                    symbol="g",
-                    name="标准重力加速度",
-                    value=9.80,
-                    unit="m/s^2",
-                    u_c=0.0,
-                    source="course_standard_9.80",
-                )
-            )
-            variables.append(
-                FormulaVariableBinding(
-                    symbol="g",
-                    description="标准重力加速度",
-                    source_kind="constant",
-                    source_name="g",
-                    raw_unit="m/s^2",
-                    si_target_unit="m/s^2",
-                )
-            )
-
-        return [
-            IndirectFormulaSpec(
-                formula_id="youngs_modulus_optical_lever_E",
-                target_symbol="E",
-                target_name="金属丝杨氏模量",
-                target_unit="Pa",
-                sympy_expr="(8 * g * L * D) / (pi * d**2 * b * k)",
-                variables=variables,
-                constants=constants,
-                rationale=(
-                    "光杠杆拉伸法测金属丝杨氏模量间接公式 E = 8gLD/(πd²bk)："
-                    "输入参数经 SI 归一化后由 SymPy 求符号偏导与方差预算合成不确定度。"
-                ),
-            )
-        ]
 
     def plan(
         self,
@@ -852,14 +714,6 @@ class ModelingPlannerAgent(BaseAgent):
                     "static_params": static_params or {},
                 }
             )
-            formulas = self._auto_build_indirect_formulas(
-                updated,
-                experiment_type=experiment_type,
-                dataset_bundle=dataset_bundle,
-                state_machine=state_machine,
-            )
-            if formulas:
-                updated = updated.model_copy(update={"indirect_formulas": formulas})
             return updated
 
         if experiment_type in BUILTIN_FAST_PATH_TYPES and dataset_bundle is None:
@@ -867,7 +721,8 @@ class ModelingPlannerAgent(BaseAgent):
             val = validate_analysis_plan(fast_plan, probe)
             return fast_plan, probe, val
 
-        if structured_planning:
+        template = load_template(experiment_type)
+        if structured_planning or template:
             def ask(payload):
                 reply, _ = self.llm.chat_json(
                     system_prompt=(
@@ -882,21 +737,39 @@ class ModelingPlannerAgent(BaseAgent):
                 return reply
 
             ledgers = probe["candidate_ledgers"]
-            decisions = {name: choose(CandidateLedger.model_validate(raw), semantics, ask)
+            bindings = {}
+            if template:
+                try:
+                    units = self._extract_bundle_param_units(dataset_bundle, state_machine)
+                    formula = OPERATORS[template.operator](template, probe, dataset_bundle, units)
+                except ValueError as exc:
+                    raise SelectionBlocked({"errors": [str(exc)], "candidate_ledgers": ledgers}) from exc
+                bindings = {"indirect_formulas": [formula], "template_sha256": template.digest()}
+            decisions = {name: choose(CandidateLedger.model_validate(raw), semantics, ask, template)
                          for name, raw in ledgers.items()}
             probe["selection_decisions"] = {k: v.model_dump(mode="json") for k, v in decisions.items()}
             evidence = {k: probe[k] for k in ("candidate_ledgers", "selection_decisions")}
             if not decisions or any(d.selected is None for d in decisions.values()):
                 raise SelectionBlocked(evidence)
-            specs = [{"channel_name": k, "primary_model": d.selected, "rationale": d.rationale()}
-                     for k, d in decisions.items()]
-            payload = {"channel_plans": specs}
-            if probe["has_repeat_groups"]:
-                payload["uncertainty_grouping"] = "per_repeat_group" if len(specs) == 1 else "per_channel_and_group"
-            selected = self._coerce_plan_from_llm(payload, experiment_type, probe)
-            selected = _attach_bundle(selected.model_copy(update={
-                "selection_sha256": evidence_digest(ledgers, probe["selection_decisions"]),
-            }))
+            repeat = probe["has_repeat_groups"]
+            specs = []
+            for channel in sorted(probe["channels"], key=lambda row: bool(row.get("is_derivative_noise_candidate"))):
+                name = channel["channel_name"]
+                choice = decisions[name]
+                specs.append(ChannelAnalysisSpec(
+                    channel_name=name, y_unit_literal=channel["y_unit_literal"], valid_n=channel["valid_n"],
+                    missing_count=channel["missing_count"], primary_model=choice.selected, rationale=choice.rationale(),
+                    u_a_method="repeat_group_sample_sem" if repeat else "regression_slope_and_residual",
+                    u_a_group_count=probe["repeat_group_count"] if repeat else 1,
+                ))
+            grouping = "per_repeat_group" if len(specs) == 1 else "per_channel_and_group"
+            selected = _attach_bundle(AnalysisPlan(
+                experiment_type=experiment_type, x_column=probe["x_column"], x_unit_literal=probe["x_unit_literal"],
+                channel_plans=specs, uncertainty_grouping=grouping if repeat else "per_channel",
+                expected_u_a_count=sum(spec.u_a_group_count for spec in specs),
+                plot_strategy="multi_subplot_per_channel" if len(specs) > 1 else "single_axes",
+                selection_sha256=evidence_digest(ledgers, probe["selection_decisions"]), **bindings,
+            ))
             validation = validate_analysis_plan(selected, probe)
             if not validation.valid:
                 raise SelectionBlocked({**evidence, "errors": validation.errors})

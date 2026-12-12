@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..experiments.template_registry import load_template
 from ..kernel.schemas import AnalysisPlan, SciGuardError, SupportedFitModel
 from .candidates import CandidateLedger
 
@@ -28,7 +29,7 @@ class SelectionDecision(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     policy: Literal["1.0"] = "1.0"
     status: Literal["selected", "physics_selected", "indistinguishable", "insufficient_data", "no_eligible_model"]
-    basis: Literal["shape", "same_scale_loocv_rmse", "unscored", "physical_context"]
+    basis: Literal["shape", "same_scale_loocv_rmse", "unscored", "physical_context", "template"]
     shortlist: tuple[SupportedFitModel, ...] = ()
     selected: SupportedFitModel | None = None
     evidence: PhysicalChoice | None = None
@@ -37,7 +38,11 @@ class SelectionDecision(BaseModel):
         return f"{self.selected} selected by {self.basis} (selection policy {self.policy})."
 
 
-def decide(ledger: CandidateLedger, choice: PhysicalChoice | None = None) -> SelectionDecision:
+def decide(ledger: CandidateLedger, choice: PhysicalChoice | None = None, template=None) -> SelectionDecision:
+    if template:
+        if not any(c.model == template.model for c in ledger.ranked()):
+            return SelectionDecision(status="no_eligible_model", basis="unscored")
+        return SelectionDecision(status="selected", basis="template", shortlist=(template.model,), selected=template.model)
     shapes = [c.model for c in ledger.candidates if c.reason == "shape_supported"]
     if shapes:
         if len(shapes) != 1 or shapes[0] not in {"asymmetric_peak", "damped_sinusoid", "multi_peak_spectrum"}:
@@ -57,8 +62,8 @@ def decide(ledger: CandidateLedger, choice: PhysicalChoice | None = None) -> Sel
     return SelectionDecision(status="indistinguishable", basis="same_scale_loocv_rmse", shortlist=tied)
 
 
-def choose(ledger, semantics, ask):
-    decision = decide(ledger)
+def choose(ledger, semantics, ask, template=None):
+    decision = decide(ledger, template=template)
     if decision.status == "indistinguishable" and semantics:
         response = ask({"channel": ledger.channel_name, "candidates": decision.shortlist,
                         "experiment_semantics": semantics})
@@ -88,6 +93,9 @@ def audit_selection(document, result):
         decisions, ledgers = document["selection_decisions"], document["candidate_ledgers"]
         names = {c.channel_name for c in plan.channel_plans}
         digest = plan.compute_sha256()
+        template = load_template(plan.experiment_type)
+        if plan.template_sha256 != (template.digest() if template else None):
+            return ["Template hash mismatch"]
         if (plan.selection_sha256 != evidence_digest(ledgers, decisions)
                 or plan.selection_sha256 != result["selection_sha256"]
                 or digest != document["plan_sha256"] or digest != result["plan_sha256"]
@@ -100,8 +108,13 @@ def audit_selection(document, result):
             name = channel.channel_name
             ledger = CandidateLedger.model_validate(ledgers[name])
             decision = SelectionDecision.model_validate(decisions[name])
+            if choice := decision.evidence:
+                context = result.get("experiment_semantics") or {}
+                authorized = context.get(choice.source) if isinstance(context, dict) else None
+                if not isinstance(authorized, str) or choice.quote not in authorized:
+                    return [f"Unauthorized physical context for {name}"]
             if (ledger.channel_name != name or ledger.n != channel.valid_n or ledger.response_unit != channel.y_unit_literal
-                    or decide(ledger, decision.evidence) != decision or channel.primary_model != decision.selected
+                    or decide(ledger, decision.evidence, template) != decision or channel.primary_model != decision.selected
                     or channel.rationale != decision.rationale() or actual[name] != decision.selected):
                 return [f"Inconsistent model selection for {name}"]
     except (KeyError, TypeError, ValueError, OverflowError):

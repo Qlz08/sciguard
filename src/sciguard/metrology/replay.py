@@ -123,10 +123,13 @@ def _validate_replay_input(delivery: Path, result: dict[str, Any]) -> int:
     x = mapping["x_column"]
     source_x = mapping["original_x_column"]
     required = {x, "record_id", *mapping["source_to_target"].values()}
+    derived = {pair["mean_col"] for pair in result.get("hysteresis_diagnostics") or []
+               if pair.get("mean_source") == "derived_mean"
+               and {pair["load_col"], pair["unload_col"]}.issubset(columns or [])}
     if columns != mapping["normalized_columns"] or not required.issubset(columns or []):
         raise ValueError("Clean-room replay: normalized CSV and column mapping differ")
     if (mapping["source_to_target"].get(source_x, source_x) != x or result.get("x_column", x) != x
-            or not set(result.get("y_columns") or []).issubset(columns or [])):
+            or not set(result.get("y_columns") or []).issubset(set(columns or []) | derived)):
         raise ValueError("Clean-room replay: independent column mapping differs from compute result")
     records = mapping["records"]
     ids = {row["record_id"] for row in rows}
@@ -248,7 +251,8 @@ def verify_clean_room_replay(delivery: Path, sandbox: DockerSandbox) -> dict[str
         actual = _replay_values(recomputed)
         if _local_error_summaries(published) != _local_error_summaries(recomputed):
             raise ValueError("Clean-room replay local error summaries differ from recomputation")
-        for key in ("cross_channel_linear_ranking", "clause_deviation"):
+        for key in ("cross_channel_linear_ranking", "clause_deviation", "indirect_formula_results",
+                    "hysteresis_diagnostics", "selection_sha256", "plan_sha256"):
             if published.get(key) != recomputed.get(key):
                 raise ValueError(f"Clean-room replay {key} differs from recomputation")
     if actual != expected:

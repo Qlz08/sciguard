@@ -39,8 +39,30 @@ def runtime_sections(result: dict) -> tuple[ReportSectionFact, ...]:
         details.append(" ".join(f"[{clause}]" for clause in trace))
     for field in ("static_param_results", "repeat_group_results"):
         for item in result.get(field) or []:
-            details.append(f"- {item['name']}: {item.get('value_formatted') or item.get('value_raw')} {item.get('unit', '')}".rstrip())
+            value = item.get("value_formatted") or item.get("mean_formatted") or item.get("value", item.get("mean"))
+            details.append(f"- {plain(item['name'])} = {value} {plain(item.get('unit', ''))}".rstrip())
+    for pair in result.get("hysteresis_diagnostics") or []:
+        if "load_slope" in pair:
+            unit = plain(pair["unit_literal"])
+            slope_unit = unit + "/" + plain(result["x_unit_literal"])
+            delta = pair["successive_difference_slope"]
+            comparison = "N/A" if delta is None else f"{delta:.8g} {slope_unit}"
+            details.extend((
+                f"- {pair['pair_count']} 对读数，最大加减载差 {pair['max_backlash']:.8g} {unit}。",
+                f"- 加载斜率 {pair['load_slope']:.8g} {slope_unit}，卸载斜率 {pair['unload_slope']:.8g} {slope_unit}。",
+                f"- 逐差法斜率 {comparison}。主结果采用成对均值的最小二乘拟合。",
+            ))
     for item in result.get("indirect_formula_results") or []:
+        if item.get("formula_id") == "youngs_modulus_optical_lever_E":
+            details.append("- 采用小角度和弹性范围假设，忽略质量误差，各输入量按独立传播。")
+            if item.get("missing_type_b"):
+                details.append("- 缺少 B 类不确定度的输入为 " + "、".join(item["missing_type_b"]) + "。")
+            for step in item["si_normalization_steps"]:
+                details.append(f"- {step['symbol']} = {step['si_value']:.8g} {step['si_unit']}")
+            for part in item["partial_derivatives"]:
+                weight = part["variance_weight_pct"]
+                share = "N/A" if weight is None else f"{weight:.5g}%"
+                details.append(f"- ∂E/∂{part['symbol']} = {part['sensitivity_c_i']:.8g}，方差占比 {share}。")
         scientific = item.get("scientific_result") or {}
         if scientific.get("formatted_scientific"):
             details.append(scientific["formatted_scientific"])

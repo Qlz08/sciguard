@@ -59,4 +59,10 @@ def test_tiebreak_constrained_to_shortlist_and_authorized_evidence(tmp_path, mod
         plan, probe, validation = task()
         assert validation.valid and plan.channel_plans[0].primary_model == "linear"
         assert probe["selection_decisions"]["reading_mm"]["status"] == "physics_selected"
+        document = {**probe, "plan": plan.model_dump(mode="json"), "plan_sha256": plan.compute_sha256()}
+        result = {"plan_sha256": plan.compute_sha256(), "selection_sha256": plan.selection_sha256,
+                  "channel_results": document["plan"]["channel_plans"]}
+        assert audit_selection(document, result)
+        result["experiment_semantics"] = {"experiment_context": "Hooke's law applies"}
+        assert not audit_selection(document, result)
     llm.chat_json.assert_called_once()

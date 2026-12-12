@@ -8,6 +8,7 @@ and residual/repeat-group Grubbs testing match identically between execution and
 
 from __future__ import annotations
 
+import ast
 import inspect
 import json
 import tokenize
@@ -635,11 +636,16 @@ def prepare_hysteresis_rows(rows, plan):
         diffs = []
         abs_diffs = []
         discs = []
+        observations = []
         for row_idx, r in enumerate(enriched):
             lv = _parse_num_strict(r.get(lcol), lcol, row_idx)
             uv = _parse_num_strict(r.get(ucol), ucol, row_idx)
             if lv is None or uv is None:
+                r[mcol] = ""
                 continue
+            x = _parse_num_strict(r.get(plan["x_column"]), plan["x_column"], row_idx)
+            if x is not None:
+                observations.append((x, lv, uv))
             diffs.append(lv - uv)
             abs_diffs.append(abs(lv - uv))
             computed_m = (lv + uv) / 2.0
@@ -650,16 +656,32 @@ def prepare_hysteresis_rows(rows, plan):
             else:
                 r[mcol] = repr(computed_m)
         max_disc = max(discs) if discs else 0.0
+        slopes = {}
+        if plan.get("template_sha256"):
+            if len(observations) != len(rows):
+                raise ValueError("Incomplete load pair")
+            observations.sort()
+            xs, up, down = zip(*observations)
+            half = len(xs) // 2
+            steps = np.diff(xs)
+            delta = None
+            if len(xs) % 2 == 0 and np.allclose(steps, steps[0], atol=0, rtol=1e-8):
+                means = (np.array(up) + down) / 2
+                delta = float(np.mean(means[half:] - means[:half]) / (xs[half] - xs[0]))
+            slopes = {"load_slope": float(stats.linregress(xs, up).slope),
+                      "unload_slope": float(stats.linregress(xs, down).slope),
+                      "successive_difference_slope": delta}
         diagnostics.append({
+            **slopes,
             "load_col": lcol,
             "unload_col": ucol,
             "mean_col": mcol,
             "mean_source": "existing_verified" if has_existing else "derived_mean",
             "unit_literal": _clean_unit(hp.get("unit_literal", "")),
-            "max_backlash": max(abs_diffs) if abs_diffs else 0.0,
-            "mean_backlash": (sum(diffs) / len(diffs)) if diffs else 0.0,
+            "max_backlash": max(abs_diffs) if abs_diffs else None,
+            "mean_backlash": (sum(diffs) / len(diffs)) if diffs else None,
             "max_mean_discrepancy": max_disc,
-            "verified_ok": (max_disc <= 1e-5),
+            "verified_ok": bool(diffs) and (max_disc <= 1e-5),
             "pair_count": len(diffs),
         })
     return enriched, diagnostics
@@ -2499,6 +2521,9 @@ def evaluate_indirect_formulas_sympy(
                 "conversion_note": conv_note or f"Verified SI unit '{target_si}' (factor={factor:g})",
             })
 
+        missing = [step["symbol"] for step in si_steps if step["raw_u_b"] is None]
+        if plan_cfg.get("template_sha256") and any(not math.isfinite(v) or v <= 0 for v in si_vals.values()):
+            raise ValueError("Expected positive physical inputs and positive scale slope")
         subs_map = {sym_objs[s]: sp.Float(si_vals[s], 30) for s in si_vals}
         target_val = float(expr.subs(subs_map).evalf(25))
 
@@ -2542,8 +2567,20 @@ def evaluate_indirect_formulas_sympy(
             unit=str(fspec.get("target_unit") or "Pa"),
         )
 
+        if missing:
+            for step in si_steps:
+                if step["symbol"] in missing:
+                    step["raw_u_c"] = step["si_u_c"] = None
+            for part in partial_derivatives:
+                if part["symbol"] in missing:
+                    part["u_i_x_si"] = part["u_i_target"] = None
+                part["variance_weight_pct"] = None
+            weight_sum = u_c_target = None
+            sci_fmt = {"formatted_scientific": f"{target_val:.8g} {fspec['target_unit']} (u_c N/A)"}
         results.append({
             "formula_id": str(fspec["formula_id"]),
+            "missing_type_b": missing,
+            "u_c_status": "not_evaluated" if missing else "evaluated",
             "target_symbol": str(fspec["target_symbol"]),
             "target_name": str(fspec["target_name"]),
             "target_unit": str(fspec.get("target_unit") or "Pa"),
@@ -2554,8 +2591,8 @@ def evaluate_indirect_formulas_sympy(
             "variance_weight_sum_pct": weight_sum,
             "target_value_raw": target_val,
             "target_u_c_raw": u_c_target,
-            "relative_uncertainty": u_r_target,
-            "relative_uncertainty_pct": u_r_target * 100.0,
+            "relative_uncertainty": None if missing else u_r_target,
+            "relative_uncertainty_pct": None if missing else u_r_target * 100.0,
             "scientific_result": sci_fmt,
         })
     return results
@@ -3167,7 +3204,7 @@ if PLAN.get("indirect_formulas"):
     result_payload["indirect_formula_results"] = indirect_formula_results
     if identity_map is not None:
         for item in indirect_formula_results:
-            item.update(entity_key="derived:" + item["target_symbol"], u_c_status="evaluated",
+            item.update(entity_key="derived:" + item["target_symbol"],
                         depends_on=["input:" + part["symbol"] for part in item["partial_derivatives"]])
     if indirect_formula_results:
         first_sci = indirect_formula_results[0]["scientific_result"]["formatted_scientific"]
@@ -3299,6 +3336,8 @@ if compute_res.get("clause_deviation") != expected_deviations:
     hard_failures.append("clause_deviation differs from the selected rules and independent diagnostics")
 
 # Hysteresis enforcement: no single-pass fitting & discrepancy <= 1e-5
+if exp_hyst_diags and compute_res.get("hysteresis_diagnostics") != exp_hyst_diags:
+    hard_failures.append("Paired diagnostics differ from independent recomputation")
 for hd in exp_hyst_diags:
     if not hd.get("verified_ok"):
         hard_failures.append(
@@ -3663,12 +3702,16 @@ if PLAN.get("indirect_formulas"):
             av = float(act_ind.get("target_value_raw") or 0.0)
             if abs(av - ev) > max(1e-9, 1e-6 * abs(ev)):
                 hard_failures.append(f"IndirectFormula '{fid}' target_value_raw mismatch: got {av}, expected {ev}")
+            if any(exp_ind.get(k) != act_ind.get(k) for k in exp_ind):
+                hard_failures.append(f"IndirectFormula '{fid}' budget differs from independent recomputation")
+            if exp_ind["target_u_c_raw"] is None:
+                continue
             euc = float(exp_ind["target_u_c_raw"])
             auc = float(act_ind.get("target_u_c_raw") or 0.0)
             if abs(auc - euc) > max(1e-9, 1e-6 * abs(euc)):
                 hard_failures.append(f"IndirectFormula '{fid}' target_u_c_raw mismatch: got {auc}, expected {euc}")
             wsum = float(act_ind.get("variance_weight_sum_pct") or 0.0)
-            if abs(wsum - 100.0) > 1e-3:
+            if abs(wsum - exp_ind["variance_weight_sum_pct"]) > 1e-3:
                 hard_failures.append(f"IndirectFormula '{fid}' variance weights sum {wsum} != 100%")
             exp_sci = exp_ind["scientific_result"]["formatted_scientific"]
             act_sci = (act_ind.get("scientific_result") or {}).get("formatted_scientific")
@@ -3743,7 +3786,7 @@ def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False, versioned: boo
         diagnostics = diagnostics[:diagnostics.index("def curvature_features(")] + diagnostics[diagnostics.index("def residual_sign_pattern("):]
     if not plan.indirect_formulas:
         helpers = helpers[:helpers.index("def format_scientific_with_uncertainty(")] + helpers[helpers.index("def _read_rows_with_delim("):]
-    if audit and not models.intersection({"polynomial_deg2", "polynomial_deg3"}):
+    if (audit or plan.template_sha256) and not models.intersection({"polynomial_deg2", "polynomial_deg3"}):
         start = helpers.index('    if model_name in ("polynomial_deg2", "polynomial_deg3"):')
         end = helpers.index('    if model_name == "exponential_arrhenius":', start)
         helpers = helpers[:start] + helpers[end:]
@@ -3756,7 +3799,7 @@ def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False, versioned: boo
             start = helpers.index(f'    if model_name == "{model}":')
             end = helpers.index(f'    if model_name == "{following}":', start)
             helpers = helpers[:start] + helpers[end:]
-    if audit and "piecewise_spline" not in models:
+    if (audit or plan.template_sha256) and "piecewise_spline" not in models:
         start = helpers.index('    if model_name == "piecewise_spline":')
         end = helpers.index("    # summary_stats", start)
         helpers = helpers[:start] + helpers[end:]
@@ -3772,7 +3815,9 @@ def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False, versioned: boo
                    outlier_clause_deviations, output_units_homogeneous,
                )))
     if plan.indirect_formulas:
-        runtime += _INDIRECT_RUNTIME
+        runtime += _INDIRECT_RUNTIME[_INDIRECT_RUNTIME.index("def evaluate_indirect_formulas_sympy("):] if (
+            plan.template_sha256 and not plan.static_params
+        ) else _INDIRECT_RUNTIME
     elif plan.static_params:
         runtime += _INDIRECT_RUNTIME.split("\ndef evaluate_indirect_formulas_sympy(", 1)[0]
     if plan.dataset_bundle is not None:
@@ -3787,6 +3832,22 @@ def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False, versioned: boo
             helpers.append(comparable_linear_groups)
         runtime += "\nimport hashlib\n" + "\n".join(inspect.getsource(helper) for helper in helpers)
     return runtime
+
+
+def _template_runtime(source: str, plan: AnalysisPlan) -> str:
+    """Drop unreferenced helper definitions in the self-contained bundle script."""
+    tree = ast.parse(source)
+    if len(plan.channel_plans) == 1:
+        tree.body = [n for n in tree.body if not (isinstance(n, ast.If) and ast.unparse(n.test) in {
+            "len(channel_results_full) > 1", "len(expected_channels_full) > 1",
+        })]
+    while True:
+        references = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        kept = [n for n in tree.body if not isinstance(n, ast.FunctionDef) or n.name in references]
+        if len(kept) == len(tree.body):
+            break
+        tree.body = kept
+    return ast.unparse(tree) + "\n"
 
 
 def _portable_source(source: str) -> str:
@@ -3811,6 +3872,7 @@ def build_analysis_plan_compute_script(
     """Build deterministic Docker compute script adhering to AnalysisPlan & CJK multi-subplot layout."""
     portable_plan = plan.model_dump(mode="json")
     if bundle := portable_plan.get("dataset_bundle"):
+        bundle["root_dir"] = "inputs_staged"
         for table in bundle["tables"]:
             table["staged_filename"] = table.get("staged_filename") or table["source_path"].replace("\\\\", "/").split("/")[-1]
             table["source_path"] = table["staged_filename"]
@@ -3826,7 +3888,14 @@ def build_analysis_plan_compute_script(
         .replace("__DYNAMIC_SPEC_STR__", json.dumps(json.dumps(dynamic_spec or {}, ensure_ascii=False)))
         .replace("__OUTLIER_PRESCRIPTIONS__", json.dumps(json.dumps(outlier_prescriptions(rule_bundle or {}))))
     )
-    return _portable_source(_math_runtime_for(plan, versioned=versioned) + body)
+    if plan.template_sha256 and not plan.builtin_fast_path:
+        body = body.replace("rows, PLAN, missing_metadata = prepare_calibration_rows(raw_rows, PLAN, INSTRUMENT_POLICY)",
+                            "rows, missing_metadata = raw_rows, []")
+        body = body[:body.index("if calibration := calibration_summary(")] + body[body.index(
+            "if identity_map is not None:", body.index("if calibration := calibration_summary(")
+        ):]
+    source = _math_runtime_for(plan, versioned=versioned) + body
+    return _template_runtime(source, plan) if plan.template_sha256 else _portable_source(source)
 
 
 def build_analysis_plan_audit_script(
@@ -3874,6 +3943,5 @@ def build_analysis_plan_audit_script(
     verification = "\n".join(inspect.getsource(helper) for helper in (
         outlier_prescriptions, *(() if versioned else legacy_checks),
     ))
-    return _portable_source(
-        inspect.getsource(secrets) + _math_runtime_for(plan, audit=True, versioned=versioned) + verification + "\n" + body,
-    )
+    source = inspect.getsource(secrets) + _math_runtime_for(plan, audit=True, versioned=versioned) + verification + "\n" + body
+    return _template_runtime(source, plan) if plan.template_sha256 else _portable_source(source)
