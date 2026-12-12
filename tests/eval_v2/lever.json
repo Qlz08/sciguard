@@ -1,0 +1,20 @@
+{
+  "experiment": "youngs_modulus_optical_lever",
+  "geometry_mm": {"L": 1000, "D": 1500, "b": 60, "d": 0.5},
+  "g": 9.8,
+  "series": {
+    "mass_kg": [0, 0.5, 1, 1.5, 2, 2.5],
+    "load_mm": [10, 16, 22, 28, 34, 40],
+    "unload_mm": [10, 16, 22, 28, 34, 40]
+  },
+  "expected": {"slope_m_per_kg": 0.012, "E_Pa": 207962458973.41},
+  "variants": [
+    {"id": "zero_shift", "offset_mm": 100, "E_ratio": 1},
+    {"id": "diameter", "diameter_factor": 2, "E_ratio": 0.25},
+    {"id": "hysteresis", "branch_offset_mm": 0.125, "gap_mm": 0.25, "E_ratio": 1},
+    {"id": "si", "length_unit": "m", "E_ratio": 1},
+    {"id": "reorder", "reverse": true, "E_ratio": 1},
+    {"id": "missing_branch", "omit": "unload_mm", "status": "missing_pair"},
+    {"id": "missing_B", "omit": "d_limit", "status": "not_evaluated"}
+  ]
+}
