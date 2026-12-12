@@ -271,6 +271,33 @@ def test_binary_and_non_utf8_locks_preserve_bytes(tmp_path, name, data):
     assert not verify_immutable_hashes({name: portable}, tmp_path, hash_policy_version="2.0").passed
 
 
+def test_validation_has_an_independent_deadline(checkout, monkeypatch):
+    from sciguard.autofix import orchestrator
+
+    def timeout(argv, *, timeout, **kwargs):
+        assert "ruff" in argv and 30 < timeout <= 90
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(orchestrator, "run_command", timeout)
+    executor, watched = _runner(_fix)
+    report = _run(checkout, executor, RunOptions(timeout_sec=20, validation_timeout_sec=90))
+    assert watched[0][2] == 20
+    assert report.status == "ABORTED_TIMEOUT" and report.attempts[0].timeout_stage == "ruff"
+    _removed(checkout, report, watched)
+
+
+def test_diagnostic_selection_scopes_prompt_and_branch(tmp_path):
+    path = _write(tmp_path, "gate.json", json.dumps({"decision": "REJECTED", "results": [
+        {"eval_id": "one", "split": "dev", "passed": False, "detail": "first case"},
+        {"eval_id": "two", "split": "holdout", "passed": False, "detail": "second case"},
+    ]}))
+    selected = read_gatekeeper_report(path, tmp_path, eval_ids=["two"])
+    assert selected.diagnostic and selected.job_id != read_gatekeeper_report(path, tmp_path).job_id
+    assert [(case.split, case.eval_id) for case in selected.failed_evaluations] == [("holdout", "two")]
+    with pytest.raises(ValueError, match="Selection"):
+        read_gatekeeper_report(path, tmp_path, eval_ids=["two"], split_filter="dev")
+
+
 def test_stale_ticket_detected_before_fixer(checkout):
     _, _, ticket = checkout
     payload = json.loads(ticket.read_bytes())

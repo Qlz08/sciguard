@@ -729,14 +729,8 @@ class EvolutionGatekeeper:
             "detail": redact_secret_patterns(detail),
         }
 
-    def evaluate_split(
-        self,
-        version: str,
-        split_name: str,
-        split_path: Path,
-    ) -> EvalSetMetrics:
-        """Run isolated evaluation over dev_set.json or holdout_set.json for one skill version."""
-        validate_task_id(version)
+    @staticmethod
+    def _read_split(split_name: str, split_path: Path) -> list[dict[str, Any]]:
         validate_task_id(split_name)
         items = json.loads(split_path.read_text(encoding="utf-8-sig"))
         if not isinstance(items, list) or not items:
@@ -744,6 +738,40 @@ class EvolutionGatekeeper:
         ids = [validate_task_id(item["eval_id"]).casefold() for item in items]
         if len(ids) != len(set(ids)):
             raise ValueError(f"Evaluation split {split_name!r} has duplicate IDs")
+        return items
+
+    def diagnose(self, version: str, splits: dict[str, Path], eval_ids: list[str]) -> dict[str, Any]:
+        """Evaluate a subset without entering the policy or registry write path."""
+        validate_task_id(version)
+        requested = {validate_task_id(name) for name in eval_ids}
+        selected = {}
+        for split, path in splits.items():
+            items = self._read_split(split, path)
+            subset = [item for item in items if not requested or item["eval_id"] in requested]
+            if subset:
+                selected[split] = subset
+        ids = [item["eval_id"] for subset in selected.values() for item in subset]
+        if not ids or requested - set(ids):
+            raise ValueError("Unknown eval ID in the selected splits")
+        if requested and len(ids) != len(requested):
+            raise ValueError("Ambiguous eval ID across splits, specify --split")
+        results = []
+        for split, items in selected.items():
+            metrics = self._evaluate_items(version, split, items)
+            results.extend({**item, "split": split} for item in metrics.item_results)
+        passed = all(item["passed"] and item["security_passed"] for item in results)
+        return {
+            "candidate_version": version, "evaluation_scope": "diagnostic", "promotion_eligible": False,
+            "selected_eval_ids": ids, "item_results": results,
+            "decision": "DIAGNOSTIC_PASSED" if passed else "DIAGNOSTIC_FAILED",
+        }
+
+    def evaluate_split(self, version: str, split_name: str, split_path: Path) -> EvalSetMetrics:
+        """Evaluate the complete configured split for a promotion decision."""
+        validate_task_id(version)
+        return self._evaluate_items(version, split_name, self._read_split(split_name, split_path))
+
+    def _evaluate_items(self, version: str, split_name: str, items: list[dict[str, Any]]) -> EvalSetMetrics:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         eval_out_dir = Path(tempfile.mkdtemp(prefix=f"eval_{version}_{split_name}_", dir=self.evolver_out_dir))
         eval_log_dir = self.logs_dir / eval_out_dir.name

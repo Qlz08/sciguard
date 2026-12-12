@@ -42,6 +42,7 @@ class AutofixJobSpec:
     hash_policy_version: HashPolicyVersion = "1.0"
     require_clean_room_replay: bool = False
     holdout_blind_mutations: tuple[str, ...] = ()
+    diagnostic: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,9 +54,10 @@ class RunOptions:
     pytest_args: tuple[str, ...] = ()
     check_replay: bool = False
     artifact_dir: Path | None = None
+    validation_timeout_sec: int = 900
 
     def __post_init__(self) -> None:
-        if self.max_attempts not in {1, 2} or self.timeout_sec < 1:
+        if self.max_attempts not in {1, 2} or min(self.timeout_sec, self.validation_timeout_sec) < 1:
             raise ValueError("Expected one or two attempts and a positive timeout")
         if not isfinite(self.max_cost_usd) or self.max_cost_usd < 0:
             raise ValueError("Expected a finite, nonnegative cost limit")
@@ -76,6 +78,9 @@ class FixerResult:
 @dataclass
 class AttemptReport:
     attempt: int
+    timeout_stage: str | None = None
+    fixer_duration_sec: float = 0.0
+    validation_duration_sec: float = 0.0
     status: str = "NOT_STARTED"
     feedback: str = ""
     duration_sec: float = 0.0
@@ -89,6 +94,9 @@ class AttemptReport:
 @dataclass
 class AutofixReport:
     job_id: str
+    evaluation_scope: str = "full"
+    selected_cases: list[dict[str, str]] = field(default_factory=list)
+    promotion_eligible: bool = False
     status: str = "FAILED_MAX_ATTEMPTS"
     branch_name: str | None = None
     base_commit: str | None = None

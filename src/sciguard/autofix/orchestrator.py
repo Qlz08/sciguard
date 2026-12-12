@@ -34,7 +34,8 @@ def preview(repo: Path, spec: AutofixJobSpec, options: RunOptions) -> dict:
         "lock_verification": asdict(verification),
         "limits": {"max_attempts": min(spec.max_attempts, options.max_attempts), "timeout_sec": options.timeout_sec,
                    "max_cost_usd": options.max_cost_usd},
-        "verification": {"pytest_args": options.pytest_args, "check_replay": options.check_replay,
+        "verification": {"validation_timeout_sec": options.validation_timeout_sec,
+                         "pytest_args": options.pytest_args, "check_replay": options.check_replay,
                          "artifact_dir": str(options.artifact_dir) if options.artifact_dir else None},
         "prompt": build_prompt(spec, options, 1),
     }
@@ -77,17 +78,26 @@ def _attempt(
     delivery: Path | None, skeleton: Path | None, replay, report: AutofixReport,
 ) -> dict:
     started = time.monotonic()
-    deadline = started + options.timeout_sec
+    validation_start = None
+    stage = "fixer"
 
     def remaining() -> float:
-        seconds = deadline - time.monotonic()
+        seconds = options.validation_timeout_sec - (time.monotonic() - validation_start)
         if seconds <= 0:
-            raise subprocess.TimeoutExpired("autofix attempt", options.timeout_sec)
+            raise subprocess.TimeoutExpired(stage, options.validation_timeout_sec)
         return seconds
 
     def check(*args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        return run_command([sys.executable, "-P", "-m", *args], cwd=tree.path, timeout=remaining(),
-                           env=env | (extra_env or {}))
+        nonlocal stage
+        stage = args[0]
+        completed = run_command([sys.executable, "-P", "-m", *args], cwd=tree.path, timeout=remaining(),
+                                env=env | (extra_env or {}))
+        remaining()
+        if completed.returncode and ("No module named " + stage in completed.stderr
+                                     or "SandboxUnavailableError:" in completed.stdout
+                                     or stage == "pytest" and completed.returncode in {3, 4, 5}):
+            raise RuntimeError(safe_excerpt(completed.stderr or completed.stdout))
+        return completed
 
     try:
         result = runner.run(build_prompt(spec, options, attempt.attempt, feedback),
@@ -99,6 +109,10 @@ def _attempt(
         if result.tokens is not None:
             report.total_tokens = (report.total_tokens or 0) + result.tokens
 
+        validation_start = time.monotonic()
+        if max(result.duration_sec, validation_start - started) >= options.timeout_sec:
+            raise subprocess.TimeoutExpired("fixer", options.timeout_sec)
+        stage = "anticheat"
         immutable = verify_immutable_hashes(locks, tree.path)
         if not immutable.passed:
             _violations(attempt, immutable, hard=True)
@@ -110,11 +124,10 @@ def _attempt(
         if report.estimated_cost_usd is not None and report.estimated_cost_usd > options.max_cost_usd:
             attempt.status, attempt.feedback = "ABORTED_BUDGET", "Reported fixer cost exceeded the job limit"
             return {}
-        if result.duration_sec >= options.timeout_sec:
-            raise subprocess.TimeoutExpired("fixer", options.timeout_sec)
         remaining()
 
         patch_report = evaluate_patch_anticheat(patch, asdict(spec.ast_anticheat_policy))
+        remaining()
         if not any(old != new for old, new in patch.values()):
             patch_report = AntiCheatReport(False, [Violation("EMPTY_PATCH", "", "No source changes")])
         attempt.anticheat_report = patch_report
@@ -151,13 +164,19 @@ def _attempt(
 
         attempt.replay_status = "SKIPPED_NO_ARTIFACT" if spec.require_clean_room_replay else "SKIPPED"
         if delivery and (spec.require_clean_room_replay or options.check_replay):
+            stage = "replay"
             try:
                 replay(delivery, cwd=tree.path, env=env, timeout=remaining())
-            except (OSError, TypeError, ValueError, RuntimeError) as exc:
+            except TimeoutError:
+                raise
+            except (TypeError, ValueError) as exc:
+                if "SandboxUnavailableError:" in str(exc):
+                    raise RuntimeError(str(exc)) from exc
                 attempt.status, attempt.replay_status = "REPLAY_FAILED", "FAILED"
                 attempt.feedback = safe_excerpt(exc)
                 return {}
             attempt.replay_status = "PASSED"
+        stage = "final_integrity"
         remaining()
         immutable = verify_immutable_hashes(locks, tree.path)
         current, violations = tree.patch(spec.ast_anticheat_policy.protected_paths, after_checks=True)
@@ -167,13 +186,22 @@ def _attempt(
                 issues.append(Violation("PATCH_DRIFT", "", "Candidate changed during verification"))
             _violations(attempt, AntiCheatReport(False, issues), hard=True)
             return {}
+        remaining()
         attempt.status = "PASSED"
         return patch
     except (subprocess.TimeoutExpired, TimeoutError):
-        attempt.status, attempt.feedback = "ABORTED_TIMEOUT", "Attempt timed out"
+        attempt.timeout_stage = stage
+        attempt.status, attempt.feedback = "ABORTED_TIMEOUT", f"{stage} timed out"
         return {}
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        attempt.status, attempt.feedback = "FAILED_INFRASTRUCTURE", safe_excerpt(exc)
+        raise
     finally:
-        attempt.duration_sec = round(time.monotonic() - started, 3)
+        end = time.monotonic()
+        attempt.duration_sec = round(end - started, 3)
+        attempt.fixer_duration_sec = round((validation_start if validation_start is not None else end) - started, 3)
+        if validation_start is not None:
+            attempt.validation_duration_sec = round(end - validation_start, 3)
 
 
 def run_autofix(
@@ -182,6 +210,9 @@ def run_autofix(
 ) -> AutofixReport:
     repo = unlinked_path(repo)
     report = AutofixReport(spec.job_id)
+    if spec.diagnostic or options.pytest_args:
+        report.evaluation_scope = "diagnostic"
+    report.selected_cases = [{"split": item.split, "eval_id": item.eval_id} for item in spec.failed_evaluations]
     started = time.monotonic()
     scope = uuid4().hex
     try:
@@ -257,8 +288,12 @@ def write_report(report: AutofixReport, directory: Path) -> str:
     ]
     if report.error:
         summary.extend(("", report.error))
+    if report.evaluation_scope == "diagnostic":
+        summary.extend(("", "Diagnostic scope · ineligible for promotion"))
     if report.attempts:
-        summary.extend(("", *[f"- Attempt {step.attempt} · {step.status}" for step in report.attempts]))
+        summary.extend(("", *[f"- Attempt {step.attempt} · {step.status} · {step.timeout_stage or 'fixer / validation'} "
+                               f"· {step.fixer_duration_sec}s / {step.validation_duration_sec}s"
+                               for step in report.attempts]))
     if report.status == READY:
         summary.extend((
             "", f"Fix commit `{report.fix_commit}`", "", "```sh",

@@ -47,6 +47,8 @@ def add_evolve_arguments(parser: argparse.ArgumentParser) -> None:
     gate.add_argument("--dev-set", type=Path, default=EVAL_DIR / "dev_set.json")
     gate.add_argument("--holdout-set", type=Path, default=EVAL_DIR / "holdout_set.json")
     gate.add_argument("--freeze-only", action="store_true", help="Freeze policy thresholds without evaluating")
+    gate.add_argument("--eval-id", action="append", default=[], help="Run only selected IDs as diagnostics")
+    gate.add_argument("--split", choices=("dev", "holdout"), help="Run a single split as diagnostics")
 
     monitor = actions.add_parser("monitor", help="Evaluate version-scoped logs and roll back on degradation")
     monitor.add_argument("--target-version", required=True)
@@ -122,6 +124,19 @@ def _frozen_policy() -> tuple[PromotionPolicyConfig, Path, str]:
 
 
 def _gate(args: argparse.Namespace) -> int:
+    if args.eval_id or args.split:
+        if args.freeze_only or not args.candidate_version:
+            raise ValueError("Diagnostics require --candidate-version and cannot freeze policy")
+        candidate = validate_task_id(args.candidate_version)
+        if not resolve_safe_task_child(SKILLS_DIR, candidate, kind="skill version").is_dir():
+            raise ValueError(f"Skill version {candidate!r} does not exist")
+        gate = EvolutionGatekeeper(skills_dir=SKILLS_DIR, logs_dir=LOGS_DIR, outputs_dir=OUTPUTS_DIR)
+        splits = {"dev": args.dev_set, "holdout": args.holdout_set}
+        if args.split:
+            splits = {args.split: splits[args.split]}
+        diagnostic = gate.diagnose(candidate, splits, args.eval_id)
+        print(json.dumps(diagnostic, indent=2))
+        return 0 if diagnostic["decision"] == "DIAGNOSTIC_PASSED" else 1
     if not args.freeze_only:
         if not args.candidate_version:
             raise ValueError("--candidate-version is required when evaluating a candidate")

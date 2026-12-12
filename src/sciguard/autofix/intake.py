@@ -81,7 +81,9 @@ def _log_excerpt(value: object, report_dir: Path, repo: Path) -> str:
     return ""
 
 
-def read_gatekeeper_report(path: Path, repo: Path) -> AutofixJobSpec | None:
+def read_gatekeeper_report(
+    path: Path, repo: Path, *, eval_ids: tuple[str, ...] | list[str] = (), split_filter: str | None = None,
+) -> AutofixJobSpec | None:
     path = unlinked_path(path)
     raw = _read_json(path)
     report = json.loads(raw)
@@ -118,6 +120,16 @@ def read_gatekeeper_report(path: Path, repo: Path) -> AutofixJobSpec | None:
                 safe_excerpt(item.get("reason") or item.get("detail") or item.get("error") or "Case failed", 800),
                 _log_excerpt(item.get("log_path") or item.get("audit_log_path"), path.parent, repo),
             ))
+    diagnostic = bool(eval_ids or split_filter or report.get("evaluation_scope") == "diagnostic")
+    if eval_ids or split_filter:
+        selected = {validate_task_id(name) for name in eval_ids}
+        failures = [item for item in failures if (not split_filter or item.split == split_filter)
+                    and (not selected or item.eval_id in selected)]
+        if not failures or selected - {item.eval_id for item in failures}:
+            raise ValueError("Selection must match failed cases in the requested split")
+        if selected and len(failures) != len(selected):
+            raise ValueError("Ambiguous eval ID across splits, specify --split")
+        raw += b"\x00" + json.dumps([(item.split, item.eval_id) for item in failures]).encode()
     if not failures and verdict != "REJECTED":
         cases = [item for _, items in groups for item in items]
         if verdict in {"PASSED", "ACCEPTED", "PROMOTED"} or (cases and all(
@@ -126,13 +138,14 @@ def read_gatekeeper_report(path: Path, repo: Path) -> AutofixJobSpec | None:
         )):
             return None
         raise ValueError("Gatekeeper report has no verdict or evaluated cases")
-    reasons = report.get("reasons", [])
+    reasons = [] if diagnostic else report.get("reasons", [])
     if not isinstance(reasons, list):
         raise TypeError("Expected a list of gatekeeper reasons")
     return AutofixJobSpec(
         job_id=f"gatekeeper-{hashlib.sha256(raw).hexdigest()[:12]}", source="gatekeeper_report",
         risk_tier="tier2", merge_policy="human_approval_required", max_attempts=2,
         ast_anticheat_policy=PatchPolicy(PROTECTED_PATHS), failed_evaluations=tuple(failures),
+        diagnostic=diagnostic,
         reasons=tuple(safe_excerpt(reason, 800) for reason in reasons),
     )
 

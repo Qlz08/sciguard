@@ -22,7 +22,12 @@ def add_autofix_arguments(parser: argparse.ArgumentParser) -> None:
     inputs.add_argument("--gatekeeper-report", type=Path, help="Gatekeeper evaluation report JSON")
     parser.add_argument("--output-dir", type=Path, help="Directory for the JSON report and Markdown summary")
     parser.add_argument("--max-attempts", type=int, choices=(1, 2), default=2, help="Repair attempts (default: 2)")
-    parser.add_argument("--timeout-sec", type=int, default=300, help="Time limit per attempt in seconds (default: 300)")
+    parser.add_argument("--timeout-sec", "--codex-timeout-sec", type=int, default=300,
+                        help="Fixer time limit per attempt in seconds (default: 300)")
+    parser.add_argument("--validation-timeout-sec", "--gate-timeout-sec", type=int, default=900,
+                        help="Separate time limit for verification per attempt (default: 900)")
+    parser.add_argument("--eval-id", action="append", default=[], help="Select a failed case, repeat for a subset")
+    parser.add_argument("--split", choices=["dev", "holdout"], help="Restrict failed cases to one split")
     parser.add_argument("--max-cost-usd", type=float, default=0.50, help="Reported cost limit in USD (default: 0.50)")
     parser.add_argument("--check-replay", action="store_true", help="Verify the supplied artifact directory in Docker")
     parser.add_argument("--artifact-dir", type=Path, help="Public delivery artifacts for verification")
@@ -43,8 +48,13 @@ def run_autofix_cli(args: argparse.Namespace, *, repo: Path | None = None, runne
             keep_worktree=args.keep_worktree, pytest_args=tuple(arg for group in args.pytest_args
                                                               for arg in shlex.split(group)),
             check_replay=args.check_replay, artifact_dir=args.artifact_dir,
+            validation_timeout_sec=args.validation_timeout_sec,
         )
-        spec = read_defect_ticket(args.ticket) if args.ticket else read_gatekeeper_report(args.gatekeeper_report, root)
+        if args.ticket and (args.eval_id or args.split):
+            raise ValueError("Case selection requires --gatekeeper-report")
+        spec = read_defect_ticket(args.ticket) if args.ticket else read_gatekeeper_report(
+            args.gatekeeper_report, root, eval_ids=args.eval_id, split_filter=args.split,
+        )
         if spec is None:
             print("NO_ACTION_NEEDED")
             return 0

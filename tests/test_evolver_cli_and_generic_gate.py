@@ -417,6 +417,29 @@ def test_propose_dry_run_and_planner_pack(evolve_paths, capsys) -> None:
     assert not (skills / "v1.2-bad").exists()
 
 
+def test_diagnostic_evaluation_never_enters_promotion(evolve_paths, monkeypatch, capsys):
+    skills, logs, outputs = evolve_paths
+    dev = skills.parent / "dev.json"
+    dev.write_text('[{"eval_id":"a"},{"eval_id":"b"}]', encoding="utf-8")
+    gate = EvolutionGatekeeper(settings=Settings(), skills_dir=skills, logs_dir=logs, outputs_dir=outputs,
+                               engine_factory=Mock())
+    evaluate = Mock(return_value={"eval_id": "b", "passed": True, "security_passed": True,
+                                  "latency_sec": 0, "tokens": 0, "cost_usd": 0})
+    monkeypatch.setattr(gate, "_eval_single_item", evaluate)
+    monkeypatch.setattr(evolve, "EvolutionGatekeeper", lambda **kwargs: gate)
+    monkeypatch.setattr(evolve, "load_env", Mock())
+    args = ["evolve", "gate", "--candidate-version", "v1.0", "--dev-set", str(dev), "--split", "dev", "--eval-id"]
+    assert main([*args, "b"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["decision"] == "DIAGNOSTIC_PASSED" and result["promotion_eligible"] is False
+    assert result["item_results"][0]["split"] == "dev"
+    assert evaluate.call_args.args[1] == {"eval_id": "b"}
+    assert main([*args, "unknown"]) == 1
+    evaluate.assert_called_once()
+    assert not (skills / "version_registry.json").exists()
+    assert not (outputs / "evolver" / "frozen_promotion_policy.json").exists()
+
+
 def test_freeze_only_and_gate_against_baseline(evolve_paths, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     skills, _, outputs = evolve_paths
     assert main(["evolve", "gate", "--freeze-only"]) == 0
