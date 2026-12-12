@@ -349,6 +349,8 @@ def _check_runtime_identities(result: dict, mapping: dict, violations: list[Cont
                             else source_key, "input:length_L"]
                 if result.get("experiment_type") == "damped_pendulum_g":
                     expected.append("fit:gamma")
+                if result.get("experiment_type") == "liquid_expansion":
+                    expected = [source_key, "input:beta_glass"]
             else:
                 expected = ["input:" + item["symbol"] for item in derived.get("partial_derivatives") or []]
             check(entity, f"{field}[{index}].depends_on", expected, dependencies)

@@ -285,6 +285,11 @@ def _build_default_registry() -> ExperimentRegistry:
         description="小角度线性黏滞阻尼模型，使用拟合协方差和已确认的摆长。",
         required_columns=set(), allows_dynamic_columns=True, default_instrument_policy="data_only_no_ledger",
     ))
+    reg.register(ExperimentProfile(
+        experiment_type="liquid_expansion", display_name="液体体膨胀系数",
+        description="按温区拟合表观相对体积变化并加回容器体膨胀系数。",
+        required_columns=set(), allows_dynamic_columns=True, default_instrument_policy="data_only_no_ledger",
+    ))
     return reg
 
 

@@ -66,11 +66,14 @@ class ExperimentTemplate(Contract):
 
 
 OPERATOR_SIGNATURES = {
+    "apparent_volume": ("linear", "K", "1", False, {"beta_glass": "1/K"}, "beta", "1/K"),
     "viscous_pendulum": ("damped_sinusoid", "s", "rad", False, {"L": "m"}, "g", "m/s^2"),
     "real_conjugates": ("thin_lens", "m", "m", False, {}, "f", "m"),
     "optical_lever_tension": ("linear", "kg", "m", True, dict.fromkeys(("L", "D", "b", "d"), "m"), "E", "Pa"),
 }
-TEMPLATES = {key: key + ".json" for key in ("youngs_modulus_optical_lever", "thin_lens", "damped_pendulum_g")}
+TEMPLATES = {key: key + ".json" for key in (
+    "youngs_modulus_optical_lever", "thin_lens", "damped_pendulum_g", "liquid_expansion",
+)}
 
 
 def load_template(experiment_type: str) -> ExperimentTemplate | None:

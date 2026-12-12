@@ -257,7 +257,7 @@ def verify_clean_room_replay(delivery: Path, sandbox: DockerSandbox) -> dict[str
         if _local_error_summaries(published) != _local_error_summaries(recomputed):
             raise ValueError("Clean-room replay local error summaries differ from recomputation")
         for key in ("cross_channel_linear_ranking", "clause_deviation", "indirect_formula_results",
-                    "hysteresis_diagnostics", "selection_sha256", "plan_sha256"):
+                    "hysteresis_diagnostics", "selection_sha256", "plan_sha256", "indirect_results"):
             if published.get(key) != recomputed.get(key):
                 raise ValueError(f"Clean-room replay {key} differs from recomputation")
     if actual != expected:

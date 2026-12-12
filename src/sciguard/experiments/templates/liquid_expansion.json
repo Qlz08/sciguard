@@ -1,0 +1,10 @@
+{
+  "version": "1.0",
+  "experiment_type": "liquid_expansion",
+  "operator": "apparent_volume",
+  "model": "linear",
+  "series": {"input_unit": "K", "response_unit": "1", "paired": false},
+  "parameters": [{"symbol": "beta_glass", "si_unit": "1/K"}],
+  "output": {"symbol": "beta", "si_unit": "1/K"},
+  "assumptions": ["small_fractional_change", "isothermal_equilibrium", "shared_volumetric_glass_correction"]
+}

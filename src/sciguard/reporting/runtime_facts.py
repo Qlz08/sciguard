@@ -69,6 +69,13 @@ def runtime_sections(result: dict) -> tuple[ReportSectionFact, ...]:
         for constant in item.get("constants_disclosed") or []:
             details.append(f"- Constant {constant['symbol']} = {constant.get('value')} {constant.get('unit', '')}".rstrip())
     rows = result.get("channel_results") or []
+    if result.get("experiment_type") == "liquid_expansion":
+        details.append("- 按已分列温区拟合表观相对体积变化，假定热平衡且温区内可用一阶近似。")
+        details.append("- 各温区共享容器体膨胀修正，修正的不确定度不能按温区数量缩小。")
+        for item in result.get("indirect_results", []):
+            low, high = item["temperature_range_K"]
+            details.append(f"- {plain(item['symbol'])}（{low:g}–{high:g} K）= 表观斜率 "
+                           f"{item['apparent_coefficient']:.8g} 1/K + 容器修正 {item['glass_correction']:.8g} 1/K。")
     if result.get("experiment_type") == "damped_pendulum_g":
         details.append("- 小角度和线性黏滞阻尼假设下，g = L(ω² + γ²)，其中 ω 为阻尼角频率。")
         for item in result.get("indirect_results", []):

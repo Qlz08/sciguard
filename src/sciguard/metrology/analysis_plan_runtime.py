@@ -3221,7 +3221,7 @@ if derived := channel_alphas(channel_results):
     result_payload["derived_alpha"] = derived
 if PLAN.get("static_params"):
     result_payload["static_params"] = PLAN["static_params"]
-    result_payload["indirect_results"] = evaluate_explicit_pendulum_length(PLAN, channel_results_full, identity_map)
+    result_payload["indirect_results"] = evaluate_static_inputs(PLAN, channel_results_full, identity_map)
 if bundle_cfg is not None:
     result_payload["bundle_id"] = bundle_cfg.get("bundle_id")
     result_payload["bundle_sha256"] = bundle_cfg.get("bundle_sha256")
@@ -3600,9 +3600,9 @@ expected_indirect = []
 if PLAN.get("static_params"):
     if compute_res.get("static_params") != PLAN["static_params"]:
         hard_failures.append("Explicit static parameters differ from the verified plan")
-    expected_indirect = evaluate_explicit_pendulum_length(PLAN, expected_channels_full, identity_map)
+    expected_indirect = evaluate_static_inputs(PLAN, expected_channels_full, identity_map)
     if compute_res.get("indirect_results") != expected_indirect:
-        hard_failures.append("Explicit pendulum indirect_results differ from independent SymPy recomputation")
+        hard_failures.append("Explicit indirect_results differ from independent recomputation")
 
 for key, expected in exp_summary.items():
     if key not in compute_res or compute_res[key] != expected:
@@ -3816,6 +3816,29 @@ print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": chec
 """
 
 
+def evaluate_expansion(plan, channel_results, identity_map, scale_value, combine, formatter):
+    container = plan["static_params"]["beta_glass"]
+    correction, scale, _ = scale_value(container["value"], container["unit"], "1/K")
+    ub = container["u_b"] * scale if container.get("u_b") is not None else None
+    results = []
+    for channel in channel_results:
+        fit = channel["primary_fit"]
+        symbol = "beta_" + channel["channel_name"].split(" ")[0].removeprefix("fraction_")
+        value = fit["slope"] + correction
+        ua = fit["slope_stderr"]
+        combined = combine(ua, ub, formatter, value)
+        results.append({
+            "channel_name": channel["channel_name"], "symbol": symbol, "unit": "1/K",
+            "formula": "beta_apparent + beta_glass", "value_raw": value, "u_a": ua, "u_b": ub,
+            "u_b_status": "evaluated" if ub is not None else "not_evaluated", **combined,
+            "apparent_coefficient": fit["slope"], "temperature_range_K": channel["fit_x_range"],
+            "glass_correction": correction, "shared_variance": ub**2 if ub is not None else None,
+            **({"entity_key": "derived:" + symbol, "channel_entity_key": channel["entity_key"],
+                "depends_on": [channel["entity_key"], "input:beta_glass"]} if identity_map is not None else {}),
+        })
+    return results
+
+
 def fit_coordinate_model(rows, labels, formatter):
     readings = conjugates(rows, verify=True)
     estimate = fit_thin_lens(readings)
@@ -3885,6 +3908,13 @@ def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False, versioned: boo
         runtime += _INDIRECT_RUNTIME[_INDIRECT_RUNTIME.index("def evaluate_indirect_formulas_sympy("):] if (
             plan.template_sha256 and not plan.static_params
         ) else _INDIRECT_RUNTIME
+    elif plan.experiment_type == "liquid_expansion":
+        runtime += "\n" + inspect.getsource(evaluate_expansion)
+        runtime += """
+def evaluate_static_inputs(plan, channels, mapping):
+    return evaluate_expansion(plan, channels, mapping, convert_unit_scale, combined_uncertainty_fields,
+                              format_value_with_uncertainty)
+"""
     elif plan.static_params:
         parameters = _INDIRECT_RUNTIME.split("\ndef evaluate_indirect_formulas_sympy(", 1)[0]
         if plan.experiment_type != "damped_pendulum_g":
@@ -3892,6 +3922,8 @@ def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False, versioned: boo
             parameters = parameters[:parameters.index("    if corrected:")] + parameters[parameters.index("    g = float("):]
             parameters = parameters[:parameters.index("    if corrected:")] + parameters[parameters.index("    u_b_g = "):]
         runtime += parameters
+    if plan.static_params and plan.experiment_type != "liquid_expansion":
+        runtime += "\nevaluate_static_inputs = evaluate_explicit_pendulum_length\n"
     if plan.dataset_bundle is not None:
         runtime += _BUNDLE_RUNTIME
     if "multi_peak_spectrum" in models:

@@ -1,6 +1,8 @@
 """Bindings for trusted, versioned measurement operators."""
 from __future__ import annotations
 
+import re
+
 from ..kernel.schemas import FormulaVariableBinding, IndirectFormulaSpec, PhysicalConstantSpec
 from ..metrology.metrology import convert_unit_scale
 
@@ -70,7 +72,19 @@ def viscous_pendulum(template, probe, bundle, units):
         raise ValueError("Insufficient evidence for damped oscillation")
 
 
+def apparent_volume(template, probe, bundle, units):
+    if bundle or probe["has_repeat_groups"] or probe["x_unit_literal"] != "K" or probe["hysteresis_pairs"]:
+        raise ValueError("Expected a single temperature table with distinct temperatures in K")
+    for channel in probe["channels"]:
+        if not re.fullmatch(r"fraction_[a-zA-Z0-9]+ \(1\)", channel["channel_name"]):
+            raise ValueError("Expected dimensionless fractional volume changes named fraction_<segment> (1)")
+        if channel["valid_n"] < 3 or channel.get("is_unimodal_peak_candidate"):
+            raise ValueError("Each temperature segment requires at least three points in a linear regime")
+        template.bind_units(probe["x_unit_literal"], channel["y_unit_literal"], units)
+
+
 OPERATORS = {
+    "apparent_volume": apparent_volume,
     "optical_lever_tension": optical_lever_tension,
     "real_conjugates": real_conjugates,
     "viscous_pendulum": viscous_pendulum,
