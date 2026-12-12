@@ -449,12 +449,15 @@ def test_freeze_only_and_gate_against_baseline(evolve_paths, monkeypatch: pytest
     assert json.loads((skills / "active_version.json").read_text(encoding="utf-8"))["active_version"] == "v1.1-auto"
 
 
-@pytest.mark.parametrize(("version", "actual", "verdict"), [
-    ("v1.0", "COMPLETED", "INSUFFICIENT_EVIDENCE"),
-    ("v1.1-auto", "COMPLETED", "HEALTHY"),
-    ("v1.1-auto", "FAILED", "ROLLBACK_TRIGGERED"),
+@pytest.mark.parametrize(("version", "actual", "count", "verdict"), [
+    ("v1.0", "COMPLETED", 5, "INSUFFICIENT_EVIDENCE"),
+    ("v1.1-auto", "COMPLETED", 1, "INSUFFICIENT_EVIDENCE"),
+    ("v1.1-auto", "FAILED", 1, "INSUFFICIENT_EVIDENCE"),
+    ("v1.1-auto", "FAILED", 4, "INSUFFICIENT_EVIDENCE"),
+    ("v1.1-auto", "COMPLETED", 5, "HEALTHY"),
+    ("v1.1-auto", "FAILED", 5, "ROLLBACK_TRIGGERED"),
 ])
-def test_monitor_dry_run(evolve_paths, capsys, version: str, actual: str, verdict: str) -> None:
+def test_monitor_dry_run(evolve_paths, capsys, version: str, actual: str, count: int, verdict: str) -> None:
     skills, logs, outputs = evolve_paths
     active = skills / "active_version.json"
     registry = skills / "version_registry.json"
@@ -462,12 +465,14 @@ def test_monitor_dry_run(evolve_paths, capsys, version: str, actual: str, verdic
     registry.write_text('{"previous_stable_version":"v1.0"}', encoding="utf-8")
     before = active.read_bytes(), registry.read_bytes()
     logs.mkdir()
-    _write_synthetic_task_log(
-        logs / "task_observed.jsonl", task_id="observed", skill_version=version,
-        expected_outcome="COMPLETED", actual_outcome=actual,
-    )
+    for index in range(count):
+        _write_synthetic_task_log(
+            logs / f"task_observed_{index}.jsonl", task_id=f"observed-{index}", skill_version=version,
+            expected_outcome="COMPLETED", actual_outcome=actual,
+        )
     assert main(["evolve", "monitor", "--target-version", "v1.1-auto", "--log-dir", str(logs), "--dry-run"]) == 0
-    assert json.loads(capsys.readouterr().out)["status"] == verdict
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == verdict and result["min_business_samples"] == 5
     assert (active.read_bytes(), registry.read_bytes()) == before
     assert not (logs / "evolver_audit.jsonl").exists()
     assert not outputs.exists()

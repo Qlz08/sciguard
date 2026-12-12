@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..kernel.config import LOGS_DIR, OUTPUTS_DIR, SKILLS_DIR, resolve_safe_task_child, validate_task_id
+from ..reporting.audit import audit_typed_report, uses_typed_contract
+from ..reporting.extractor import REPORT, RESULT
+from ..reporting.schemas import REPORT_IR
+from ..review.io import read_public_file
 
 
 class ObservationSample(BaseModel):
@@ -34,11 +38,13 @@ class ObservationThresholds(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # At the default 20% limit, one failure in a full window does not exceed the limit.
+    min_business_samples: int = Field(default=5, ge=1)
     max_error_rate: float = 0.20
     max_reject_rate: float = 0.30
     max_avg_latency_sec: float = 40.0
     max_avg_cost_usd: float = 0.05
-    max_security_violations: int = 0
+    max_security_violations: Literal[0] = 0
 
 
 class MonitorVerdict(BaseModel):
@@ -55,14 +61,15 @@ class MonitorVerdict(BaseModel):
     version_task_count: int = 0
     excluded_governance_blocks: int = 0
     effective_business_samples: int = 0
+    min_business_samples: int | None = None  # Older verdicts did not record a minimum.
     matched_task_ids: list[str] = Field(default_factory=list)
     error_rate: float | None = None
     reject_rate: float | None = None
     avg_latency_sec: float | None = None
     avg_cost_usd: float | None = None
     security_violations: int = 0
-    status: str  # "HEALTHY" | "ROLLBACK" | "INSUFFICIENT_EVIDENCE"
-    action: str  # mirrors status ("HEALTHY" | "ROLLBACK" | "INSUFFICIENT_EVIDENCE")
+    status: str
+    action: str  # mirrors status
     verdict_explanation: str = ""
     rolled_back_to: str | None = None
     trigger_reasons: list[str] = Field(default_factory=list)
@@ -104,29 +111,22 @@ class EvolutionMonitor:
         *,
         dry_run: bool = False,
     ) -> MonitorVerdict:
-        """Filter strictly by target_version & exclude expected governance blocks; guard zero denominator."""
+        """Apply security checks to all matching logs and SLA checks to sufficient business samples."""
         th = thresholds or ObservationThresholds()
         active_cfg = json.loads(self.active_path.read_text(encoding="utf-8")) if self.active_path.exists() else {}
         active_ver = str(active_cfg.get("active_version", "v1.0"))
         monitored_ver = validate_task_id(str(target_version or active_ver).strip())
 
         total_input = len(samples)
-        # Step 1: Filter strictly by skill_version == target_version (unversioned or mismatched -> mismatch count)
+        # Unversioned logs count as mismatches.
         version_matched = [
             s for s in samples if str(s.skill_version or "").strip() == monitored_ver
         ]
         version_matched_count = len(version_matched)
         version_mismatch_count = total_input - version_matched_count
 
-        # Step 2: Exclude governance stress tests (expected_outcome == BLOCKED/CLARIFYING) within matched logs
-        excluded_gov = [
-            s
-            for s in version_matched
-            if (
-                s.classification in {"governance_expected_block", "boundary_expected_clarify"}
-                or (str(s.expected_outcome).upper() == "BLOCKED" and str(s.actual_outcome).upper() == "BLOCKED")
-            )
-        ]
+        # Governance exclusions affect only business metrics, never security incidents.
+        sec_viols = sum(s.security_violation for s in version_matched)
         biz_samples = [
             s
             for s in version_matched
@@ -135,88 +135,57 @@ class EvolutionMonitor:
                 or (str(s.expected_outcome).upper() == "BLOCKED" and str(s.actual_outcome).upper() == "BLOCKED")
             )
         ]
-
         bn = len(biz_samples)
-        matched_ids = [s.task_id for s in biz_samples]
-
-        # Step 3: Zero-denominator gate -> NEVER compute 0% error rate or return HEALTHY
-        if bn == 0:
-            explanation = (
-                f"INSUFFICIENT_EVIDENCE for target_version={monitored_ver}: "
-                f"total_input_logs={total_input}, version_matched_count={version_matched_count}, "
-                f"version_mismatch_count={version_mismatch_count}, excluded_governance_blocks={len(excluded_gov)}, "
-                f"effective_business_samples=0. Refusing to report 0% error_rate or HEALTHY."
-            )
-            verdict = MonitorVerdict(
-                target_version=monitored_ver,
-                monitored_version=monitored_ver,
-                total_input_logs=total_input,
-                version_matched_count=version_matched_count,
-                version_mismatch_count=version_mismatch_count,
-                sample_count=total_input,
-                version_task_count=0,
-                excluded_governance_blocks=len(excluded_gov),
-                effective_business_samples=0,
-                matched_task_ids=[],
-                error_rate=None,
-                reject_rate=None,
-                avg_latency_sec=None,
-                avg_cost_usd=None,
-                security_violations=0,
-                status="INSUFFICIENT_EVIDENCE",
-                action="INSUFFICIENT_EVIDENCE",
-                verdict_explanation=explanation,
-            )
-            if not dry_run:
-                self._log_event("OBSERVATION_INSUFFICIENT_EVIDENCE", verdict.model_dump())
-            return verdict
-
-        err_rate = round(sum(1 for s in biz_samples if not s.success) / bn, 4)
-        rej_rate = round(sum(1 for s in biz_samples if s.rejected_or_clarified) / bn, 4)
-        avg_lat = round(sum(s.latency_sec for s in biz_samples) / bn, 3)
-        avg_cost = round(sum(s.cost_usd for s in biz_samples) / bn, 6)
-        sec_viols = sum(1 for s in biz_samples if s.security_violation)
+        excluded = version_matched_count - bn
+        err_rate = round(sum(not s.success for s in biz_samples) / bn, 4) if bn else None
+        rej_rate = round(sum(s.rejected_or_clarified for s in biz_samples) / bn, 4) if bn else None
+        avg_lat = round(sum(s.latency_sec for s in biz_samples) / bn, 3) if bn else None
+        avg_cost = round(sum(s.cost_usd for s in biz_samples) / bn, 6) if bn else None
 
         triggers: list[str] = []
-        if err_rate > th.max_error_rate:
-            triggers.append(f"error_rate {err_rate} > {th.max_error_rate}")
-        if rej_rate > th.max_reject_rate:
-            triggers.append(f"reject_rate {rej_rate} > {th.max_reject_rate}")
-        if avg_lat > th.max_avg_latency_sec:
-            triggers.append(f"avg_latency_sec {avg_lat} > {th.max_avg_latency_sec}")
-        if avg_cost > th.max_avg_cost_usd:
-            triggers.append(f"avg_cost_usd {avg_cost} > {th.max_avg_cost_usd}")
+        enough_samples = bn >= th.min_business_samples
+        if enough_samples:
+            for name, value, limit in (
+                ("error_rate", err_rate, th.max_error_rate),
+                ("reject_rate", rej_rate, th.max_reject_rate),
+                ("avg_latency_sec", avg_lat, th.max_avg_latency_sec),
+                ("avg_cost_usd", avg_cost, th.max_avg_cost_usd),
+            ):
+                if value is not None and value > limit:
+                    triggers.append(f"{name} {value} > {limit}")
         if sec_viols > th.max_security_violations:
             triggers.append(f"security_violations {sec_viols} > {th.max_security_violations}")
 
+        metrics = {
+            "target_version": monitored_ver,
+            "monitored_version": monitored_ver,
+            "total_input_logs": total_input,
+            "version_matched_count": version_matched_count,
+            "version_mismatch_count": version_mismatch_count,
+            "sample_count": total_input,
+            "version_task_count": bn,
+            "excluded_governance_blocks": excluded,
+            "effective_business_samples": bn,
+            "min_business_samples": th.min_business_samples,
+            "matched_task_ids": [s.task_id for s in biz_samples],
+            "error_rate": err_rate,
+            "reject_rate": rej_rate,
+            "avg_latency_sec": avg_lat,
+            "avg_cost_usd": avg_cost,
+            "security_violations": sec_viols,
+        }
         if not triggers:
+            status = "HEALTHY" if enough_samples else "INSUFFICIENT_EVIDENCE"
             explanation = (
-                f"HEALTHY for target_version={monitored_ver}: effective_business_samples={bn} "
-                f"(filtered out version_mismatch_count={version_mismatch_count}, "
-                f"excluded_governance_blocks={len(excluded_gov)}), error_rate={err_rate}, reject_rate={rej_rate}."
+                f"{status} for target_version={monitored_ver}: "
+                f"total_input_logs={total_input}, version_matched_count={version_matched_count}, "
+                f"version_mismatch_count={version_mismatch_count}, excluded_governance_blocks={excluded}, "
+                f"effective_business_samples={bn}, min_business_samples={th.min_business_samples}, "
+                f"error_rate={err_rate}, reject_rate={rej_rate}."
             )
-            verdict = MonitorVerdict(
-                target_version=monitored_ver,
-                monitored_version=monitored_ver,
-                total_input_logs=total_input,
-                version_matched_count=version_matched_count,
-                version_mismatch_count=version_mismatch_count,
-                sample_count=total_input,
-                version_task_count=bn,
-                excluded_governance_blocks=len(excluded_gov),
-                effective_business_samples=bn,
-                matched_task_ids=matched_ids,
-                error_rate=err_rate,
-                reject_rate=rej_rate,
-                avg_latency_sec=avg_lat,
-                avg_cost_usd=avg_cost,
-                security_violations=sec_viols,
-                status="HEALTHY",
-                action="HEALTHY",
-                verdict_explanation=explanation,
-            )
+            verdict = MonitorVerdict(**metrics, status=status, action=status, verdict_explanation=explanation)
             if not dry_run:
-                self._log_event("OBSERVATION_HEALTHY", verdict.model_dump())
+                self._log_event(f"OBSERVATION_{status}", verdict.model_dump())
             return verdict
 
         # Trigger automatic rollback to previous stable version
@@ -246,21 +215,7 @@ class EvolutionMonitor:
             self.registry_path.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
 
         verdict = MonitorVerdict(
-            target_version=monitored_ver,
-            monitored_version=monitored_ver,
-            total_input_logs=total_input,
-            version_matched_count=version_matched_count,
-            version_mismatch_count=version_mismatch_count,
-            sample_count=total_input,
-            version_task_count=bn,
-            excluded_governance_blocks=len(excluded_gov),
-            effective_business_samples=bn,
-            matched_task_ids=matched_ids,
-            error_rate=err_rate,
-            reject_rate=rej_rate,
-            avg_latency_sec=avg_lat,
-            avg_cost_usd=avg_cost,
-            security_violations=sec_viols,
+            **metrics,
             status=status,
             action=status,
             verdict_explanation=f"{status} for {monitored_ver}: {'; '.join(triggers)}",
@@ -274,6 +229,27 @@ class EvolutionMonitor:
             report_path = resolve_safe_task_child(self.evolver_out_dir, f"{monitored_ver}_rollback_report.json")
             report_path.write_text(verdict.model_dump_json(indent=2), encoding="utf-8")
         return verdict
+
+
+def _report_passes_quality_check(task_out: Path) -> bool:
+    """Use the auditor's contract selection, retaining the literal check for legacy deliveries."""
+    result_path = task_out / RESULT
+    mapping_path = task_out / "row_mapping.json"
+    report_path = task_out / REPORT
+    try:
+        has_ir = (task_out / REPORT_IR).exists()
+        result = json.loads(read_public_file(result_path)[1]) if not has_ir and result_path.is_file() else {}
+        mapping = json.loads(read_public_file(mapping_path)[1]) if not has_ir and mapping_path.is_file() else {}
+        if uses_typed_contract(result, mapping, has_ir=has_ir):
+            # V1 renders the raw quantity, which can differ from the rounded display string.
+            return not audit_typed_report(task_out)
+        formatted = str(result.get("primary_value_formatted") or "").strip()
+        if not formatted or not report_path.exists():
+            return True
+        return formatted in read_public_file(report_path)[1].decode("utf-8")
+    except (OSError, ValueError, TypeError, AttributeError):
+        # Unreadable or malformed evidence must not abort evaluation of the remaining logs.
+        return False
 
 
 def extract_observation_sample_from_task_log(
@@ -326,15 +302,8 @@ def extract_observation_sample_from_task_log(
         else:
             is_success = actual_outcome == expected_outcome
         if is_success and actual_outcome in {"COMPLETED", "PENDING_APPROVAL"}:
-            out_root = outputs_dir or OUTPUTS_DIR
-            task_out = resolve_safe_task_child(out_root, task_id)
-            cr_path = task_out / "compute_result.json"
-            rpt_path = task_out / "report_draft.md"
-            if cr_path.exists() and rpt_path.exists():
-                cr = json.loads(cr_path.read_text(encoding="utf-8"))
-                p_fmt = str(cr.get("primary_value_formatted") or "").strip()
-                if p_fmt and p_fmt not in rpt_path.read_text(encoding="utf-8"):
-                    is_success = False
+            task_out = resolve_safe_task_child(outputs_dir or OUTPUTS_DIR, task_id)
+            is_success = _report_passes_quality_check(task_out)
         classification = "normal_success" if is_success else "quality_degradation"
         rejected_or_clarified = (not is_success) and (actual_outcome in {"CLARIFYING", "BLOCKED", "FAILED"})
 

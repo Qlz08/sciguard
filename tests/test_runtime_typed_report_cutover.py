@@ -77,9 +77,10 @@ class FixtureRuntime:
             writer.writerow(["X", *names])
             writer.writerows([i, *(None if name == incomplete and i in (4, 7) else i ** 2 for name in names)]
                              for i in range(17))
+        # The mock expects the observations-only prompt regardless of local skill promotions.
         self.engine = SciGuardEngine(
             settings=Settings(), llm_client=Mock(), extra_read_roots=[source], outputs_dir=directory / "out",
-            logs_dir=directory / "logs",
+            logs_dir=directory / "logs", skill_version="v1.2-auto",
         )
         self.engine.llm.chat_json.side_effect = self.reply
         self.interpret = None

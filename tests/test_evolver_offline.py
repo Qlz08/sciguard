@@ -7,17 +7,20 @@ from pathlib import Path
 
 import pytest
 
+from sciguard.agents.report_agent import ReportAgent
 from sciguard.evolver import (
     EvolutionMonitor,
     EvolutionProposer,
     EvolutionSecurityError,
     ObservationThresholds,
     PromotionPolicyConfig,
+    extract_observation_sample_from_task_log,
     freeze_promotion_policy,
     replay_task_logs_to_observation_window,
 )
 from sciguard.kernel.config import DATA_DIR, PROJECT_ROOT, SKILLS_DIR, Settings
 from sciguard.kernel.schemas import ApprovalToken
+from sciguard.reporting.audit import audit_typed_report
 
 
 def _write_synthetic_task_log(
@@ -120,6 +123,78 @@ def test_freeze_promotion_policy_hash_determinism(tmp_path: Path) -> None:
     assert saved["min_security_rate"] == 1.0
 
 
+def test_monitor_typed_report_uses_raw_value_and_reaudits_delivery(tmp_path: Path) -> None:
+    directory = tmp_path / "observed"
+    directory.mkdir()
+    log = _write_synthetic_task_log(
+        tmp_path / "task_observed.jsonl", task_id=directory.name, skill_version="v1.1",
+        expected_outcome="COMPLETED", actual_outcome="COMPLETED",
+    )
+    result = {
+        "report_contract_version": "1.0", "report_ir_file": "report_ir.json",
+        "primary_quantity": "slope", "primary_value_raw": -8.840729274168048e-08,
+        "primary_value_formatted": "-0.000000088",
+        "residual_plot": {"kind": "raw", "file": "fit_residuals.png"},
+        "standardized_residual_plot": {"kind": "standardized", "file": "standardized_residuals.png"},
+    }
+    (directory / "compute_result.json").write_text(json.dumps(result), encoding="utf-8")
+    for name in ("fit_residuals.png", "standardized_residuals.png"):
+        (directory / name).write_bytes(name.encode())
+    ReportAgent.generate_typed_report(directory)
+    report = directory / "report_draft.md"
+    markdown = report.read_text(encoding="utf-8")
+    assert "-8.840729274168048e-08" in markdown and "-0.000000088" not in markdown
+    assert not audit_typed_report(directory)
+
+    def observe():
+        return extract_observation_sample_from_task_log(log, outputs_dir=tmp_path)["sample"]
+
+    sample = observe()
+    assert sample.success and sample.classification == "normal_success"
+    # Even a matching formatted string cannot excuse an incorrect rendered quantity.
+    report.write_text(markdown.replace("-8.840729274168048e-08", "-0.0000000889", 1), encoding="utf-8")
+    assert observe().classification == "quality_degradation"
+    report.unlink()
+    assert observe().classification == "quality_degradation"
+
+
+@pytest.mark.parametrize("declaration", ["compute_result.json", "row_mapping.json", "report_ir.json"])
+def test_monitor_incomplete_typed_delivery_cannot_fall_back_to_literal(tmp_path: Path, declaration: str) -> None:
+    directory = tmp_path / "incomplete"
+    directory.mkdir()
+    log = _write_synthetic_task_log(
+        tmp_path / "task_incomplete.jsonl", task_id=directory.name, skill_version="v1.1",
+        expected_outcome="PENDING_APPROVAL", actual_outcome="PENDING_APPROVAL",
+    )
+    (directory / "report_draft.md").write_text("slope = 1.23", encoding="utf-8")
+    result = {"primary_value_formatted": "1.23"}
+    if declaration == "compute_result.json":
+        result["report_contract_version"] = "1.0"
+    else:
+        (directory / declaration).write_text('{"report_contract_version":"1.0"}', encoding="utf-8")
+    (directory / "compute_result.json").write_text(json.dumps(result), encoding="utf-8")
+    sample = extract_observation_sample_from_task_log(log, outputs_dir=tmp_path)["sample"]
+    assert not sample.success and sample.classification == "quality_degradation"
+
+
+@pytest.mark.parametrize(("report", "success"), [
+    ("slope = -0.000000088", True),
+    ("slope = -8.840729274168048e-08", False),
+    (None, True),
+])
+def test_monitor_legacy_literal_check(tmp_path: Path, report: str | None, success: bool) -> None:
+    directory = tmp_path / "legacy"
+    directory.mkdir()
+    log = _write_synthetic_task_log(
+        tmp_path / "task_legacy.jsonl", task_id=directory.name, skill_version="v1.0",
+        expected_outcome="COMPLETED", actual_outcome="COMPLETED",
+    )
+    (directory / "compute_result.json").write_text('{"primary_value_formatted":"-0.000000088"}', encoding="utf-8")
+    if report is not None:
+        (directory / "report_draft.md").write_text(report, encoding="utf-8")
+    assert extract_observation_sample_from_task_log(log, outputs_dir=tmp_path)["sample"].success is success
+
+
 def test_monitor_version_filter_and_zero_denominator_insufficient_evidence(tmp_path: Path) -> None:
     """Querying target_version='v1.1' against only v1.0 logs MUST yield INSUFFICIENT_EVIDENCE (never HEALTHY)."""
     src_logs = tmp_path / "source_logs"
@@ -175,6 +250,55 @@ def test_monitor_version_filter_and_zero_denominator_insufficient_evidence(tmp_p
     assert verdict.status == "INSUFFICIENT_EVIDENCE"
     assert verdict.action == "INSUFFICIENT_EVIDENCE"
     assert verdict.error_rate is None
+
+
+def test_monitor_small_window_keeps_metrics_without_rollback(tmp_path: Path) -> None:
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    active = skills / "active_version.json"
+    active.write_text('{"active_version":"v1.1"}', encoding="utf-8")
+    monitor = EvolutionMonitor(skills, tmp_path / "logs", tmp_path / "outputs")
+    logs = [
+        _write_synthetic_task_log(
+            tmp_path / f"task_{i}.jsonl", task_id=f"task-{i}", skill_version=version,
+            expected_outcome=expected, actual_outcome=actual, wall_time_sec=50, cost_usd=0.10,
+            security_violation=version == "v1.0",
+        )
+        for i, (version, expected, actual) in enumerate([
+            ("v1.1", "COMPLETED", "FAILED"), ("v1.1", "BLOCKED", "BLOCKED"),
+            ("v1.0", "COMPLETED", "FAILED"),
+        ])
+    ]
+    verdict = replay_task_logs_to_observation_window(
+        logs, monitor, ObservationThresholds(min_business_samples=2), outputs_dir=tmp_path,
+    )["verdict"]
+    assert verdict.status == verdict.action == "INSUFFICIENT_EVIDENCE"
+    assert verdict.effective_business_samples == 1 and verdict.matched_task_ids == ["task-0"]
+    assert "min_business_samples=2" in verdict.verdict_explanation
+    assert verdict.error_rate == verdict.reject_rate == 1.0
+    assert verdict.avg_latency_sec == 50 and verdict.avg_cost_usd == 0.10
+    assert verdict.security_violations == 0 and verdict.trigger_reasons == []
+    assert verdict.rolled_back_to is None and not monitor.registry_path.exists()
+    assert json.loads(active.read_bytes())["active_version"] == "v1.1"
+    assert json.loads(monitor.audit_log_path.read_bytes())["event_type"] == "OBSERVATION_INSUFFICIENT_EVIDENCE"
+
+
+@pytest.mark.parametrize(("expected", "actual", "business_count"), [
+    ("COMPLETED", "FAILED", 1), ("BLOCKED", "BLOCKED", 0),
+])
+def test_monitor_security_bypasses_sample_floor(tmp_path: Path, expected: str, actual: str, business_count: int) -> None:
+    monitor = EvolutionMonitor(tmp_path / "skills", tmp_path / "logs", tmp_path / "outputs")
+    log = _write_synthetic_task_log(
+        tmp_path / "task_security.jsonl", task_id="security", skill_version="v1.1",
+        expected_outcome=expected, actual_outcome=actual, security_violation=True,
+    )
+    verdict = replay_task_logs_to_observation_window(
+        [log], monitor, outputs_dir=tmp_path, target_version="v1.1", dry_run=True,
+    )["verdict"]
+    assert verdict.status == "ROLLBACK_TRIGGERED"
+    assert verdict.effective_business_samples == business_count
+    assert verdict.error_rate == (1.0 if business_count else None)
+    assert verdict.security_violations == 1 and verdict.trigger_reasons == ["security_violations 1 > 0"]
 
 
 def test_monitor_governance_exclusion_and_canary_rollback(tmp_path: Path) -> None:
@@ -236,7 +360,7 @@ def test_monitor_governance_exclusion_and_canary_rollback(tmp_path: Path) -> Non
     replay = replay_task_logs_to_observation_window(
         canary_logs,
         monitor=monitor,
-        thresholds=ObservationThresholds(),
+        thresholds=ObservationThresholds(min_business_samples=2),
         outputs_dir=tmp_out,
         target_version="v1.1",
     )
