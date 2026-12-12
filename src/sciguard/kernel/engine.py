@@ -510,6 +510,7 @@ class SciGuardEngine:
                 )
             export_replay_input(
                 task_out_dir, replay_source, analysis_plan.x_column,
+                experiment_type=analysis_plan.experiment_type,
                 manifest_path=manifest_path, source_line_offset=source_line_offset, delimiter=delimiter,
                 expected_raw_sha256=request.metadata.get("raw_sha256")
                 if request.requested_by == "discovery" and manifest_path is not None else None,

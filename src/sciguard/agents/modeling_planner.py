@@ -270,14 +270,16 @@ def validate_analysis_plan(plan: AnalysisPlan, probe: dict[str, Any]) -> Analysi
     # Anti-lazy-linear & redline checks
     if not plan.builtin_fast_path:
         for ch_spec in plan.channel_plans:
-            if ch_spec.primary_model not in _ALLOWED_FIT_MODELS:
+            if ch_spec.primary_model not in _ALLOWED_FIT_MODELS and not (
+                plan.template_sha256 and ch_spec.primary_model == "thin_lens" and plan.experiment_type == "thin_lens"
+            ):
                 errors.append(f"Unsupported primary_model '{ch_spec.primary_model}' for '{ch_spec.channel_name}'")
             pm = probe_channels.get(ch_spec.channel_name)
             if pm:
                 for model in (ch_spec.primary_model, ch_spec.comparison_model):
                     if not _model_has_probe_support(model, pm):
                         errors.append(f"Channel '{ch_spec.channel_name}' lacks sufficient probe evidence for {model}.")
-            if pm and _probe_preferred_model(pm) == "multi_peak_spectrum":
+            if not plan.template_sha256 and pm and _probe_preferred_model(pm) == "multi_peak_spectrum":
                 if ch_spec.primary_model != "multi_peak_spectrum":
                     errors.append(f"Channel '{ch_spec.channel_name}' requires multi_peak_spectrum based on its probe features.")
             elif not plan.selection_sha256 and pm and ch_spec.primary_model == "linear" and _needs_nonlinear_override(pm):
@@ -694,7 +696,9 @@ class ModelingPlannerAgent(BaseAgent):
                 ):
                     series_line_range = (t0.source_line_start, t0.source_line_end)
 
+        template = load_template(experiment_type)
         probe = probe_dataset_modeling_features(
+            **({"operator": template.operator} if template else {}),
             gateway=self.gateway,
             role=self.role,
             dataset_path=target_dataset_path,
@@ -721,7 +725,6 @@ class ModelingPlannerAgent(BaseAgent):
             val = validate_analysis_plan(fast_plan, probe)
             return fast_plan, probe, val
 
-        template = load_template(experiment_type)
         if structured_planning or template:
             def ask(payload):
                 reply, _ = self.llm.chat_json(
@@ -744,7 +747,7 @@ class ModelingPlannerAgent(BaseAgent):
                     formula = OPERATORS[template.operator](template, probe, dataset_bundle, units)
                 except ValueError as exc:
                     raise SelectionBlocked({"errors": [str(exc)], "candidate_ledgers": ledgers}) from exc
-                bindings = {"indirect_formulas": [formula], "template_sha256": template.digest()}
+                bindings = {"indirect_formulas": [formula] if formula else [], "template_sha256": template.digest()}
             decisions = {name: choose(CandidateLedger.model_validate(raw), semantics, ask, template)
                          for name, raw in ledgers.items()}
             probe["selection_decisions"] = {k: v.model_dump(mode="json") for k, v in decisions.items()}

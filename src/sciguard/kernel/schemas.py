@@ -34,6 +34,7 @@ SupportedFitModel = Literal[
     "multi_peak_spectrum",
     "summary_stats",
 ]
+ExperimentFitModel = Literal[SupportedFitModel, "thin_lens"]
 UncertaintyGroupingMode = Literal["per_channel", "per_repeat_group", "per_channel_and_group"]
 UaMethod = Literal["regression_slope_and_residual", "repeat_group_sample_sem", "sample_sem"]
 PlotStrategy = Literal["single_axes", "multi_subplot_per_channel", "grouped_by_unit"]
@@ -714,7 +715,7 @@ class ChannelAnalysisSpec(BaseModel):
     y_unit_literal: str = ""
     valid_n: int = Field(..., ge=0)
     missing_count: int = Field(default=0, ge=0)
-    primary_model: SupportedFitModel
+    primary_model: ExperimentFitModel
     comparison_model: SupportedFitModel | None = None
     u_a_method: UaMethod
     u_a_group_count: int = Field(..., ge=1)

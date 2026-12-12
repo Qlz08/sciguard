@@ -31,6 +31,7 @@ class CandidateLedger(BaseModel):
     version: Literal["1.0"] = "1.0"
     channel_name: str
     response_unit: str
+    physical_model: Literal["thin_lens"] | None = None
     n: int = Field(ge=1)
     observations_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     validation: Literal["leave_one_out", "grouped_required", "blocked_required"]
@@ -64,7 +65,7 @@ def preferred_shape(channel):
     return None
 
 
-def build_ledger(channel, xs, ys, x_unit, *, time_series=False):
+def build_ledger(channel, xs, ys, x_unit, *, time_series=False, physical_model=None, coordinate_data=None):
     if not xs or len(xs) != len(ys) or not all(map(math.isfinite, (*xs, *ys))):
         raise ValueError("Expected finite paired measurements")
     n = len(xs)
@@ -109,9 +110,12 @@ def build_ledger(channel, xs, ys, x_unit, *, time_series=False):
             score = None
         return entry("scored", score) if score is not None and math.isfinite(score) else entry("singular_fold")
 
-    raw = json.dumps([x_unit, xs, ys], allow_nan=False, separators=(",", ":"))
+    inputs = [x_unit, xs, ys]
+    if coordinate_data is not None:
+        inputs.append(coordinate_data)
+    raw = json.dumps(inputs, allow_nan=False, separators=(",", ":"))
     return CandidateLedger(
-        channel_name=channel["channel_name"], response_unit=channel.get("y_unit_literal", ""),
+        channel_name=channel["channel_name"], response_unit=channel.get("y_unit_literal", ""), physical_model=physical_model,
         observations_sha256=hashlib.sha256(raw.encode()).hexdigest(), n=n, validation=validation,
         numerical_floor=64 * math.ulp(max(map(abs, ys))),
         candidates=tuple(assess(model) for model in get_args(SupportedFitModel)),

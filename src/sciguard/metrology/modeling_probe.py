@@ -27,6 +27,8 @@ from .bundle_tools import _extract_unit_from_header as _extract_unit_literal
 from .candidates import build_ledger
 from .curvature import arrhenius_comparison, curvature_features, input_referred_loocv_fields
 from .metrology import convert_unit_scale, normalize_unit_to_si, temperature_scale
+from .raw_coordinates import conjugates, fit_thin_lens
+from .selection import SelectionBlocked
 
 DEFAULT_MISSING_TOKENS: set[str] = {
     "",
@@ -579,6 +581,7 @@ def probe_dataset_modeling_features(
     line_range: tuple[int, int] | None = None,
     state_machine: TaskStateMachine | None = None,
     lease: Lease | None = None,
+    operator: str | None = None,
 ) -> dict[str, Any]:
     """Compute pure-Python sanitized data morphology & nonlinearity features via ToolGateway."""
     with gateway.track_tool_call(
@@ -590,6 +593,7 @@ def probe_dataset_modeling_features(
         args_summary=f"dataset={Path(str(dataset_path)).name} x={x_column or 'auto'} line_range={line_range}",
     ) as trace:
         res = _probe_dataset_modeling_features_impl(
+            operator=operator,
             gateway=gateway,
             role=role,
             dataset_path=dataset_path,
@@ -613,6 +617,7 @@ def _probe_dataset_modeling_features_impl(
     missing_tokens: set[str] | list[str] | None = None,
     line_range: tuple[int, int] | None = None,
     state_machine: TaskStateMachine | None = None,
+    operator: str | None = None,
 ) -> dict[str, Any]:
     safe_path = gateway.resolve_safe_path(
         candidate_path=dataset_path,
@@ -628,6 +633,18 @@ def _probe_dataset_modeling_features_impl(
     if table.issues:
         raise FormatValidationError("; ".join(table.issues))
     headers, rows, profile = table.headers, table.rows, table.profile
+    coordinate_data = None
+    if operator == "real_conjugates":
+        try:
+            readings = conjugates(rows)
+            fit_thin_lens(readings)
+            coordinate_data = [vars(row) for row in readings]
+        except (ArithmeticError, ValueError) as exc:
+            raise SelectionBlocked({"errors": [str(exc)]}) from exc
+        headers = ["object_distance_m", "image_distance_m"]
+        x_column = headers[0]
+        profile.column_units.update(dict.fromkeys(headers, "m"))
+        table.unit_sources.update(dict.fromkeys(headers, "derived_from_coordinates"))
     miss_set = set(missing_tokens) if missing_tokens is not None else set(DEFAULT_MISSING_TOKENS)
 
     # Detect hysteresis load/unload pairs before finalizing channels
@@ -692,7 +709,7 @@ def _probe_dataset_modeling_features_impl(
     x_groups = count_measurements_by_x(x_vals)
     unique_x_count = len(x_groups)
     repeat_group_sizes = [x_groups[k] for k in sorted(x_groups)]
-    has_repeat_groups = any(sz >= 2 for sz in repeat_group_sizes)
+    has_repeat_groups = operator != "real_conjugates" and any(sz >= 2 for sz in repeat_group_sizes)
     repeat_group_count = unique_x_count if has_repeat_groups else 0
 
     # Analyze dependent numeric channels (single-pass load/unload excluded; mean column retained)
@@ -817,6 +834,7 @@ def _probe_dataset_modeling_features_impl(
         "candidate_ledgers": {
             c["channel_name"]: build_ledger(
                 c, *paired[c["channel_name"]], x_unit_literal, time_series=x_is_time,
+                physical_model="thin_lens" if coordinate_data else None, coordinate_data=coordinate_data,
             ).model_dump(mode="json") for c in channels
         },
         "dataset_filename": safe_path.name,

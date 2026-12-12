@@ -15,6 +15,7 @@ from typing import Any
 from ..kernel.sandbox import DockerSandbox, format_stderr_excerpt
 from ..tools.format_tools import _decode_bytes, _parse_tabular_records
 from .identity import identity_digest, validate_entity_mapping
+from .raw_coordinates import conjugates
 
 DATASET_NAME = "normalized_dataset.csv"
 MAPPING_NAME = "row_mapping.json"
@@ -31,11 +32,15 @@ def export_replay_input(
     expected_raw_sha256: str | None = None,
     channel_names: list[str] | None = None,
     acquisition: dict[str, Any] | None = None,
+    experiment_type: str | None = None,
 ) -> None:
     source_bytes = source.read_bytes()
     raw, _ = _decode_bytes(source_bytes)
     lines: list[int] = []
     columns, rows, _, _ = _parse_tabular_records(raw, source, delimiter_hint=delimiter, row_lines=lines)
+    if experiment_type == "thin_lens":
+        conjugates(rows)
+        columns = [*columns, "object_distance_m", "image_distance_m"]
     if not columns or not rows or x_column not in columns or len(columns) != len(set(columns)):
         raise ValueError(f"Clean-room export requires unique input columns and independent column {x_column!r}")
     mapping = {name: name for name in columns}

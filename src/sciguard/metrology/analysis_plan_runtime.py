@@ -11,13 +11,14 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import math
 import tokenize
 from io import StringIO
 from typing import Any
 
 from ..kernel import secrets
 from ..kernel.schemas import AnalysisPlan
-from . import curvature, identity
+from . import curvature, identity, raw_coordinates
 from ._spectrum_runtime import SPECTRUM_RUNTIME
 from .metrology import (
     _divide_units,
@@ -43,6 +44,7 @@ from .metrology import (
     temperature_scale,
     verify_residual_and_ranking_claims,
 )
+from .raw_coordinates import conjugates, fit_thin_lens
 
 _SHARED_MATH_HELPERS = r"""
 import csv
@@ -1160,6 +1162,11 @@ def evaluate_curve(fit_info, grid_x):
     if fit_info.get("status") != "ok":
         return None
     gx = np.asarray(grid_x, dtype=float)
+    if m == "thin_lens":
+        f = fit_info["primary_param"]
+        if np.any(gx <= f):
+            raise ValueError("Object distances must remain above the fitted focal length")
+        return f*gx/(gx-f)
     if m == "linear":
         return fit_info["intercept"] + fit_info["slope"] * gx
     if m in ("polynomial_deg2", "polynomial_deg3"):
@@ -1561,6 +1568,8 @@ def channel_model_comparison(xs, ys, primary, comparison, x_unit, y_unit):
 
 
 def outlier_method_fields(check):
+    if check.get("diagnostic_method") == "coordinate_residuals":
+        return {"outlier_method": "coordinate_residuals", "outlier_method_label": "Coordinate residuals (no deletion)"}
     implementation = check.get("diagnostic_method", "two_sided_grubbs")
     method = ("local_smoothing_screen" if implementation in {
         "local_smoother_leverage_screen", "median_smoother_leverage_screen",
@@ -1656,9 +1665,13 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version, prescriptions=Non
         model = spec["primary_model"]
         observed_n = len(px)
         observed_x = set(px)
-        kept, grubbs_check, primary_fit = _channel_fit_with_grubbs(
-            px, py, p_labels, model, x_unit, y_unit, grouping, x_col, refit=rule_version == "3.0",
-        )
+        if model == "thin_lens":
+            kept = list(range(observed_n))
+            primary_fit, grubbs_check = fit_coordinate_model(rows, p_labels, format_value_with_uncertainty)
+        else:
+            kept, grubbs_check, primary_fit = _channel_fit_with_grubbs(
+                px, py, p_labels, model, x_unit, y_unit, grouping, x_col, refit=rule_version == "3.0",
+            )
         if entity is not None and primary_fit.get("peaks"):
             references = identity_map.get("reference_peaks", {}).get(entity, [])
             tolerance = identity_map.get("peak_position_tolerance", 0.0)
@@ -1673,7 +1686,7 @@ def compute_u_a_entries_and_channels(rows, plan, rule_version, prescriptions=Non
         px, py = [px[i] for i in kept], [py[i] for i in kept]
         comp_model = spec.get("comparison_model")
         comp_fit = fit_channel_model(px, py, comp_model, x_unit, y_unit) if comp_model else None
-        lin_fit = primary_fit if model == "linear" else (
+        lin_fit = None if model == "thin_lens" else primary_fit if model == "linear" else (
             comp_fit if comp_model == "linear" else fit_channel_model(px, py, "linear", x_unit, y_unit)
         )
 
@@ -1797,6 +1810,7 @@ def fit_uncertainty_basis(fit):
 
 def primary_quantity(fit):
     return {
+        "thin_lens": "focal_length",
         "linear": "slope", "polynomial_deg2": "quadratic_coefficient", "polynomial_deg3": "cubic_coefficient",
         "exponential_arrhenius": "Arrhenius_B", "exponential_decay_growth": "exponential_rate",
         "power_law": "power_law_exponent", "piecewise_spline": "mean_absolute_secant_sensitivity",
@@ -2649,6 +2663,8 @@ def _format_param_box(p_fit, x_unit, y_unit):
         return ""
     m = p_fit.get("model")
     u = _clean_unit(p_fit.get("u_a_unit"))
+    if m == "thin_lens":
+        return f"f={p_fit['primary_param_formatted']} m"
     if m == "linear":
         k_str = p_fit.get("primary_param_formatted") or f"{p_fit.get('slope'):.4g}"
         return f"k={k_str} {u}, b={p_fit.get('intercept'):.4g}"
@@ -2723,6 +2739,10 @@ def _save_standardized_residuals(channels, x_label, path):
         ax.set_title(channel["channel_name"])
         ax.set_xlabel(x_label)
         ax.set_ylabel("Standardized Residual (dimensionless)")
+        if model == "thin_lens":
+            ax.scatter(channel["px"], fit["normalized_corrections"])
+            ax.set_ylabel("Signed coordinate correction / standard error")
+            continue
         if model in {"piecewise_spline", "asymmetric_peak", "summary_stats"}:
             reason = "smoothing has no regression standardization" if model != "summary_stats" else "no fitted regression"
             ax.text(0.5, 0.5, f"N/A: {reason}", ha="center", transform=ax.transAxes, fontsize=8)
@@ -3379,6 +3399,7 @@ for exp_ch in expected_channels_full:
         if act_ch.get(key) != exp_ch.get(key):
             hard_failures.append(f"Channel '{cname}' {key} differs from independent recomputation")
     fit_fields = {
+        "thin_lens": ("params", "normalized_corrections", "primary_param", "u_a_value"),
         "asymmetric_peak": ("params", "minimum_fitted_value", "smoothing_method", "local_error_summary", "r2", "rmse", "residual_std",
                             "u_a_value", "primary_param", "primary_param_formatted"),
         "piecewise_spline": ("params", "smoothing_method", "local_error_summary", "r2", "rmse", "residual_std", "u_a_value", "local_sensitivity_summary"),
@@ -3774,6 +3795,31 @@ print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": chec
 """
 
 
+def fit_coordinate_model(rows, labels, formatter):
+    readings = conjugates(rows, verify=True)
+    estimate = fit_thin_lens(readings)
+    focus = estimate.focal_length
+    fmt = formatter(focus, estimate.standard_uncertainty)
+    residuals, scores = [], []
+    for row, x, y in zip(readings, estimate.adjusted_object_distances, estimate.adjusted_image_distances, strict=True):
+        u, v, a, b, c = row.differences()
+        residuals.append(v-focus*u/(u-focus))
+        dx = -(focus/(x-focus))**2
+        variance = (a+c)*dx*dx + (b+c) - c*(1+dx)**2
+        scores.append(((v-y)-dx*(u-x))/math.sqrt(variance))
+    return {
+        "model": "thin_lens", "status": "ok", "valid_n": len(rows), "primary_param": focus,
+        "primary_param_formatted": fmt["value_formatted"], "u_a_value": estimate.standard_uncertainty,
+        "u_a_formatted": fmt["uncertainty_formatted"], "u_a_sig_figs": fmt["sig_figs"], "u_a_unit": "m",
+        "u_a_basis": "Generalized orthogonal fit with supplied Type A coordinate standard errors",
+        "residuals": residuals, "residual_record_ids": labels, "normalized_corrections": scores,
+        "params": {"chi_squared": estimate.chi_squared, "dof": estimate.dof,
+                   "adjusted_u": list(estimate.adjusted_object_distances),
+                   "adjusted_v": list(estimate.adjusted_image_distances)},
+    }, {"applicable": False, "diagnostic_method": "coordinate_residuals", "n": len(rows), "outliers": [],
+        "grubbs_target": "not_applicable", "fit_space": "raw_coordinates"}
+
+
 def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False, versioned: bool = False) -> str:
     models = {model for channel in plan.channel_plans for model in (channel.primary_model, channel.comparison_model)}
     diagnostics = inspect.getsource(curvature)
@@ -3824,6 +3870,12 @@ def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False, versioned: boo
         runtime += _BUNDLE_RUNTIME
     if "multi_peak_spectrum" in models:
         runtime += SPECTRUM_RUNTIME
+    if "thin_lens" in models:
+        runtime += "\nfrom dataclasses import dataclass\nfrom statistics import median\n"
+        runtime += "\n".join(inspect.getsource(fn) for fn in (
+            raw_coordinates.ConjugateReading, raw_coordinates.ConjugateFit, raw_coordinates.fit_thin_lens,
+            raw_coordinates.conjugates, fit_coordinate_model,
+        ))
     if versioned:
         helpers = [identity.validate_entity_mapping, identity.load_runtime_identity, identity.primary_entity_key]
         if "multi_peak_spectrum" in models:

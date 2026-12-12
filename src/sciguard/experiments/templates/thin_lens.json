@@ -1,0 +1,10 @@
+{
+  "version": "1.0",
+  "experiment_type": "thin_lens",
+  "operator": "real_conjugates",
+  "model": "thin_lens",
+  "series": {"input_unit": "m", "response_unit": "m", "paired": false},
+  "parameters": [],
+  "output": {"symbol": "f", "si_unit": "m"},
+  "assumptions": ["thin_lens", "real_image", "independent_triplets", "repeat_standard_errors"]
+}

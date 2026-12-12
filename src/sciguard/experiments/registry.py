@@ -274,6 +274,12 @@ def _build_default_registry() -> ExperimentRegistry:
         )
     )
 
+    reg.register(ExperimentProfile(
+        experiment_type="thin_lens", display_name="薄透镜焦距（原始坐标）",
+        description="实物实像共轭位置的双轴误差拟合，保留共享透镜读数的协方差。",
+        required_columns={f"{prefix}_{role}_mm" for prefix in ("x", "ua") for role in ("object", "lens", "screen")},
+        optional_columns={"record_id"}, default_instrument_policy="data_only_no_ledger",
+    ))
     return reg
 
 

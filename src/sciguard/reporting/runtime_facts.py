@@ -69,6 +69,12 @@ def runtime_sections(result: dict) -> tuple[ReportSectionFact, ...]:
         for constant in item.get("constants_disclosed") or []:
             details.append(f"- Constant {constant['symbol']} = {constant.get('value')} {constant.get('unit', '')}".rstrip())
     rows = result.get("channel_results") or []
+    if result.get("experiment_type") == "thin_lens":
+        details.extend((
+            "- 实物实像薄透镜模型。对物、镜、屏原始位置作双轴误差拟合，各组读数独立。",
+            "- 物距和像距的协方差取透镜位置方差的负值。输入为重复读数均值的 A 类标准误。",
+            "- 原始残差按像距显示，标准化图显示带符号的坐标修正量。全部观测参与拟合。",
+        ))
     if rows and all("u_b_status" in channel for channel in rows):
         ordered = sorted(rows, key=lambda row: row.get("entity_key", row["channel_name"]))
         details.extend((

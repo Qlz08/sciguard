@@ -8,7 +8,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..kernel.schemas import SupportedFitModel
+from ..kernel.schemas import ExperimentFitModel
 from ..metrology.metrology import convert_unit_scale
 
 
@@ -31,7 +31,7 @@ class ExperimentTemplate(Contract):
     version: Literal["1.0"]
     experiment_type: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
     operator: str
-    model: SupportedFitModel
+    model: ExperimentFitModel
     series: SeriesRole
     parameters: tuple[QuantityRole, ...]
     output: QuantityRole
@@ -66,9 +66,10 @@ class ExperimentTemplate(Contract):
 
 
 OPERATOR_SIGNATURES = {
+    "real_conjugates": ("thin_lens", "m", "m", False, {}, "f", "m"),
     "optical_lever_tension": ("linear", "kg", "m", True, dict.fromkeys(("L", "D", "b", "d"), "m"), "E", "Pa"),
 }
-TEMPLATES = {"youngs_modulus_optical_lever": "youngs_modulus_optical_lever.json"}
+TEMPLATES = {"youngs_modulus_optical_lever": "youngs_modulus_optical_lever.json", "thin_lens": "thin_lens.json"}
 
 
 def load_template(experiment_type: str) -> ExperimentTemplate | None:

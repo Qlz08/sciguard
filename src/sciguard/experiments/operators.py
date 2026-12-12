@@ -55,4 +55,10 @@ def optical_lever_tension(template, probe, bundle, units):
     )
 
 
-OPERATORS = {"optical_lever_tension": optical_lever_tension}
+def real_conjugates(template, probe, bundle, units):
+    if bundle or len(probe["channels"]) != 1:
+        raise ValueError("Expected a single coordinate table")
+    template.bind_units(probe["x_unit_literal"], probe["channels"][0]["y_unit_literal"], units)
+
+
+OPERATORS = {"optical_lever_tension": optical_lever_tension, "real_conjugates": real_conjugates}

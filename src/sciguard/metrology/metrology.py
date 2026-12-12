@@ -307,6 +307,8 @@ def derive_parameter_unit(
     if m == "power_law":
         return "dimensionless", []
 
+    if m == "thin_lens":
+        return "m", []
     if m == "damped_sinusoid":
         return (xu, []) if xu else ("", ["Missing x_unit for damped_sinusoid period."])
     if m == "multi_peak_spectrum":

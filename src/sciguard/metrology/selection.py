@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..experiments.template_registry import load_template
-from ..kernel.schemas import AnalysisPlan, SciGuardError, SupportedFitModel
+from ..kernel.schemas import AnalysisPlan, ExperimentFitModel, SciGuardError, SupportedFitModel
 from .candidates import CandidateLedger
 
 
@@ -30,8 +30,8 @@ class SelectionDecision(BaseModel):
     policy: Literal["1.0"] = "1.0"
     status: Literal["selected", "physics_selected", "indistinguishable", "insufficient_data", "no_eligible_model"]
     basis: Literal["shape", "same_scale_loocv_rmse", "unscored", "physical_context", "template"]
-    shortlist: tuple[SupportedFitModel, ...] = ()
-    selected: SupportedFitModel | None = None
+    shortlist: tuple[ExperimentFitModel, ...] = ()
+    selected: ExperimentFitModel | None = None
     evidence: PhysicalChoice | None = None
 
     def rationale(self):
@@ -40,7 +40,7 @@ class SelectionDecision(BaseModel):
 
 def decide(ledger: CandidateLedger, choice: PhysicalChoice | None = None, template=None) -> SelectionDecision:
     if template:
-        if not any(c.model == template.model for c in ledger.ranked()):
+        if template.model != ledger.physical_model and not any(c.model == template.model for c in ledger.ranked()):
             return SelectionDecision(status="no_eligible_model", basis="unscored")
         return SelectionDecision(status="selected", basis="template", shortlist=(template.model,), selected=template.model)
     shapes = [c.model for c in ledger.candidates if c.reason == "shape_supported"]
