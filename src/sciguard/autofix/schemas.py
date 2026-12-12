@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from ..review.anticheat import AntiCheatReport
-from ..review.schemas import Finding
+from ..review.schemas import Finding, HashPolicyVersion
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,7 @@ class AutofixJobSpec:
     reasons: tuple[str, ...] = ()
     repro_test_skeleton_path: Path | None = None
     immutable_test_hashes: dict[str, str] = field(default_factory=dict)
+    hash_policy_version: HashPolicyVersion = "1.0"
     require_clean_room_replay: bool = False
     holdout_blind_mutations: tuple[str, ...] = ()
 

@@ -261,14 +261,21 @@ def test_code_triage_emits_ticket_without_proposer(tmp_path, monkeypatch, capsys
     assert ticket.blind_verification_spec.require_clean_room_replay
     skeleton = output / "repro_test_skeleton.py"
     ast.parse(skeleton.read_text(encoding="utf-8"))
-    assert verify_immutable_hashes(ticket.blind_verification_spec.immutable_test_hashes, PROJECT_ROOT).passed
+    blind = ticket.blind_verification_spec
+    assert blind.hash_policy_version == "2.0"
+    assert verify_immutable_hashes(blind.raw_test_hashes, PROJECT_ROOT).passed
+    assert verify_immutable_hashes(
+        blind.immutable_test_hashes, PROJECT_ROOT, hash_policy_version=blind.hash_policy_version,
+    ).passed
     if case == "tier1":
         module = runpy.run_path(str(skeleton))
         monkeypatch.setenv("SCIGUARD_REPRO_ARTIFACT_DIR", str(delivery))
         with pytest.raises(AssertionError, match="uncertainty"):
             module["test_review_invariant"](*module["CASES"][0])
         skeleton.write_text("assert True\n", encoding="utf-8")
-        assert not verify_immutable_hashes(ticket.blind_verification_spec.immutable_test_hashes, PROJECT_ROOT).passed
+        assert not verify_immutable_hashes(
+            blind.immutable_test_hashes, PROJECT_ROOT, hash_policy_version=blind.hash_policy_version,
+        ).passed
     proposer.assert_not_called()
     env.assert_not_called()
     assert _digests(skills) == before

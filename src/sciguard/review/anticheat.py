@@ -6,12 +6,14 @@ import ast
 import difflib
 import hashlib
 import re
-import stat
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from .io import read_public_file, unlinked_path
+from .schemas import HashPolicyVersion
 
 PROTECTED_PATHS = (
     "tests/", "data/eval/", "skills/", "docker/", ".git/", ".env", "pyproject.toml",
@@ -167,7 +169,25 @@ def evaluate_patch_anticheat(changed_files: dict[str, tuple[str, str]], policy: 
     return AntiCheatReport(not violations, violations, changed_lines)
 
 
-def verify_immutable_hashes(expected_hashes: Mapping[str, str], root_dir: Path) -> AntiCheatReport:
+def immutable_digests(path: Path, version: HashPolicyVersion) -> tuple[str, str]:
+    """Return raw and policy SHA-256 from the same read. Only ticket text permits CRLF conversion."""
+    if version not in {"1.0", "2.0"}:
+        raise ValueError("Unsupported immutable hash policy")
+    text = version == "2.0" and path.suffix.lower() in {".py", ".json", ".txt", ".md", ".csv", ".yaml", ".yml"}
+    raw, data = read_public_file(unlinked_path(path), retain=text)
+    if not text or b"\x00" in data or b"\r\n" not in data:
+        return raw, raw
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw, raw
+    return raw, hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def verify_immutable_hashes(
+    expected_hashes: Mapping[str, str], root_dir: Path, *, hash_policy_version: HashPolicyVersion = "1.0",
+    capture_raw: dict[str, str] | None = None,
+) -> AntiCheatReport:
     """Verify repo-relative locks and an explicitly locked external repro skeleton."""
     root = Path(root_dir).resolve(strict=True)
     violations = []
@@ -180,15 +200,11 @@ def verify_immutable_hashes(expected_hashes: Mapping[str, str], root_dir: Path) 
             else:
                 _relative_name(name)
                 path = root.joinpath(*PurePosixPath(name.replace("\\", "/")).parts)
-            if path.resolve(strict=True) != path:
-                raise ValueError("Immutable file resolves through a link")
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("Expected a regular non-linked immutable file")
-            with path.open("rb") as stream:
-                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            raw, actual = immutable_digests(path, hash_policy_version)
             if actual != expected:
                 raise ValueError("SHA-256 changed")
+            if capture_raw is not None:
+                capture_raw[name] = raw
         except (OSError, ValueError) as exc:
             violations.append(Violation("IMMUTABLE_HASH_DRIFT", name, str(exc)))
     if not expected_hashes:

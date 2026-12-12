@@ -96,8 +96,14 @@ def lock_protected(root: Path, repo: Path, spec: AutofixJobSpec) -> tuple[dict[s
             ticket_locks[name.replace("\\", "/")] = digest
     if skeleton is not None and str(skeleton) not in ticket_locks:
         raise ValueError("The defect ticket must lock its reproduction skeleton")
-    expected = locks | ticket_locks
-    return expected, verify_immutable_hashes(expected, root)
+    if ticket_locks:
+        # Only admission uses the ticket policy. Freeze this checkout's exact bytes for all later gates.
+        verified = verify_immutable_hashes(
+            ticket_locks, root, hash_policy_version=spec.hash_policy_version, capture_raw=locks,
+        )
+        if not verified.passed:
+            return locks, verified
+    return locks, verify_immutable_hashes(locks, root)
 
 
 class RepairWorktree:

@@ -54,6 +54,7 @@ def read_defect_ticket(path: Path) -> AutofixJobSpec:
         ),
         code_findings=tuple(ticket.code_findings), repro_test_skeleton_path=unlinked_path(skeleton),
         immutable_test_hashes=blind.immutable_test_hashes, require_clean_room_replay=blind.require_clean_room_replay,
+        hash_policy_version=blind.hash_policy_version,
         holdout_blind_mutations=tuple(blind.holdout_blind_mutations),
     )
 

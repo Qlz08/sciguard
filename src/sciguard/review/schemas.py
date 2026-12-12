@@ -13,6 +13,7 @@ RiskTier = Literal["tier1", "tier2"]
 Severity = Literal["minor", "major", "critical"]
 Verdict = Literal["ACCEPT", "MINOR_REVISION", "MAJOR_REVISION", "REJECT"]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+HashPolicyVersion = Literal["1.0", "2.0"]
 Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 REPORT_AGENT = "src/sciguard/agents/report_agent.py"
@@ -105,9 +106,17 @@ class ReviewReport(Contract):
 
 class BlindVerificationSpec(Contract):
     dev_sandbox_readonly_paths: list[str]
+    hash_policy_version: HashPolicyVersion = "1.0"
     immutable_test_hashes: dict[str, Sha256] = Field(min_length=1)
+    raw_test_hashes: dict[str, Sha256] = Field(default_factory=dict)
     holdout_blind_mutations: list[str] = Field(min_length=1)
     require_clean_room_replay: Literal[True]
+
+    @model_validator(mode="after")
+    def validate_hash_manifest(self):
+        if self.hash_policy_version == "2.0" and self.raw_test_hashes.keys() != self.immutable_test_hashes.keys():
+            raise ValueError("Hash policy 2.0 requires matching raw and portable file manifests")
+        return self
 
 
 class AntiCheatPolicy(Contract):

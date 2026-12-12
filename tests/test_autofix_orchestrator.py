@@ -13,9 +13,11 @@ from sciguard.autofix import runner as commands
 from sciguard.autofix.intake import read_defect_ticket, read_gatekeeper_report
 from sciguard.autofix.orchestrator import READY, run_autofix, write_report
 from sciguard.autofix.schemas import FixerResult, RunOptions
+from sciguard.autofix.worktree import lock_protected
 from sciguard.cli import autofix
 from sciguard.cli.main import main, parse_args
 from sciguard.evolver.triage import issue_defect_ticket
+from sciguard.review.anticheat import immutable_digests, verify_immutable_hashes
 from sciguard.review.schemas import Finding, ReviewReport
 
 MODULE = "src/sciguard/metrology/demo.py"
@@ -220,6 +222,53 @@ def test_time_and_cost_circuit_breakers(checkout, kind, status, count):
     assert report.status == status
     assert report.attempts_used == count and watched[0][2] == 5
     _removed(checkout, report, watched)
+
+
+def test_ticket_portable_at_admission_then_raw_locked(checkout, tmp_path):
+    repo, _, ticket = checkout
+    spec = read_defect_ticket(ticket)
+    assert spec.hash_policy_version == "2.0"
+    name = "tests/test_calibration.py"
+    original = (repo / name).read_bytes()
+    lf = original.replace(b"\r\n", b"\n")
+    opposite = lf if original != lf else lf.replace(b"\n", b"\r\n")
+    assert spec.immutable_test_hashes[name] == hashlib.sha256(lf).hexdigest()
+    other = tmp_path / "opposite"
+    path = _write(other, name, "")
+    path.write_bytes(opposite)
+    locks, result = lock_protected(other, repo, spec)
+    assert result.passed
+    assert locks[name] == hashlib.sha256(opposite).hexdigest()
+    path.write_bytes(original)
+    assert not verify_immutable_hashes(locks, other).passed
+    path.write_bytes(lf + b" ")
+    assert not lock_protected(other, repo, spec)[1].passed
+
+    payload = json.loads(ticket.read_bytes())
+    blind = payload["blind_verification_spec"]
+    blind["immutable_test_hashes"] = blind.pop("raw_test_hashes")
+    del blind["hash_policy_version"]
+    ticket.write_text(json.dumps(payload), encoding="utf-8")
+    legacy = read_defect_ticket(ticket)
+    assert legacy.hash_policy_version == "1.0"
+    path.write_bytes(original)
+    assert lock_protected(other, repo, legacy)[1].passed
+    path.write_bytes(opposite)
+    assert not lock_protected(other, repo, legacy)[1].passed
+
+
+@pytest.mark.parametrize(("name", "data"), [
+    ("fixture.bin", b"payload\r\n"),
+    ("fixture.py", b"\x00binary\r\n"),
+    ("fixture.txt", b"\xff\r\n"),
+])
+def test_binary_and_non_utf8_locks_preserve_bytes(tmp_path, name, data):
+    path = tmp_path / name
+    path.write_bytes(data)
+    raw, portable = immutable_digests(path, "2.0")
+    assert raw == portable == hashlib.sha256(data).hexdigest()
+    path.write_bytes(data.replace(b"\r\n", b"\n"))
+    assert not verify_immutable_hashes({name: portable}, tmp_path, hash_policy_version="2.0").passed
 
 
 def test_stale_ticket_detected_before_fixer(checkout):

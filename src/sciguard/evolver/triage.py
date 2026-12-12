@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from ..kernel.config import PROJECT_ROOT
 from ..kernel.secrets import redact_secret_patterns
-from ..review.anticheat import PROTECTED_PATHS
+from ..review.anticheat import PROTECTED_PATHS, immutable_digests
 from ..review.io import checked_output_path, read_public_file, unlinked_path
 from ..review.schemas import (
     FORMATTING,
@@ -105,12 +105,12 @@ def test_review_invariant(finding_id, rule_id, invariant, entity_id, field_path)
     return skeleton
 
 
-def _test_hashes(project_root: Path) -> dict[str, str]:
+def _test_hashes(project_root: Path) -> dict[str, tuple[str, str]]:
     tests = project_root / "tests"
     paths = sorted(tests.rglob("*.py"))
     if not paths:
         raise ValueError("The repository has no protected Python tests to lock")
-    return {path.relative_to(project_root).as_posix(): read_public_file(unlinked_path(path), retain=False)[0]
+    return {path.relative_to(project_root).as_posix(): immutable_digests(path, "2.0")
             for path in paths}
 
 
@@ -136,7 +136,7 @@ def issue_defect_ticket(
             created.append(skeleton_path)
             stream.write(skeleton)
         hash_key = skeleton_path.relative_to(root).as_posix() if skeleton_path.is_relative_to(root) else str(skeleton_path)
-        hashes[hash_key] = read_public_file(skeleton_path, retain=False)[0]
+        hashes[hash_key] = immutable_digests(skeleton_path, "2.0")
         ticket = DefectTicket(
             schema_version="1.0", ticket_id=f"defect-{uuid4().hex[:12]}", created_at=datetime.now(UTC).isoformat(),
             source_review_path=str(source_path), source_review_sha256=digest, code_findings=code,
@@ -146,7 +146,9 @@ def issue_defect_ticket(
             merge_policy="auto_branch_eligible_after_gates" if tier == "tier1" else "human_approval_required",
             max_autofix_attempts=2,
             blind_verification_spec=BlindVerificationSpec(
-                dev_sandbox_readonly_paths=["tests/", "data/eval/", "skills/"], immutable_test_hashes=hashes,
+                dev_sandbox_readonly_paths=["tests/", "data/eval/", "skills/"], hash_policy_version="2.0",
+                immutable_test_hashes={name: portable for name, (_, portable) in hashes.items()},
+                raw_test_hashes={name: raw for name, (raw, _) in hashes.items()},
                 holdout_blind_mutations=_mutations(code), require_clean_room_replay=True,
             ),
             ast_anticheat_policy=AntiCheatPolicy(
