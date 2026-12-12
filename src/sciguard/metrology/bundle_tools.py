@@ -278,21 +278,52 @@ def _read_tabular_file(file_path: Path | str) -> tuple[list[str], list[dict[str,
     return headers, rows, enc, delim, table_sha
 
 
-def _extract_unit_from_header(header: str) -> str:
+_UNIT_STEMS = {
+    "A": {"current", "currents", "i", "电流"},
+    "V": {"voltage", "voltages", "u", "v", "电压"},
+    "K": {"temperature", "temp", "t", "温度"},
+    "C": {"temperature", "temp", "t", "温度"},
+    "N": {"force", "load", "weight", "f", "力"},
+}
+
+
+def header_unit_evidence(header: str) -> tuple[str, str]:
+    """Return a literal (or ambiguous candidate) and its source without guessing from a channel ID."""
     h = header.strip()
+    closing = h[-1:]
+    opening = {")": "(", "]": "["}.get(closing)
+    if opening:
+        depth = 1
+        for index in range(len(h) - 2, -1, -1):
+            if h[index] == closing:
+                depth += 1
+            elif h[index] == opening:
+                depth -= 1
+                if depth == 0:
+                    unit = h[index + 1:-1].strip()
+                    if unit:
+                        return unit, "brackets"
+                    break
     if "/" in h:
-        return h.split("/")[-1].strip()
-    m = re.search(r"[\(\[]([^\)\]]+)[\)\]]$", h)
-    if m:
-        return m.group(1).strip()
+        return h.split("/", 1)[1].strip(), "slash"
     m_under = re.search(
-        r"_(cm|mm|um|nm|m|C|K|mV|uV|V|mA|uA|A|kΩ|Ω|ohm|THz|Hz|N|kg|g|ms|s)$",
+        r"_(cm|mm|um|nm|m|C|K|mV|uV|V|mA|uA|A|kΩ|Ω|ohm|THz|Hz|(?-i:N)|kg|g|ms|s)$",
         h,
         re.IGNORECASE,
     )
     if m_under:
-        return m_under.group(1)
-    return ""
+        unit = m_under.group(1)
+        stems = _UNIT_STEMS.get(unit.upper())
+        stem = h[:m_under.start()].casefold().split("_")[-1]
+        if stems and stem not in stems:
+            return unit, "ambiguous_suffix"
+        return unit, "field_suffix"
+    return "", "missing"
+
+
+def _extract_unit_from_header(header: str) -> str:
+    unit, source = header_unit_evidence(header)
+    return "" if source == "ambiguous_suffix" else unit
 
 
 def validate_numeric_column_values(

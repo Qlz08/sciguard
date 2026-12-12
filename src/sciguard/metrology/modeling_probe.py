@@ -17,7 +17,13 @@ from typing import Any
 from ..kernel.gateway import ToolGateway
 from ..kernel.schemas import FormatValidationError, Lease, Role, SopStep, TabularFormatProfile
 from ..kernel.state_machine import TaskStateMachine
-from .bundle_tools import VALID_MISSING_PLACEHOLDERS, detect_hysteresis_pairs, validate_numeric_column_values
+from .bundle_tools import (
+    VALID_MISSING_PLACEHOLDERS,
+    detect_hysteresis_pairs,
+    header_unit_evidence,
+    validate_numeric_column_values,
+)
+from .bundle_tools import _extract_unit_from_header as _extract_unit_literal
 from .curvature import arrhenius_comparison, curvature_features, input_referred_loocv_fields
 from .metrology import convert_unit_scale, normalize_unit_to_si, temperature_scale
 
@@ -149,28 +155,11 @@ def _detect_delimiter(sample_text: str, *, preferred: str = ",", whitespace: boo
     return delimiter
 
 
-def _extract_unit_literal(header: str) -> str:
-    h = header.strip()
-    closing = h[-1:]
-    opening = {")": "(", "]": "["}.get(closing)
-    if opening:
-        depth = 1
-        for index in range(len(h) - 2, -1, -1):
-            if h[index] == closing:
-                depth += 1
-            elif h[index] == opening:
-                depth -= 1
-                if depth == 0:
-                    unit = h[index + 1:-1].strip()
-                    if unit:
-                        return unit
-                    break
-    if "/" in h:
-        return h.split("/")[-1].strip()
-    m_under = re.search(r"_(cm|mm|m|C|K|mV|uV|V|mA|uA|A|kΩ|Ω|ohm|THz|Hz|nm|(?-i:N)|kg|g|s)$", h, re.IGNORECASE)
-    if m_under:
-        return m_under.group(1)
-    return ""
+def _same_unit(left: str, right: str) -> bool:
+    def canonical(unit: str) -> str:
+        return temperature_scale(unit) or _UNIT_ROW_ALIASES.get(unit.casefold(), unit)
+
+    return canonical(left) == canonical(right)
 
 
 def _parse_float(raw: Any, missing_set: set[str]) -> float | None:
@@ -220,6 +209,7 @@ class MeasurementTable:
     profile: TabularFormatProfile
     issues: list[str]
     row_origins: list[tuple[int, dict[str, str]]]
+    unit_sources: dict[str, str]
 
 
 def parse_measurement_table(
@@ -310,15 +300,28 @@ def parse_measurement_table(
         issues.append("Malformed delimited text")
         if scan is not None:
             scan("content", text)
+    units, sources = {}, {}
+    for header in headers:
+        candidate, source = header_unit_evidence(header)
+        literal = _extract_unit_literal(header)
+        if header in unit_row:
+            if literal and not _same_unit(literal, unit_row[header]):
+                issues.append(f"Conflicting units for {header}: {candidate} vs {unit_row[header]}")
+                sources[header] = "conflict"
+                continue
+            literal, source = unit_row[header], "unit_row"
+        sources[header] = source
+        if literal:
+            units[header] = literal
     profile = TabularFormatProfile(
         delimiter=delimiter,
         decimal_mark=decimal_mark,
         encoding=encoding,
         has_unit_row=bool(unit_row),
-        column_units={h: unit for h in headers if (unit := _extract_unit_literal(h) or unit_row.get(h))},
+        column_units=units,
         empty_columns=[h for h in headers if rows and all(not row[h].strip() for row in rows)],
     )
-    return MeasurementTable(headers, rows, profile, issues, row_origins)
+    return MeasurementTable(headers, rows, profile, issues, row_origins, sources)
 
 
 def numeric_measurement_columns(table: MeasurementTable) -> tuple[dict[str, list[float | None]], bool]:
@@ -672,10 +675,14 @@ def _probe_dataset_modeling_features_impl(
         )
 
     x_unit_literal = profile.column_units.get(chosen_x, "")
-    if not x_unit_literal and "temp_unit" in headers:
+    if "temp_unit" in headers and _TEMP_COL_RE.search(chosen_x):
         tu_vals = [str(r.get("temp_unit", "")).strip() for r in rows if str(r.get("temp_unit", "")).strip()]
         if tu_vals:
-            x_unit_literal = tu_vals[0]
+            if any(not _same_unit(x_unit_literal or tu_vals[0], value) for value in tu_vals):
+                raise FormatValidationError(f"Conflicting temperature units for {chosen_x}")
+            if not x_unit_literal:
+                x_unit_literal = tu_vals[0]
+                table.unit_sources[chosen_x] = "metadata"
     x_is_temp = bool(_TEMP_COL_RE.search(chosen_x)) or temperature_scale(x_unit_literal) is not None
     x_is_time = _compatible_units(x_unit_literal, "s")
     x_vals = parsed_col_vals[chosen_x]
@@ -810,6 +817,7 @@ def _probe_dataset_modeling_features_impl(
         "total_rows": len(rows),
         "x_column": chosen_x,
         "x_unit_literal": x_unit_literal,
+        "unit_sources": table.unit_sources,
         "x_is_temperature": x_is_temp,
         "unique_x_count": unique_x_count,
         "has_repeat_groups": has_repeat_groups,

@@ -20,7 +20,31 @@ from sciguard.metrology.metrology import (
     normalize_unit_to_si,
     verify_report_v3_consistency,
 )
-from sciguard.metrology.modeling_probe import _decode_bytes, _extract_unit_literal
+from sciguard.metrology.modeling_probe import _decode_bytes, _extract_unit_literal, parse_measurement_table
+from sciguard.tools.format_tools import _infer_unit_literal_from_header
+
+
+@pytest.mark.parametrize(("name", "target"), [
+    ("Channel_A", "current_unit"), ("Sample_V", "voltage_unit"), ("Group_K", "temp_unit"), ("Run_A", "x_unit"),
+])
+def test_ambiguous_channel_suffix_needs_unit_evidence(name, target):
+    assert _extract_unit_literal(name) == ""
+    assert _infer_unit_literal_from_header(name, target) is None
+    data = "0,1\n1,2\n2,3\n"
+    plain = parse_measurement_table(f"t (s),{name}\n{data}".encode(), ".csv")
+    assert plain.unit_sources[name] == "ambiguous_suffix" and name not in plain.profile.column_units
+    explicit = parse_measurement_table(f"t (s),{name}\ns,mV\n{data}".encode(), ".csv")
+    assert not explicit.issues
+    assert explicit.profile.column_units[name] == "mV" and explicit.unit_sources[name] == "unit_row"
+
+
+def test_explicit_unit_conflict_and_legacy_field_names():
+    table = parse_measurement_table(b"time (s),current_A\ns,mA\n0,1\n1,2\n2,3\n", ".csv")
+    assert table.unit_sources["current_A"] == "conflict"
+    assert "Conflicting units" in table.issues[0]
+    assert _extract_unit_literal("voltage_V") == "V"
+    assert _extract_unit_literal("temperature_K") == "K"
+    assert _extract_unit_literal("speed/m/s") == "m/s"
 
 
 def test_modeling_probe_decodes_western_science_symbols_and_chinese() -> None:

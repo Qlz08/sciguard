@@ -459,6 +459,8 @@ def _canonicalize_unit_literal(raw_value: str) -> str:
 
 
 def _header_supports_unit_literal(raw_header: str, unit_val: str) -> bool:
+    if re.search(r"_[AVKCN]$", raw_header, re.IGNORECASE):
+        return _canonicalize_unit_literal(_extract_unit_literal(raw_header)) == unit_val
     if unit_val == "C":
         return ("℃" in raw_header) or ("°c" in raw_header.lower()) or bool(
             re.search(r"[/_\(\[\s]c(?:\)|\]|$)", raw_header, re.IGNORECASE)
