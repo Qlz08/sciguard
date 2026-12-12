@@ -1,0 +1,15 @@
+{
+  "version": "1.0",
+  "experiment_type": "youngs_modulus_optical_lever",
+  "operator": "optical_lever_tension",
+  "model": "linear",
+  "series": {"input_unit": "kg", "response_unit": "m", "paired": true},
+  "parameters": [
+    {"symbol": "L", "si_unit": "m"},
+    {"symbol": "D", "si_unit": "m"},
+    {"symbol": "b", "si_unit": "m"},
+    {"symbol": "d", "si_unit": "m"}
+  ],
+  "output": {"symbol": "E", "si_unit": "Pa"},
+  "assumptions": ["small_angle", "elastic_regime", "independent_inputs", "mass_treated_as_exact"]
+}
