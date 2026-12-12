@@ -194,6 +194,7 @@ class DiscoveryPipeline:
         experiment_name: str | None = None, experiment_context: str | None = None,
         experiment_input_source: Literal["explicit", "cli"] = "explicit",
         auto_format: bool = False,
+        template_id: str | None = None,
     ) -> TaskRequest:
         """Verify raw bytes and optionally publish a separate, canonical task input."""
         if (
@@ -237,9 +238,15 @@ class DiscoveryPipeline:
                     experiment_date = date.fromisoformat(dates.pop())
         elif isinstance(experiment_date, str):
             experiment_date = date.fromisoformat(experiment_date)
+        if template_id:
+            from ..experiments.template_registry import load_template
+
+            template = load_template(template_id)
+            if template is None or template.series.paired:
+                raise ValueError("Expected a registered single-table experiment template")
         task = TaskRequest(
             title=manifest.title,
-            experiment_type=manifest.recommended_experiment_type,
+            experiment_type=template_id or manifest.recommended_experiment_type,
             dataset_path=str(path),
             experiment_date=experiment_date.isoformat(),
             requested_by="discovery",
@@ -258,6 +265,9 @@ class DiscoveryPipeline:
                 "format_profile": table.profile.model_dump(mode="json"),
             },
         )
+        if template_id:
+            task.metadata.update(template_id=template_id, template_sha256=template.digest(),
+                                 original_recommendation=manifest.recommended_experiment_type)
         if task.static_params:
             task.metadata["static_params"] = task.model_dump(mode="json")["static_params"]
         if task.experiment_name is not None:

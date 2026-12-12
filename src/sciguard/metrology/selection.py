@@ -88,7 +88,8 @@ def audit_selection(document, result):
     raw = document.get("plan") or {}
     if not isinstance(raw, dict):
         return ["Malformed plan"]
-    if not raw.get("selection_sha256") and "selection_decisions" not in document and "selection_sha256" not in result:
+    if (not raw.get("selection_sha256") and not raw.get("template_sha256")
+            and "selection_decisions" not in document and "selection_sha256" not in result):
         return []
     try:
         plan = AnalysisPlan.model_validate(raw)

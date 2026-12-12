@@ -37,6 +37,7 @@ from sciguard.experiments import (
     get_default_registry,
     propose_dynamic_experiment_spec,
 )
+from sciguard.experiments.template_registry import TEMPLATES
 from sciguard.kernel.config import (
     BENCHMARKS_DIR,
     DATASETS_DIR,
@@ -1592,6 +1593,8 @@ def _run_discover(args: argparse.Namespace) -> int:
 
 
 def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--template", choices=sorted(set(TEMPLATES) - {"youngs_modulus_optical_lever"}),
+                        help="Explicit single-table physical experiment for a validated catalog entry")
     parser.add_argument("--structured-planning", action="store_true",
                         help="Use the candidate ledger and block unresolved model selections")
     parser.add_argument("--catalog", type=Path, default=BENCHMARKS_DIR / "catalog.json")
@@ -1672,6 +1675,7 @@ def _run_catalog_task(args: argparse.Namespace) -> int:
                 raise SecurityViolationError("Writable output root would expose the raw discovery input")
         request = pipeline.to_task_request(
             manifest, experiment_date, input_root=prepared_root, static_params=static_params,
+            template_id=args.template,
             experiment_name=args.experiment_name, experiment_context=args.context, experiment_input_source="cli",
             auto_format=args.auto_format,
         )
@@ -1696,6 +1700,11 @@ def _run_catalog_task(args: argparse.Namespace) -> int:
                     message += " | Retry by adding --auto-format to the run command."
             raise ValueError(message)
 
+        if args.prepare_only and args.template:
+            plan, _, _ = preparation.modeling_planner.plan(
+                request.experiment_type, request.dataset_path, static_params=request.static_params,
+            )
+            print(f"Template {args.template} | sha256={plan.template_sha256}")
         print(f"Ready | dataset={manifest.dataset_id!a} | task={request.task_id} | rows={boundary['row_count']}")
         print(f"Canonical CSV: {request.dataset_path}")
         print(f"Provenance: {request.manifest_path}")

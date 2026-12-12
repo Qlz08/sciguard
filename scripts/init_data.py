@@ -55,7 +55,7 @@ def round_uncertainty_v3(u: float) -> tuple[float, int]:
         raise ValueError("Uncertainty must be positive")
     exp = math.floor(math.log10(u))
     mantissa = u / (10**exp)
-    leading_digit = int(math.floor(mantissa + 1e-12))
+    leading_digit = math.floor(mantissa + 1e-12)
     if leading_digit in (1, 2):
         # Round to 2 significant digits (standard half-up / ceil-safe via decimal step)
         step = 10 ** (exp - 1)

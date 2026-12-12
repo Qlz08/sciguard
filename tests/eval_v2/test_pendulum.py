@@ -3,6 +3,7 @@ import math
 import pytest
 
 from sciguard.kernel.schemas import StaticPhysicalParameter
+from sciguard.metrology.analysis_plan_runtime import propagate_decay_error, viscous_decay_input
 from sciguard.metrology.selection import SelectionBlocked
 
 
@@ -20,6 +21,16 @@ def trace(tmp_path):
 def test_length_required(tmp_path, evaluate_table):
     with pytest.raises(SelectionBlocked):
         evaluate_table("damped_pendulum_g", trace(tmp_path))
+
+
+def test_decay_covariance_preserves_sign_and_scales_both_axes():
+    fit = {"parameter_order": ["gamma", "omega"], "params": {"gamma": 0.001},
+           "param_stderr": {"gamma": 0.0001}, "covariance": [[1e-8, -1e-8], [-1e-8, 4e-8]]}
+    decay = viscous_decay_input(fit, 0.001, 0.2)
+    assert decay["value"] == 1 and decay["cov_omega_gamma"] == pytest.approx(-0.01)
+    assert propagate_decay_error(0.4, {"omega": 2, "gamma": 1}, decay) == pytest.approx(math.sqrt(0.13))
+    with pytest.raises(ValueError, match="covariance"):
+        viscous_decay_input(fit, 0.001, 0.01)
 
 
 def test_damping_correction_and_covariance(tmp_path, evaluate_table):

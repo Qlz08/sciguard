@@ -2,6 +2,26 @@
 
 通用数据在 `sciguard run` 的原有参数上加 `--structured-planning` 即可启用。API 入口为 `TaskRequest.metadata["structured_planning"] = True`。内置快路径维持原样。已注册的光杠杆多表任务自动使用模板。
 
+## 从目录准备任务
+
+单表实验可用 `--template` 明确指定模板。将下列示例的目录路径与题号替换为本地已验证条目。加上 `--prepare-only` 只运行输入检查和模板规划，不调用在线模型。正式执行仍使用现有任务编排、报告与审计流程。
+
+```powershell
+sciguard run --catalog catalog.json --dataset-id lens --template thin_lens --prepare-only
+sciguard run --catalog catalog.json --dataset-id pendulum --template damped_pendulum_g --static-param L=1000:mm:1 --prepare-only
+sciguard run --catalog catalog.json --dataset-id liquid --template liquid_expansion --static-param beta_glass=0.000025:1/K:0.000001 --prepare-only
+```
+
+多表光杠杆使用已有的多表入口。单表模板不自动猜测跨文件配对。
+
+## 独立检查
+
+`sciguard review <交付目录> --deterministic-only --check-replay` 在本地 Docker 中核对交付结果。多表任务只带入计划列出的输入表，逐个校验 SHA-256。请保留 `inputs_staged` 下的原表。
+
+额外的物理解读审稿需显式选择 `--scientific-review`，并在当前进程环境中单独设置 `REVIEW_LLM_BASE_URL`、`REVIEW_LLM_API_KEY`、`REVIEW_LLM_MODEL`。仅在允许向该 HTTPS 服务发送研究内容时使用。它接收经过凭据特征过滤的报告节选（至多 8000 个字符）、实验类型、模板假设、行数和至多 40 个通道的摘要。报告节选可能含测量值和实验背景。程序不会自动使用主模型凭据。
+
+补充意见须引用节选原文，只能增加问题。原文引用通过校验并不保证物理判断正确。审稿不可用时，CLI 返回非零退出码并注明只完成了确定性检查。审稿模型的可用性和效果需要独立在线验证。
+
 ## 怎样读结果
 
 - `analysis_plan.json` 的 `candidate_ledgers` 按通道列出 11 个模型。一行一个状态。原尺度误差可比较的模型包括线性、二次、三次、指数、幂律和符合定义域的 Arrhenius。输入必须为同一批观测。时间序列与重复测量暂不参与逐行留一排名。

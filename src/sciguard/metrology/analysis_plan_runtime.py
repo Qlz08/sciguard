@@ -12,8 +12,6 @@ import ast
 import inspect
 import json
 import math
-import tokenize
-from io import StringIO
 from typing import Any
 
 from ..kernel import secrets
@@ -2366,24 +2364,15 @@ def evaluate_explicit_pendulum_length(plan, channel_results, identity_map=None):
     extra_inputs = {}
     if corrected:
         gamma = sp.Symbol("gamma", nonnegative=True)
-        rate = fit["params"]["gamma"] / seconds_per_x
+        extra_inputs["gamma"] = viscous_decay_input(fit, seconds_per_x, omega_u_a)
         expression += gamma**2 * L
-        values[gamma] = rate
-        order = fit["parameter_order"]
-        i, j = order.index("omega"), order.index("gamma")
-        cov = fit["covariance"][i][j] / seconds_per_x**2
-        rate_error = fit["param_stderr"]["gamma"] / seconds_per_x
-        if abs(cov) > omega_u_a * rate_error * (1 + 1e-12):
-            raise ValueError("Invalid fitted frequency and decay covariance")
-        extra_inputs["gamma"] = {"source": "damped_sinusoid_fit", "value": rate, "unit": "1/s",
-                                 "u_a": rate_error, "cov_omega_gamma": cov}
+        values[gamma] = extra_inputs["gamma"]["value"]
     g = float(expression.subs(values))
     derivatives = {str(sym): sp.diff(expression, sym) for sym in values}
     partials = {name: float(derivative.subs(values)) for name, derivative in derivatives.items()}
     u_a_g = abs(partials["omega"]) * omega_u_a
     if corrected:
-        cross = 2 * partials["omega"] * partials["gamma"] * cov
-        u_a_g = math.sqrt(max(0.0, math.fsum([u_a_g**2, (partials["gamma"] * rate_error)**2, cross])))
+        u_a_g = propagate_decay_error(u_a_g, partials, extra_inputs["gamma"])
     u_b_g = abs(partials["L"]) * length_u_b_m if length_u_b_m is not None else None
     combined = combined_uncertainty_fields(u_a_g, u_b_g, format_value_with_uncertainty, g)
     formatted = format_value_with_uncertainty(g, combined["u_c"] if u_b_g is not None else u_a_g, preserve_zero=True)
@@ -3816,6 +3805,23 @@ print(json.dumps({"status": "ok", "hard_failures": hard_failures, "checks": chec
 """
 
 
+def viscous_decay_input(fit, seconds_per_x, omega_u_a):
+    order = fit["parameter_order"]
+    i, j = order.index("omega"), order.index("gamma")
+    covariance = fit["covariance"][i][j] / seconds_per_x**2
+    rate_error = fit["param_stderr"]["gamma"] / seconds_per_x
+    if not math.isfinite(covariance) or abs(covariance) > omega_u_a * rate_error * (1 + 1e-12):
+        raise ValueError("Invalid fitted frequency and decay covariance")
+    return {"source": "damped_sinusoid_fit", "value": fit["params"]["gamma"] / seconds_per_x,
+            "unit": "1/s", "u_a": rate_error, "cov_omega_gamma": covariance}
+
+
+def propagate_decay_error(omega_contribution, partials, decay):
+    cross = 2 * partials["omega"] * partials["gamma"] * decay["cov_omega_gamma"]
+    variance = math.fsum([omega_contribution**2, (partials["gamma"] * decay["u_a"])**2, cross])
+    return math.sqrt(max(0.0, variance))
+
+
 def evaluate_expansion(plan, channel_results, identity_map, scale_value, combine, formatter):
     container = plan["static_params"]["beta_glass"]
     correction, scale, _ = scale_value(container["value"], container["unit"], "1/K")
@@ -3916,12 +3922,9 @@ def evaluate_static_inputs(plan, channels, mapping):
                               format_value_with_uncertainty)
 """
     elif plan.static_params:
-        parameters = _INDIRECT_RUNTIME.split("\ndef evaluate_indirect_formulas_sympy(", 1)[0]
-        if plan.experiment_type != "damped_pendulum_g":
-            # Only the registered viscous-damping model needs the covariance correction.
-            parameters = parameters[:parameters.index("    if corrected:")] + parameters[parameters.index("    g = float("):]
-            parameters = parameters[:parameters.index("    if corrected:")] + parameters[parameters.index("    u_b_g = "):]
-        runtime += parameters
+        runtime += _INDIRECT_RUNTIME.split("\ndef evaluate_indirect_formulas_sympy(", 1)[0]
+    if plan.experiment_type == "damped_pendulum_g":
+        runtime += "\n" + inspect.getsource(viscous_decay_input) + "\n" + inspect.getsource(propagate_decay_error)
     if plan.static_params and plan.experiment_type != "liquid_expansion":
         runtime += "\nevaluate_static_inputs = evaluate_explicit_pendulum_length\n"
     if plan.dataset_bundle is not None:
@@ -3944,8 +3947,10 @@ def evaluate_static_inputs(plan, channels, mapping):
     return runtime
 
 
-def _template_runtime(source: str, plan: AnalysisPlan) -> str:
-    """Drop unreferenced helper definitions in the self-contained bundle script."""
+def _portable_source(source: str, plan: AnalysisPlan) -> str:
+    """Keep small scripts readable. For large plans omit unused helpers before adding the sandbox preamble."""
+    if not plan.template_sha256 and len(source.encode("utf-8")) < 128_000:
+        return source
     tree = ast.parse(source)
     if len(plan.channel_plans) == 1:
         tree.body = [n for n in tree.body if not (isinstance(n, ast.If) and ast.unparse(n.test) in {
@@ -3958,17 +3963,6 @@ def _template_runtime(source: str, plan: AnalysisPlan) -> str:
             break
         tree.body = kept
     return ast.unparse(tree) + "\n"
-
-
-def _portable_source(source: str) -> str:
-    """For large scripts, leave room for the sandbox preamble without altering Python tokens."""
-    if len(source.encode("utf-8")) < 128_000:
-        return source
-    lines = {
-        token.start[0] for token in tokenize.generate_tokens(StringIO(source).readline)
-        if token.type == tokenize.COMMENT and not token.line[:token.start[1]].strip()
-    }
-    return "".join(line for number, line in enumerate(StringIO(source), 1) if number not in lines)
 
 
 def build_analysis_plan_compute_script(
@@ -4005,7 +3999,7 @@ def build_analysis_plan_compute_script(
             "if identity_map is not None:", body.index("if calibration := calibration_summary(")
         ):]
     source = _math_runtime_for(plan, versioned=versioned) + body
-    return _template_runtime(source, plan) if plan.template_sha256 else _portable_source(source)
+    return _portable_source(source, plan)
 
 
 def build_analysis_plan_audit_script(
@@ -4054,4 +4048,4 @@ def build_analysis_plan_audit_script(
         outlier_prescriptions, *(() if versioned else legacy_checks),
     ))
     source = inspect.getsource(secrets) + _math_runtime_for(plan, audit=True, versioned=versioned) + verification + "\n" + body
-    return _template_runtime(source, plan) if plan.template_sha256 else _portable_source(source)
+    return _portable_source(source, plan)

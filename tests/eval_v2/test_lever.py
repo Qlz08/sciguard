@@ -19,10 +19,11 @@ from sciguard.metrology.analysis_plan_runtime import (
     build_analysis_plan_compute_script,
 )
 from sciguard.metrology.bundle_tools import inspect_dataset_bundle, stage_dataset_bundle_inputs
-from sciguard.metrology.replay import export_replay_input, verify_clean_room_replay
+from sciguard.metrology.replay import export_replay_input
 from sciguard.metrology.selection import SelectionBlocked
 from sciguard.reporting.audit import audit_typed_report
 from sciguard.review.checks import deterministic_checks
+from sciguard.review.reviewer import review_artifacts
 
 CASE = json.loads(Path(__file__).with_name("lever.json").read_text(encoding="utf-8"))
 
@@ -127,4 +128,7 @@ def test_lever_docker(tmp_path, variant):
     check = sandbox.run_python(audit, staged, out, timeout_sec=60)
     assert check.success, check.stderr[-1500:]
     assert not json.loads(check.stdout.splitlines()[-1])["hard_failures"]
-    assert verify_clean_room_replay(out, sandbox)["status"] == "passed"
+    review = review_artifacts(out, check_replay=True, sandbox=sandbox)
+    assert review.verdict == "ACCEPT", review.findings
+    (out / "inputs_staged" / "params.csv").write_bytes(b"changed")
+    assert review_artifacts(out, check_replay=True, sandbox=sandbox).verdict == "REJECT"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,21 +11,22 @@ from tempfile import TemporaryDirectory
 from typing import Protocol
 from uuid import uuid4
 
+from ..experiments.template_registry import load_template
 from ..kernel.config import Settings
 from ..kernel.sandbox import DockerSandbox
-from ..kernel.schemas import SandboxUnavailableError
+from ..kernel.schemas import AnalysisPlan, SandboxUnavailableError
 from ..kernel.secrets import redact_secret_patterns
 from ..metrology.replay import verify_clean_room_replay
-from .checks import DATASET, MAPPING, REPLAY, RESULT, RULE_BUNDLE, SCRIPT, add_finding, deterministic_checks
+from .checks import DATASET, MAPPING, PLAN, REPLAY, RESULT, RULE_BUNDLE, SCRIPT, add_finding, deterministic_checks
 from .io import checked_output_path, read_public_file, unlinked_path
 from .schemas import PUBLIC_ARTIFACTS, Finding, ReviewReport, aggregate_track, aggregate_verdict
 
 CHECKLIST = (
-    "Check model choice and whether the diagnostics use the fitted response space.",
-    "Check Type A and B uncertainty, covariance, units, and derived quantities.",
-    "Check numerical rankings, curvature disclosures, and residual plot terminology.",
-    "Check provenance, completeness, and portable reproduction.",
-    "Check external readability, precision, and unsupported claims.",
+    "Which physical conclusions go beyond the actual measurements or the calibrated domain?",
+    "Which idealizations are unstated or inconsistent with the experiment?",
+    "Which plausible systematic errors, hysteresis or dependencies would change the interpretation?",
+    "Has a numerical fit been presented as a unique physical mechanism without evidence?",
+    "Cite an exact report excerpt for each concern. Do not change measured facts or grade typography.",
 )
 
 
@@ -50,35 +52,42 @@ def _snapshot(directory: Path, *, retain: bool) -> tuple[dict[str, str], dict[st
 
 def _client_summary(summary: dict, payloads: dict[str, bytes]) -> dict:
     result = summary["result"]
+    experiment = redact_secret_patterns(str(result.get("experiment_type", "")))[:100]
+    template = load_template(experiment)
     channels = []
     for channel in (result.get("channel_results") or [])[:40]:
         if not isinstance(channel, dict):
             continue
-        baseline = channel.get("linear_baseline") or {}
+        baseline = channel.get("linear_baseline")
+        if not isinstance(baseline, dict):
+            baseline = {}
         channels.append({
             "channel_name": redact_secret_patterns(str(channel.get("channel_name", "")))[:120],
-            "model": str(channel.get("primary_model", ""))[:80],
+            "model": redact_secret_patterns(str(channel.get("primary_model", "")))[:80],
             "r2": baseline.get("r2") if isinstance(baseline.get("r2"), (int, float)) else None,
             "linear_loocv_rmse": baseline.get("linear_loocv_rmse")
             if isinstance(baseline.get("linear_loocv_rmse"), (int, float)) else None,
         })
     png = payloads.get("fit_residuals.png", b"")
     size = struct.unpack(">II", png[16:24]) if len(png) >= 24 and png.startswith(b"\x89PNG\r\n\x1a\n") else None
+    report = redact_secret_patterns(summary["report"])
     return {
+        "experiment": experiment,
+        "assumptions_to_challenge": list(template.assumptions) if template else [],
         "public_artifacts": list(payloads), "row_count": summary["row_count"], "plot_dimensions": size,
         "reported_channels": channels,
-        "report_excerpt": redact_secret_patterns(summary["report"][:8000]),
+        "report_excerpt": report if len(report) <= 8000 else report[:4000] + "\n[…]\n" + report[-3995:],
     }
 
 
-def _supplement(client: ReviewClient, summary: dict, payloads: dict, findings: list[Finding]) -> str:
+def _supplement(client: ReviewClient, summary: dict, payloads: dict, findings: list[Finding]) -> tuple[bool, str]:
     try:
         response = client.review(artifact_summary=_client_summary(summary, payloads), checklist=CHECKLIST)
         candidates = response.get("findings") if isinstance(response, dict) else None
         if not isinstance(candidates, list):
             raise TypeError("Review client must return a findings list")
     except (ValueError, TypeError, OSError, RuntimeError):
-        return " Supplemental review was unavailable."
+        return False, " Supplemental review was unavailable."
     invalid = 0
     for item in candidates[:30]:
         try:
@@ -93,10 +102,35 @@ def _supplement(client: ReviewClient, summary: dict, payloads: dict, findings: l
         fields["suspected_modules"] = [redact_secret_patterns(name)[:240] for name in finding.suspected_modules]
         fields["finding_id"] = f"F-{len(findings) + 1:03d}"
         findings.append(Finding.model_validate(fields))
-    return f" Ignored {invalid} invalid supplemental findings." if invalid else ""
+    return True, f" Ignored {invalid} invalid supplemental findings." if invalid else ""
 
 
-def _check_replay(payloads: dict[str, bytes], findings: list[Finding], sandbox: DockerSandbox | None) -> None:
+def _copy_bundle(directory: Path, snapshot: Path, payloads: dict[str, bytes]) -> None:
+    document = json.loads(payloads.get(PLAN, b"{}"))
+    raw = document.get("plan") if isinstance(document, dict) else None
+    if not isinstance(raw, dict) or not raw.get("dataset_bundle"):
+        return
+    plan = AnalysisPlan.model_validate(raw)
+    result = json.loads(payloads[RESULT])
+    if (not isinstance(result, dict) or plan.compute_sha256() != document.get("plan_sha256")
+            or document["plan_sha256"] != result.get("plan_sha256")):
+        raise ValueError("Unverified bundle plan")
+    source = unlinked_path(directory / "inputs_staged")
+    target = snapshot / "inputs_staged"
+    target.mkdir()
+    for table in plan.dataset_bundle.tables:
+        name = table.staged_filename
+        if (not name or name.startswith(".") or any(c in name for c in "/\\:")
+                or Path(name).suffix.lower() not in {".csv", ".tsv", ".txt"}):
+            raise ValueError("Unexpected staged table name")
+        digest, data = read_public_file(unlinked_path(source / name))
+        if digest != table.table_sha256:
+            raise ValueError("Staged table checksum mismatch")
+        with (target / name).open("xb") as stream:
+            stream.write(data)
+
+
+def _check_replay(payloads: dict[str, bytes], findings: list[Finding], sandbox: DockerSandbox | None, directory: Path) -> None:
     required = (RESULT, DATASET, MAPPING, SCRIPT)
     try:
         missing = [name for name in required if name not in payloads]
@@ -105,6 +139,7 @@ def _check_replay(payloads: dict[str, bytes], findings: list[Finding], sandbox: 
         # Only the allowlisted bytes are visible in the fresh container.
         with TemporaryDirectory(prefix="sciguard_review_") as temp:
             snapshot = Path(temp)
+            _copy_bundle(directory, snapshot, payloads)
             for name, content in payloads.items():
                 if not name.endswith(".png") and name != RULE_BUNDLE:
                     (snapshot / name).write_bytes(content)
@@ -124,9 +159,10 @@ def review_artifacts(
     before, payloads = _snapshot(directory, retain=True)
     findings, context = deterministic_checks(payloads, before)
     if check_replay:
-        _check_replay(payloads, findings, sandbox)
-    hybrid = not deterministic_only and client is not None
-    note = _supplement(client, context, payloads, findings) if hybrid else ""
+        _check_replay(payloads, findings, sandbox, directory)
+    hybrid, note = False, ""
+    if not deterministic_only and client is not None:
+        hybrid, note = _supplement(client, context, payloads, findings)
     after, _ = _snapshot(directory, retain=False)
     if before != after:
         raise ValueError("Public artifact SHA-256 changed during review")

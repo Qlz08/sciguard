@@ -2,6 +2,8 @@
 
 SciGuard is an auditable framework for analyzing experimental physics data. It coordinates role-scoped analysis agents, applies deterministic metrology checks, and runs numerical scripts in a hardened Docker sandbox. Researchers can trace a reported measurement to its inputs, the applicable rule version, and the independent audit.
 
+For opt-in structured model selection, experiment input tables, and offline verification, see the [planning and experiment guide](docs/structured-planning.md) and [architecture decision](docs/adr/0001-planning-and-experiments.md).
+
 ## Four-level microkernel and two layers of isolation
 
 ```mermaid

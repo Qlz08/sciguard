@@ -48,6 +48,20 @@ def _discover(tmp_path: Path, payload: bytes = PENDULUM):
     return pipeline, manifest
 
 
+def test_explicit_template_preflight(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    pipeline, manifest = _discover(tmp_path, (
+        b"x_object_mm,x_lens_mm,x_screen_mm,ua_object_mm,ua_lens_mm,ua_screen_mm\n"
+        b"475,600,1100,1,2,1\n455,605,905,1,2,1\n410,610,810,1,2,1\n"
+        b"315,615,765,1,2,1\n120,620,745,1,2,1\n"
+    ))
+    argv = ["run", "--catalog", str(pipeline.catalog_path), "--dataset-id", manifest.dataset_id,
+            "--prepare-only", "--template"]
+    assert main([*argv, "thin_lens"]) == 0
+    assert "Template thin_lens | sha256=" in capsys.readouterr().out
+    assert main([*argv, "damped_pendulum_g"]) != 0
+    assert "Ready |" not in capsys.readouterr().out
+
+
 def test_tracker_bridge_authenticates_and_normalizes_for_intake(tmp_path: Path) -> None:
     pipeline, manifest = _discover(tmp_path)
     assert manifest.status == DiscoveryStatus.VALIDATED
