@@ -22,4 +22,4 @@ def test_lever_reference_satisfies_force_balance():
 
 def test_variant_ids_are_unique():
     case = json.loads(Path(__file__).with_name("lever.json").read_text(encoding="utf-8"))
-    assert len(set(item["id"] for item in case["variants"])) == len(case["variants"]) == 7
+    assert len({item["id"] for item in case["variants"]}) == len(case["variants"]) == 7

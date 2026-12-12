@@ -441,6 +441,7 @@ class SciGuardEngine:
                         "synced_dynamic_spec": synced_spec,
                         "validation": plan_validation.model_dump(mode="json"),
                         "comparison_metric": "same_scale_loocv_rmse",
+                        "candidate_ledgers": _probe_summary.get("candidate_ledgers", {}),
                         "model_comparisons": {
                             c["channel_name"]: {key: c[key] for key in (
                                 "comparison_metric", "comparison_n", "model_comparison", "inv_t_curvature",

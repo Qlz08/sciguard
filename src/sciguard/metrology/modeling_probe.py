@@ -24,6 +24,7 @@ from .bundle_tools import (
     validate_numeric_column_values,
 )
 from .bundle_tools import _extract_unit_from_header as _extract_unit_literal
+from .candidates import build_ledger
 from .curvature import arrhenius_comparison, curvature_features, input_referred_loocv_fields
 from .metrology import convert_unit_scale, normalize_unit_to_si, temperature_scale
 
@@ -697,6 +698,7 @@ def _probe_dataset_modeling_features_impl(
     # Analyze dependent numeric channels (single-pass load/unload excluded; mean column retained)
     y_cols = [h for h in numeric_cols if h != chosen_x and h not in excluded_single_pass]
     channels: list[dict[str, Any]] = []
+    paired = {}
     for ch in y_cols:
         y_vals = parsed_col_vals[ch]
         paired_x: list[float] = []
@@ -712,6 +714,7 @@ def _probe_dataset_modeling_features_impl(
         valid_n = len(paired_y)
         if valid_n == 0:
             continue
+        paired[ch] = (paired_x, paired_y)
 
         min_v = min(paired_y)
         max_v = max(paired_y)
@@ -811,6 +814,11 @@ def _probe_dataset_modeling_features_impl(
 
     return {
         "dataset_path": str(safe_path),
+        "candidate_ledgers": {
+            c["channel_name"]: build_ledger(
+                c, *paired[c["channel_name"]], x_unit_literal, time_series=x_is_time,
+            ).model_dump(mode="json") for c in channels
+        },
         "dataset_filename": safe_path.name,
         "detected_encoding": profile.encoding,
         "detected_delimiter": profile.delimiter,
