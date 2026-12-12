@@ -744,6 +744,8 @@ class ModelingPlannerAgent(BaseAgent):
             if template:
                 try:
                     units = self._extract_bundle_param_units(dataset_bundle, state_machine)
+                    if dataset_bundle is None:
+                        units = {name: param.unit for name, param in (static_params or {}).items()}
                     formula = OPERATORS[template.operator](template, probe, dataset_bundle, units)
                 except ValueError as exc:
                     raise SelectionBlocked({"errors": [str(exc)], "candidate_ledgers": ledgers}) from exc

@@ -1,0 +1,10 @@
+{
+  "version": "1.0",
+  "experiment_type": "damped_pendulum_g",
+  "operator": "viscous_pendulum",
+  "model": "damped_sinusoid",
+  "series": {"input_unit": "s", "response_unit": "rad", "paired": false},
+  "parameters": [{"symbol": "L", "si_unit": "m"}],
+  "output": {"symbol": "g", "si_unit": "m/s^2"},
+  "assumptions": ["small_angle", "linear_viscous_drag", "length_independent_of_fit"]
+}

@@ -347,6 +347,8 @@ def _check_runtime_identities(result: dict, mapping: dict, violations: list[Cont
                 check(entity, f"{field}[{index}].channel_entity_key", source_key or "mapped channel", derived.get("channel_entity_key"))
                 expected = ["primary:period_T" if source_key == mapping.get("primary_channel_entity_key")
                             else source_key, "input:length_L"]
+                if result.get("experiment_type") == "damped_pendulum_g":
+                    expected.append("fit:gamma")
             else:
                 expected = ["input:" + item["symbol"] for item in derived.get("partial_derivatives") or []]
             check(entity, f"{field}[{index}].depends_on", expected, dependencies)

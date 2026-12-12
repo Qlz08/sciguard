@@ -40,7 +40,9 @@ class SelectionDecision(BaseModel):
 
 def decide(ledger: CandidateLedger, choice: PhysicalChoice | None = None, template=None) -> SelectionDecision:
     if template:
-        if template.model != ledger.physical_model and not any(c.model == template.model for c in ledger.ranked()):
+        supported = any(c.model == template.model and c.reason in {"shape_supported", "scored"}
+                        for c in ledger.candidates)
+        if template.model != ledger.physical_model and not supported:
             return SelectionDecision(status="no_eligible_model", basis="unscored")
         return SelectionDecision(status="selected", basis="template", shortlist=(template.model,), selected=template.model)
     shapes = [c.model for c in ledger.candidates if c.reason == "shape_supported"]

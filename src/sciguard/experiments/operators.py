@@ -61,4 +61,17 @@ def real_conjugates(template, probe, bundle, units):
     template.bind_units(probe["x_unit_literal"], probe["channels"][0]["y_unit_literal"], units)
 
 
-OPERATORS = {"optical_lever_tension": optical_lever_tension, "real_conjugates": real_conjugates}
+def viscous_pendulum(template, probe, bundle, units):
+    if bundle or len(probe["channels"]) != 1 or probe["has_repeat_groups"]:
+        raise ValueError("Expected a single angular trace with distinct times")
+    channel = probe["channels"][0]
+    template.bind_units(probe["x_unit_literal"], channel["y_unit_literal"], units)
+    if not channel["is_oscillatory_candidate"]:
+        raise ValueError("Insufficient evidence for damped oscillation")
+
+
+OPERATORS = {
+    "optical_lever_tension": optical_lever_tension,
+    "real_conjugates": real_conjugates,
+    "viscous_pendulum": viscous_pendulum,
+}

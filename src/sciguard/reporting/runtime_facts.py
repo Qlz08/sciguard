@@ -69,6 +69,13 @@ def runtime_sections(result: dict) -> tuple[ReportSectionFact, ...]:
         for constant in item.get("constants_disclosed") or []:
             details.append(f"- Constant {constant['symbol']} = {constant.get('value')} {constant.get('unit', '')}".rstrip())
     rows = result.get("channel_results") or []
+    if result.get("experiment_type") == "damped_pendulum_g":
+        details.append("- 小角度和线性黏滞阻尼假设下，g = L(ω² + γ²)，其中 ω 为阻尼角频率。")
+        for item in result.get("indirect_results", []):
+            inputs = item["inputs"]
+            details.append(f"- L = {inputs['L']['value']:.8g} m，ω = {inputs['omega']['value']:.8g} rad/s，"
+                           f"γ = {inputs['gamma']['value']:.8g} 1/s。")
+            details.append(f"- 摆长与拟合参数独立，计入 Cov(ω, γ) = {inputs['gamma']['cov_omega_gamma']:.8g} rad/s²。")
     if result.get("experiment_type") == "thin_lens":
         details.extend((
             "- 实物实像薄透镜模型。对物、镜、屏原始位置作双轴误差拟合，各组读数独立。",

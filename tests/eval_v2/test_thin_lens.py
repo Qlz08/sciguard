@@ -1,23 +1,10 @@
 import csv
-import json
 import math
-import shutil
 from dataclasses import astuple
-from unittest.mock import Mock
 
 import pytest
 
-from sciguard.agents.modeling_planner import ModelingPlannerAgent
-from sciguard.agents.report_agent import ReportAgent
-from sciguard.kernel.engine import SciGuardEngine
-from sciguard.kernel.sandbox import DockerSandbox
-from sciguard.metrology.analysis_plan_runtime import (
-    build_analysis_plan_audit_script,
-    build_analysis_plan_compute_script,
-)
 from sciguard.metrology.raw_coordinates import ConjugateReading, fit_thin_lens
-from sciguard.metrology.replay import export_replay_input, verify_clean_room_replay
-from sciguard.reporting.audit import audit_typed_report
 
 
 def readings(scale=1, offset=0, noise=0):
@@ -63,36 +50,13 @@ def test_unsupported_triplet_abstains(invalid):
         fit_thin_lens([*readings(), ConjugateReading(*invalid)])
 
 
-def test_coordinate_template_replay(tmp_path):
+def test_coordinate_template_replay(tmp_path, evaluate_table):
     source = tmp_path / "positions.csv"
     with source.open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["x_object_mm", "x_lens_mm", "x_screen_mm", "ua_object_mm", "ua_lens_mm", "ua_screen_mm"])
         writer.writerows(astuple(row) for row in readings(noise=2))
-    engine = SciGuardEngine(prepare_only=True, extra_read_roots=[tmp_path])
-    llm = Mock()
-    plan, probe, validation = ModelingPlannerAgent(engine.gateway, llm).plan("thin_lens", source)
-    assert validation.valid and probe["selection_decisions"]["image_distance_m"]["basis"] == "template"
-    llm.chat_json.assert_not_called()
-    staged, out = tmp_path / "in", tmp_path / "out"
-    staged.mkdir()
-    out.mkdir()
-    export_replay_input(staged, source, plan.x_column, channel_names=["image_distance_m"], experiment_type="thin_lens")
-    for path in staged.iterdir():
-        shutil.copyfile(path, out / path.name)
-    args = ("normalized_dataset.csv", plan, "3.0", "data_only_no_ledger")
-    script = build_analysis_plan_compute_script(*args, versioned=True)
-    (out / "compute_script.py").write_text(script, encoding="utf-8")
-    sandbox = DockerSandbox()
-    run = sandbox.run_python(script, staged, out, timeout_sec=60)
-    assert run.success, run.stderr[-1000:]
-    result = json.loads((out / "compute_result.json").read_text(encoding="utf-8"))
+    result = evaluate_table("thin_lens", source)
     assert result["primary_quantity"] == "focal_length"
     assert result["primary_value_raw"] == pytest.approx(fit_thin_lens(readings(noise=2)).focal_length/1000)
     assert result["u_c_status"] == "not_evaluated" and result["u_a_raw"] > 0
-    ReportAgent.generate_typed_report(out)
-    assert not audit_typed_report(out)
-    check = sandbox.run_python(build_analysis_plan_audit_script(*args, versioned=True), staged, out, timeout_sec=60)
-    assert check.success, check.stderr[-1000:]
-    assert not json.loads(check.stdout.splitlines()[-1])["hard_failures"]
-    assert verify_clean_room_replay(out, sandbox)["status"] == "passed"

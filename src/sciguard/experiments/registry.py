@@ -280,6 +280,11 @@ def _build_default_registry() -> ExperimentRegistry:
         required_columns={f"{prefix}_{role}_mm" for prefix in ("x", "ua") for role in ("object", "lens", "screen")},
         optional_columns={"record_id"}, default_instrument_policy="data_only_no_ledger",
     ))
+    reg.register(ExperimentProfile(
+        experiment_type="damped_pendulum_g", display_name="阻尼单摆测重力加速度",
+        description="小角度线性黏滞阻尼模型，使用拟合协方差和已确认的摆长。",
+        required_columns=set(), allows_dynamic_columns=True, default_instrument_policy="data_only_no_ledger",
+    ))
     return reg
 
 

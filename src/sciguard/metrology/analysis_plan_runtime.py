@@ -2362,10 +2362,28 @@ def evaluate_explicit_pendulum_length(plan, channel_results, identity_map=None):
     omega, L = sp.symbols("omega L", positive=True)
     expression = omega ** 2 * L
     values = {omega: omega_si, L: length_m}
+    corrected = plan["experiment_type"] == "damped_pendulum_g"
+    extra_inputs = {}
+    if corrected:
+        gamma = sp.Symbol("gamma", nonnegative=True)
+        rate = fit["params"]["gamma"] / seconds_per_x
+        expression += gamma**2 * L
+        values[gamma] = rate
+        order = fit["parameter_order"]
+        i, j = order.index("omega"), order.index("gamma")
+        cov = fit["covariance"][i][j] / seconds_per_x**2
+        rate_error = fit["param_stderr"]["gamma"] / seconds_per_x
+        if abs(cov) > omega_u_a * rate_error * (1 + 1e-12):
+            raise ValueError("Invalid fitted frequency and decay covariance")
+        extra_inputs["gamma"] = {"source": "damped_sinusoid_fit", "value": rate, "unit": "1/s",
+                                 "u_a": rate_error, "cov_omega_gamma": cov}
     g = float(expression.subs(values))
     derivatives = {str(sym): sp.diff(expression, sym) for sym in values}
     partials = {name: float(derivative.subs(values)) for name, derivative in derivatives.items()}
     u_a_g = abs(partials["omega"]) * omega_u_a
+    if corrected:
+        cross = 2 * partials["omega"] * partials["gamma"] * cov
+        u_a_g = math.sqrt(max(0.0, math.fsum([u_a_g**2, (partials["gamma"] * rate_error)**2, cross])))
     u_b_g = abs(partials["L"]) * length_u_b_m if length_u_b_m is not None else None
     combined = combined_uncertainty_fields(u_a_g, u_b_g, format_value_with_uncertainty, g)
     formatted = format_value_with_uncertainty(g, combined["u_c"] if u_b_g is not None else u_a_g, preserve_zero=True)
@@ -2373,16 +2391,19 @@ def evaluate_explicit_pendulum_length(plan, channel_results, identity_map=None):
         "symbol": "g", "formula": str(expression), "unit": "m/s^2", "channel_name": channel["channel_name"],
         **({"entity_key": "derived:g", "channel_entity_key": channel["entity_key"], "depends_on": [
             "primary:period_T" if channel["entity_key"] == primary_key else channel["entity_key"], "input:length_L",
+            *(["fit:gamma"] if corrected else []),
         ]}
            if identity_map is not None else {}),
         "value_raw": g, "u_a": u_a_g, "u_b": u_b_g, **combined,
         "u_b_status": "evaluated" if u_b_g is not None else "not_evaluated",
         "uncertainty_basis": "type_a_and_type_b" if u_b_g is not None else "regression_standard_error",
         "value_formatted": formatted["value_formatted"], "clause": "V3-CL-05",
-        "uncertainty_assumption": "Independent fitted frequency and human-supplied length",
+        "uncertainty_assumption": ("Full frequency-decay covariance, independent length" if corrected
+                                   else "Independent fitted frequency and human-supplied length"),
         "partial_derivatives": {name: str(derivative) for name, derivative in derivatives.items()},
         "partial_values": partials,
         "inputs": {
+            **extra_inputs,
             "L": {"source": "human_explicit", "value": length_m, "unit": "m",
                   "u_b": length_u_b_m if length.get("u_b") is not None else None, "supplied": length},
             "omega": {"source": "damped_sinusoid_fit", "value": omega_si, "unit": "rad/s", "u_a": omega_u_a},
@@ -3865,7 +3886,12 @@ def _math_runtime_for(plan: AnalysisPlan, *, audit: bool = False, versioned: boo
             plan.template_sha256 and not plan.static_params
         ) else _INDIRECT_RUNTIME
     elif plan.static_params:
-        runtime += _INDIRECT_RUNTIME.split("\ndef evaluate_indirect_formulas_sympy(", 1)[0]
+        parameters = _INDIRECT_RUNTIME.split("\ndef evaluate_indirect_formulas_sympy(", 1)[0]
+        if plan.experiment_type != "damped_pendulum_g":
+            # Only the registered viscous-damping model needs the covariance correction.
+            parameters = parameters[:parameters.index("    if corrected:")] + parameters[parameters.index("    g = float("):]
+            parameters = parameters[:parameters.index("    if corrected:")] + parameters[parameters.index("    u_b_g = "):]
+        runtime += parameters
     if plan.dataset_bundle is not None:
         runtime += _BUNDLE_RUNTIME
     if "multi_peak_spectrum" in models:
