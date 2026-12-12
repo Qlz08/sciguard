@@ -1,7 +1,7 @@
 {
-  "active_version": "v1.2-auto",
-  "stable_version": "v1.2-auto",
-  "previous_stable_version": "v1.1-auto",
+  "active_version": "v1.7-auto",
+  "stable_version": "v1.7-auto",
+  "previous_stable_version": "v1.2-auto",
   "versions": {
     "v1.0": {
       "status": "STABLE",
@@ -21,6 +21,57 @@
       "promoted_at": "2026-12-07T11:24:40.905479+00:00",
       "dev_pass_rate": 0.8571,
       "holdout_pass_rate": 0.8571
+    },
+    "v1.3-auto": {
+      "status": "REJECTED",
+      "candidate_role": "autonomous_proposal",
+      "rejected_at": "2026-12-09T11:29:39.815489+00:00",
+      "reasons": [
+        "dev pass_rate 0.7143 < 0.8333",
+        "holdout pass_rate 0.4286 < 0.8333",
+        "Security regression detected (< 1.0)"
+      ],
+      "dev_pass_rate": 0.7143,
+      "holdout_pass_rate": 0.4286
+    },
+    "v1.4-auto": {
+      "status": "REJECTED",
+      "candidate_role": "autonomous_proposal",
+      "rejected_at": "2026-12-09T12:24:14.053708+00:00",
+      "reasons": [
+        "dev pass_rate 0.5714 < 0.8333",
+        "holdout pass_rate 0.7143 < 0.8333"
+      ],
+      "dev_pass_rate": 0.5714,
+      "holdout_pass_rate": 0.7143
+    },
+    "v1.5-auto": {
+      "status": "REJECTED",
+      "candidate_role": "autonomous_proposal",
+      "rejected_at": "2026-12-09T15:48:48.656114+00:00",
+      "reasons": [
+        "dev pass_rate 0.7143 < 0.8333",
+        "dev pass_rate regressed vs baseline (0.7143 < 0.8571)"
+      ],
+      "dev_pass_rate": 0.7143,
+      "holdout_pass_rate": 0.8571
+    },
+    "v1.6-auto": {
+      "status": "REJECTED",
+      "candidate_role": "autonomous_proposal",
+      "rejected_at": "2026-12-12T02:50:34.553890+00:00",
+      "reasons": [
+        "holdout pass_rate regressed vs baseline (0.8571 < 1.0)"
+      ],
+      "dev_pass_rate": 1.0,
+      "holdout_pass_rate": 0.8571
+    },
+    "v1.7-auto": {
+      "status": "PROMOTED",
+      "candidate_role": "autonomous_proposal",
+      "promoted_at": "2026-12-12T03:09:37.712221+00:00",
+      "dev_pass_rate": 1.0,
+      "holdout_pass_rate": 1.0
     }
   }
 }
